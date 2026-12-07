@@ -169,6 +169,36 @@ class TestDICOMWebSearchFilter(unittest.TestCase):
         )
         self.assertEqual(self.download.call_args.args[1], SEG_OF_CT1)
 
+    def test_cached_entries_outside_the_filter_are_not_listed_or_served(self):
+        # two series in the local cache, one of them cached before the filter was enforced
+        for uid in (CT1, MR1):
+            image = os.path.join(self.base, f"{uid}.nii.gz")
+            with open(image, "wb") as fp:
+                fp.write(b"image")
+            LocalDatastore.add_image(self.datastore, uid, image, {"PatientID": f"patient-of-{uid}"})
+            LocalDatastore.save_label(
+                self.datastore, uid, self.label_file, "original", {"PatientID": f"patient-of-{uid}"}
+            )
+
+        listed = self.datastore.json()["objects"]
+        self.assertEqual(list(listed), [CT1])
+        self.assertNotIn(MR1, str(self.datastore.json()))
+
+        self.assertEqual(self.datastore.get_image_info(CT1)["PatientID"], f"patient-of-{CT1}")
+        self.assertEqual(self.datastore.get_image_info(MR1), {})
+        self.assertEqual(self.datastore.get_label_info(CT1, "original")["PatientID"], f"patient-of-{CT1}")
+        self.assertEqual(self.datastore.get_label_info(MR1, "original"), {})
+
+        self.assertTrue(os.path.isfile(self.datastore.get_label_uri(CT1, "original")))
+        with self.assertRaises(LabelNotFoundException):
+            self.datastore.get_label_uri(MR1, "original")
+        with self.assertRaises(LabelNotFoundException):
+            self.datastore.get_label(MR1, "original")
+
+        with patch.object(settings, "MONAI_LABEL_DICOMWEB_SEARCH_FILTER_ENFORCE", False):
+            self.assertEqual(sorted(self.datastore.json()["objects"]), sorted([CT1, MR1]))
+            self.assertTrue(os.path.isfile(self.datastore.get_label_uri(MR1, "original")))
+
     def test_filter_can_be_used_for_listing_only(self):
         cached = self._cache(MR1)
         with patch.object(settings, "MONAI_LABEL_DICOMWEB_SEARCH_FILTER_ENFORCE", False):

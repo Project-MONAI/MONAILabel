@@ -134,6 +134,18 @@ class DICOMWebDatastore(LocalDatastore):
     def get_image_info(self, image_id: str) -> Dict[str, Any]:
         return super().get_image_info(image_id) if self._in_scope(image_id) else {}
 
+    def get_label_info(self, label_id: str, label_tag: str) -> Dict[str, Any]:
+        # in the local cache a label is kept under the id of its image
+        return super().get_label_info(label_id, label_tag) if self._in_scope(label_id) else {}
+
+    def json(self):
+        """The local cache, without series that are outside the search filter (e.g. cached before it was set)."""
+        data = super().json()
+        if self._enforce_filter():
+            selected = set(self.list_images())
+            data["objects"] = {k: v for k, v in data.get("objects", {}).items() if k in selected}
+        return data
+
     def get_image_uri(self, image_id: str) -> str:
         logger.info(f"Image ID: {image_id}")
         image_dir = self._series_dir(self._datastore.image_path(), image_id)
@@ -161,6 +173,9 @@ class DICOMWebDatastore(LocalDatastore):
 
     def get_label_uri(self, label_id: str, label_tag: str, image_id: str = "") -> str:
         if label_tag != DefaultLabelTag.FINAL:
+            # kept in the local cache only, under the id of its image
+            if not self._in_scope(label_id):
+                raise LabelNotFoundException(f"Label: {label_id} Tag: {label_tag} not found")
             return super().get_label_uri(label_id, label_tag)
 
         self._series_dir(self._datastore.label_path(label_tag), label_id)

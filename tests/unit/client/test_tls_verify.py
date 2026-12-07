@@ -102,6 +102,7 @@ class TestClientTlsVerify(unittest.TestCase):
 
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cls.cert_file, key_file)
         cls.server.socket = context.wrap_socket(cls.server.socket, server_side=True)
         cls.url = f"https://127.0.0.1:{cls.server.server_address[1]}"
