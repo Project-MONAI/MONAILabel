@@ -26,6 +26,7 @@ from requests_toolbelt import MultipartEncoder
 from monailabel.config import RBAC_USER, settings
 from monailabel.datastore.dicom import DICOMWebDatastore
 from monailabel.datastore.utils.convert import binary_to_image, nifti_to_dicom_seg
+from monailabel.endpoints.session import session_for_user
 from monailabel.endpoints.user.auth import RBAC, User, can_annotate
 from monailabel.interfaces.app import MONAILabelApp
 from monailabel.interfaces.utils.app import app_instance
@@ -123,6 +124,7 @@ def run_inference(
     label: UploadFile = File(None),
     output: Optional[ResultType] = None,
     can_save_label: bool = True,
+    user: Optional[User] = None,
 ):
     request: Dict[str, Any] = {"model": model, "image": image}
 
@@ -166,10 +168,13 @@ def run_inference(
         request["save_label"] = False
 
     if session_id:
-        session = instance.sessions().get_session(session_id)
+        # only the user who created the session (or an admin) can run inference on its image
+        session = session_for_user(instance.sessions(), session_id, user, update_ts=True)
         if session:
             request["image"] = session.image
             request["session"] = session.to_json()
+        elif not request.get("image"):
+            raise HTTPException(status_code=404, detail=f"Session ({session_id}) Not Found")
 
     logger.info(f"Infer Request: {request}")
     try:
@@ -209,4 +214,6 @@ async def api_run_inference(
     output: Optional[ResultType] = None,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return run_inference(background_tasks, model, image, session_id, params, file, label, output, can_annotate(user))
+    return run_inference(
+        background_tasks, model, image, session_id, params, file, label, output, can_annotate(user), user
+    )

@@ -91,9 +91,22 @@ class DSADatastore(Datastore):
     def get_label_by_image_id(self, image_id: str, tag: str) -> str:
         return image_id
 
+    def _item(self, image_id: str) -> Dict[str, Any]:
+        """Girder item for an item id or an item name (raises ImageNotFoundException for anything else).
+
+        When folders are configured they are the set of images this server works on. The requests to DSA are
+        made with the server's own API key, which usually can read more than that, so an item (given by id or
+        found by name) has to be in one of those folders.
+        """
+        item: Dict[str, Any] = self.gc.getItem(image_id if is_object_id(image_id) else self._name_to_id(image_id)[0])
+        if self.folders and item.get("folderId") not in self.folders:
+            logger.warning(f"Item {image_id!r} is not in the configured folders: {self.folders}")
+            raise ImageNotFoundException(f"Image {image_id!r} not found")
+        return item
+
     def _item_id(self, image_id: str) -> str:
         """Girder item id for an item id or an item name (raises ImageNotFoundException for anything else)."""
-        return image_id if is_object_id(image_id) else self._name_to_id(image_id)[0]
+        return str(self._item(image_id)["_id"])
 
     @staticmethod
     def _local_name(name: str) -> str:
@@ -127,8 +140,9 @@ class DSADatastore(Datastore):
         return result
 
     def get_image(self, image_id: str, params=None) -> Any:
-        image_id = self._item_id(image_id)
-        name = self._local_name(self.get_image_info(image_id)["name"])
+        item = self._item(image_id)
+        image_id = str(item["_id"])
+        name = self._local_name(item["name"])
 
         location = params.get("location", [0, 0])
         size = params.get("size", [0, 0])
@@ -165,6 +179,10 @@ class DSADatastore(Datastore):
             for d in data:
                 if d.get("largeImage") and d["name"] == name or Path(d["name"]).stem == name:
                     return d["_id"], d["name"]
+        if self.folders:
+            # the configured folders are the limit: no search in the rest of the system
+            raise ImageNotFoundException(f"Image {name!r} not found")
+
         # Next check if the name is anywhere in the system
         data = self.gc.get("item", parameters={"text": f'"{name}"' if '"' not in name else name, "limit": 0})
         for d in data:
@@ -174,10 +192,10 @@ class DSADatastore(Datastore):
 
     def get_image_uri(self, image_id: str) -> str:
         try:
-            image_id = self._item_id(image_id)
+            info = self._item(image_id)
         except ImageNotFoundException:
             return ""
-        info = self.get_image_info(image_id)
+        image_id = str(info["_id"])
         name = self._local_name(info["name"])
         file_id = info.get("largeImage", {}).get("fileId")
 
@@ -204,10 +222,13 @@ class DSADatastore(Datastore):
         return self.gc.get(f"annotation/item/{self._item_id(label_id)}")
 
     def get_label_uri(self, label_id: str, label_tag: str) -> str:
-        return f"{self.api_url}/annotation/item/{label_id}"
+        try:
+            return f"{self.api_url}/annotation/item/{self._item_id(label_id)}"
+        except ImageNotFoundException:
+            return ""
 
     def get_image_info(self, image_id: str) -> Dict[str, Any]:
-        return self.gc.getItem(self._item_id(image_id))  # type: ignore
+        return self._item(image_id)
 
     def get_label_info(self, label_id: str, label_tag: str) -> Dict[str, Any]:
         return {}

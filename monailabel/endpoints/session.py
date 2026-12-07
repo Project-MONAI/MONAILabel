@@ -13,7 +13,7 @@ import logging
 import os
 import shutil
 import tempfile
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.background import BackgroundTasks
@@ -35,14 +35,45 @@ router = APIRouter(
 )
 
 
-def get_session(session_id: str, update_ts: bool = False, image: bool = False):
+def can_access_session(session_info, user: Optional[User]) -> bool:
+    """With authentication enabled a session belongs to the user who created it; the admin role may use any."""
+    if not settings.MONAI_LABEL_AUTH_ENABLE:
+        return True
+    if user is None:
+        return False
+    if settings.MONAI_LABEL_AUTH_ROLE_ADMIN in user.roles:
+        return True
+    return bool(session_info.owner) and session_info.owner == user.username
+
+
+def session_for_user(sessions: Optional[Sessions], session_id: str, user: Optional[User], update_ts: bool = False):
+    """The session ``session_id`` if ``user`` may use it; None otherwise, exactly as for an unknown id.
+
+    A session id is not a secret (it is part of urls and logs), so knowing one is not enough to read, use,
+    keep alive or delete the image that another user uploaded.
+    """
+    if sessions is None:
+        return None
+
+    session_info = sessions.get_session(session_id, update_ts=False)
+    if session_info is None:
+        return None
+    if not can_access_session(session_info, user):
+        logger.warning(f"Session {session_id} is not accessible for user: {user.username if user else None}")
+        return None
+    if update_ts:
+        session_info = sessions.get_session(session_id, update_ts=True)
+    return session_info
+
+
+def get_session(session_id: str, update_ts: bool = False, image: bool = False, user: Optional[User] = None):
     instance: MONAILabelApp = app_instance()
     sessions: Sessions = instance.sessions()
     if sessions is None:
         logger.error("Session Feature is Not Enabled")
         raise HTTPException(status_code=406, detail="Session Feature is Not Enabled")
 
-    session_info = sessions.get_session(session_id, update_ts=update_ts)
+    session_info = session_for_user(sessions, session_id, user, update_ts=update_ts)
     if session_info:
         if image:
             return FileResponse(
@@ -59,6 +90,7 @@ def create_session(
     uncompress: bool = False,
     expiry: int = 0,
     files: List[UploadFile] = File(...),
+    user: Optional[User] = None,
 ):
     instance: MONAILabelApp = app_instance()
     sessions: Sessions = instance.sessions()
@@ -88,7 +120,8 @@ def create_session(
         input_image = received_dir
 
     try:
-        session_id, session_info = sessions.add_session(input_image, expiry, uncompress)
+        owner = user.username if user and settings.MONAI_LABEL_AUTH_ENABLE else ""
+        session_id, session_info = sessions.add_session(input_image, expiry, uncompress, owner=owner)
     except ValueError as e:
         logger.error(f"Failed to create session: {e}")
         remove_file(received_dir)
@@ -105,14 +138,14 @@ def create_session(
     return {"session_id": session_id, "session_info": session_info.to_json()}
 
 
-def remove_session(session_id: str):
+def remove_session(session_id: str, user: Optional[User] = None):
     instance: MONAILabelApp = app_instance()
     sessions: Sessions = instance.sessions()
     if sessions is None:
         logger.error("Session Feature is Not Enabled")
         raise HTTPException(status_code=406, detail="Session Feature is Not Enabled")
 
-    session_info = sessions.get_session(session_id)
+    session_info = session_for_user(sessions, session_id, user)
     if session_info:
         sessions.remove_session(session_id)
         return session_info.to_json()
@@ -126,7 +159,7 @@ async def api_get_session(
     image: bool = False,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return get_session(session_id, update_ts, image)
+    return get_session(session_id, update_ts, image, user)
 
 
 @router.put("/", summary=f"{RBAC_USER}Create new session with Image")
@@ -137,7 +170,7 @@ async def api_create_session(
     files: List[UploadFile] = File(...),
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return create_session(background_tasks, uncompress, expiry, files)
+    return create_session(background_tasks, uncompress, expiry, files, user)
 
 
 @router.delete("/{session_id}", summary=f"{RBAC_USER}Delete Session")
@@ -145,4 +178,4 @@ async def api_remove_session(
     session_id: str,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return remove_session(session_id)
+    return remove_session(session_id, user)

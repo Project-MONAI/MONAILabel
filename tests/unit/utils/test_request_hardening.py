@@ -301,10 +301,12 @@ class TestLocalDatastoreHardening(TempDirTest):
 
 
 class TestRemoteDatastoreHardening(TempDirTest):
+    FOLDER = "0123456789abcdef01234567"
+
     def _dsa(self, asset_store_path=""):
         ds = object.__new__(DSADatastore)
         ds.api_url = "http://dsa/api/v1"
-        ds.folders = {"0123456789abcdef01234567"}
+        ds.folders = {self.FOLDER}
         ds.asset_store_path = asset_store_path
         ds.cache_path = os.path.join(self.base, "cache")
         os.makedirs(ds.cache_path)
@@ -336,13 +338,13 @@ class TestRemoteDatastoreHardening(TempDirTest):
         item_id = "621e94e2b6881a7a4bef5170"
         ds = self._dsa()
         for name in ("../../etc/passwd", "/etc/passwd", "a/b.svs", ".."):
-            ds.gc.getItem.return_value = {"_id": item_id, "name": name}
+            ds.gc.getItem.return_value = {"_id": item_id, "name": name, "folderId": self.FOLDER}
             with self.assertRaises(ValueError, msg=name):
                 ds.get_image_uri(item_id)
             with self.assertRaises(ValueError, msg=name):
                 ds.get_image(item_id, {})
 
-        ds.gc.getItem.return_value = {"_id": item_id, "name": "slide.svs"}
+        ds.gc.getItem.return_value = {"_id": item_id, "name": "slide.svs", "folderId": self.FOLDER}
         self.assertEqual(ds.get_image_uri(item_id), f"http://dsa/api/v1/item/{item_id}")
         with open(os.path.join(ds.cache_path, "slide.svs"), "wb") as fp:
             fp.write(b"x")
@@ -363,7 +365,12 @@ class TestRemoteDatastoreHardening(TempDirTest):
     def _dsa_with_assets(self, assets, item_id, resource):
         shutil.rmtree(os.path.join(self.base, "cache"), ignore_errors=True)
         ds = self._dsa(asset_store_path=assets)
-        ds.gc.getItem.return_value = {"_id": item_id, "name": "slide.svs", "largeImage": {"fileId": item_id}}
+        ds.gc.getItem.return_value = {
+            "_id": item_id,
+            "name": "slide.svs",
+            "folderId": self.FOLDER,
+            "largeImage": {"fileId": item_id},
+        }
         ds.gc.get.return_value = resource
         return ds
 

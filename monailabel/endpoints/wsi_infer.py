@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from monailabel.config import RBAC_USER, settings
+from monailabel.endpoints.session import session_for_user
 from monailabel.endpoints.user.auth import RBAC, User, can_annotate
 from monailabel.interfaces.app import MONAILabelApp
 from monailabel.interfaces.utils.app import app_instance
@@ -78,6 +79,7 @@ def run_wsi_inference(
     wsi: WSIInput = WSIInput(),
     output: Optional[ResultType] = ResultType.dsa,
     can_save_label: bool = True,
+    user: Optional[User] = None,
 ):
     request: Dict[str, Any] = {"model": model, "image": image, "output": output.value if output else None}
 
@@ -106,10 +108,13 @@ def run_wsi_inference(
         request["save_label"] = False
 
     if session_id:
-        session = instance.sessions().get_session(session_id)
+        # only the user who created the session (or an admin) can run inference on its image
+        session = session_for_user(instance.sessions(), session_id, user, update_ts=True)
         if session:
             request["image"] = session.image
             request["session"] = session.to_json()
+        elif not request.get("image"):
+            raise HTTPException(status_code=404, detail=f"Session ({session_id}) Not Found")
 
     logger.info(f"WSI Infer Request: {request}")
 
@@ -137,7 +142,7 @@ async def api_run_wsi_inference(
     output: Optional[ResultType] = None,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return run_wsi_inference(background_tasks, model, image, session_id, None, wsi, output, can_annotate(user))
+    return run_wsi_inference(background_tasks, model, image, session_id, None, wsi, output, can_annotate(user), user)
 
 
 @router.post("/wsi_v2/{model}", summary=f"{RBAC_USER}Run WSI Inference for supported model")
@@ -152,4 +157,4 @@ async def api_run_wsi_v2_inference(
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
     w = WSIInput.parse_obj(json.loads(wsi))
-    return run_wsi_inference(background_tasks, model, image, session_id, file, w, output, can_annotate(user))
+    return run_wsi_inference(background_tasks, model, image, session_id, file, w, output, can_annotate(user), user)

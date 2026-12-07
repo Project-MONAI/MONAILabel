@@ -16,7 +16,7 @@ import requests
 from cachetools import TTLCache, cached
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import OAuth2PasswordBearer
-from jwt import InvalidTokenError
+from jwt import InvalidAudienceError, InvalidTokenError
 from passlib.context import CryptContext
 from pydantic import BaseModel
 
@@ -84,13 +84,33 @@ DEFAULT_USER = User(
 )
 
 
+def check_audience(payload) -> None:
+    """The token has to be issued for this application, not only by the same realm.
+
+    Every client of a realm gets tokens that are signed with the same key, so a token of another application
+    of the realm would otherwise be accepted here with the roles it carries. A token names the client it was
+    issued to in ``azp`` and the services it is meant for in ``aud``; one of them has to be this application's
+    client id (or one of MONAI_LABEL_AUTH_AUDIENCE). Raises :class:`InvalidAudienceError` (an InvalidTokenError).
+    """
+    accepted = settings.MONAI_LABEL_AUTH_AUDIENCE or settings.MONAI_LABEL_AUTH_CLIENT_ID
+    allowed = {a.strip() for a in accepted.split(",") if a.strip()}
+    if not allowed or "*" in allowed:
+        return
+
+    aud = payload.get("aud")
+    named = set(aud) if isinstance(aud, (list, tuple)) else {aud}
+    named.add(payload.get("azp"))
+    if not allowed.intersection(n for n in named if isinstance(n, str)):
+        raise InvalidAudienceError(f"Token is not issued for this application (expected one of: {sorted(allowed)})")
+
+
 def from_token(token: str):
     if not settings.MONAI_LABEL_AUTH_ENABLE:
         return DEFAULT_USER
 
     options = {
         "verify_signature": True,
-        "verify_aud": False,
+        "verify_aud": False,  # checked by check_audience (accepts "azp" as well as "aud")
         "verify_exp": True,
         "require": ["exp"],  # a token without an expiry would be valid forever
     }
@@ -99,6 +119,7 @@ def from_token(token: str):
     # signature algorithms are accepted (never "none" or the HMAC ones, which would take that key as a secret).
     key = get_public_key(settings.MONAI_LABEL_AUTH_REALM_URI)
     payload = jwt.decode(token, key, algorithms=["RS256", "RS384", "RS512"], options=options)
+    check_audience(payload)
 
     username: str = payload.get(settings.MONAI_LABEL_AUTH_TOKEN_USERNAME)
     email: str = payload.get(settings.MONAI_LABEL_AUTH_TOKEN_EMAIL)

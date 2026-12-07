@@ -18,14 +18,36 @@ on:
         required: true
         default: 'latest'
 
+permissions:
+  contents: read
+
 jobs:
   docker_build:
     if: github.repository == 'Project-MONAI/MONAILabel'
     runs-on: ubuntu-latest
     env:
       MONAI_ZOO_AUTH_TOKEN: ${{ github.token }}
+      IMAGE_TAG: ${{ github.event.inputs.tag }}
     steps:
+      - name: Check inputs
+        run: |
+          # the tag is typed in by whoever starts the workflow: it is data, never part of the script
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid image tag"
+            exit 1
+          fi
       - uses: actions/checkout@v7
+        with:
+          # full history, to check that the commit is on main
+          fetch-depth: 0
+      - name: Check that the commit is on main
+        run: |
+          # only reviewed code is published: the commit to build has to be on the protected main branch
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::$(git rev-parse HEAD) is not on the main branch"
+            exit 1
+          fi
       - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
@@ -44,10 +66,12 @@ jobs:
           docker --version
           cd plugins/dsa
           docker system prune -f
-          DOCKER_BUILDKIT=1 docker build -t projectmonai/monailabel-dsa:${{ github.event.inputs.tag }} -f Dockerfile .
+          DOCKER_BUILDKIT=1 docker build -t "projectmonai/monailabel-dsa:${IMAGE_TAG}" -f Dockerfile .
       - name: Publish
+        env:
+          DOCKER_PW: ${{ secrets.DOCKER_PW }}
         run: |
-          echo "${{ secrets.DOCKER_PW }}" | docker login -u projectmonai --password-stdin
-          docker push projectmonai/monailabel-dsa:${{ github.event.inputs.tag }}
+          echo "$DOCKER_PW" | docker login -u projectmonai --password-stdin
+          docker push "projectmonai/monailabel-dsa:${IMAGE_TAG}"
           docker logout
           docker image prune -f

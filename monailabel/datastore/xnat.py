@@ -14,12 +14,14 @@ import logging
 import os
 import pathlib
 import shutil
+import threading
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus
 from xml.etree import ElementTree
 
 import requests
+from cachetools import TTLCache
 from requests.auth import HTTPBasicAuth
 
 from monailabel.datastore.utils.convert import nifti_to_dicom_seg
@@ -41,6 +43,10 @@ class XNATDatastore(Datastore):
         self.projects = project.split(",") if project else []
         self.projects = {p.strip() for p in self.projects}
         self.asset_path = asset_path
+
+        # image ids that XNAT has confirmed (see _check_scan); looked up again after a few minutes
+        self._confirmed: TTLCache = TTLCache(maxsize=1024, ttl=600)
+        self._confirmed_lock = threading.Lock()
 
         uri_hash = md5_digest(api_url)
         cache_path = cache_path.strip() if cache_path else ""
@@ -103,6 +109,7 @@ class XNATDatastore(Datastore):
 
         project, subject, experiment, scan = self._id_to_fields(image_id)
         self._check_project(project)
+        self._check_scan(project, subject, experiment, scan)
         url = "{}/data/projects/{}/subjects/{}/experiments/{}/scans/{}?format=xml".format(
             self.api_url,
             quote_plus(project),
@@ -176,7 +183,10 @@ class XNATDatastore(Datastore):
 
         # save the nii.gz segmentation into Xnat
         project, subject, experiment, scan = self._id_to_fields(image_id)
-        self._check_project(project)  # the upload url has no project part, so it is not checked by XNAT either
+        self._check_project(project)
+        # The upload url names the experiment and the scan only. The project in the id is given by the client, so
+        # an allowed project name does not say where the experiment is: ask XNAT before anything is written.
+        self._check_scan(project, subject, experiment, scan)
         nameAtXnat = f"pat_{subject}_exp_{experiment}_S_{scan}_AI_{aiaa_model_name}.nii.gz"
         self._request_put_file(
             experiment, scan, name_at_xnat=nameAtXnat, file2send=label_filename, ai_model_name=aiaa_model_name
@@ -270,6 +280,11 @@ class XNATDatastore(Datastore):
         if self.projects and project not in self.projects:
             logger.info(f"Access to Project: {project} is restricted;  Allowed: {self.projects}")
             return ""
+        try:
+            self._check_scan(project, subject, experiment, scan)
+        except ValueError as e:
+            logger.info(f"Image Fetch Skipped: {e}")
+            return ""
 
         # Check in Asset Store
         if self.asset_path and not check_zip:
@@ -305,6 +320,44 @@ class XNATDatastore(Datastore):
     def _check_project(self, project):
         if self.projects and project not in self.projects:
             raise ValueError(f"Access to Project: {project} is restricted;  Allowed: {self.projects}")
+
+    def _check_scan(self, project, subject, experiment, scan):
+        """Confirm with XNAT that ``experiment`` belongs to ``project`` and ``subject`` and has the scan ``scan``.
+
+        The four parts of an image id are given by the client, and the project allow-list only looks at the first
+        one. An id that names an allowed project together with the experiment of another project would otherwise
+        pass, while the experiment is what the upload (and the cache path) is addressed by. The experiment record
+        names the project that owns it and the projects it is shared with. Raises :class:`ValueError`.
+        """
+        key = (project, subject, experiment, scan)
+        with self._confirmed_lock:
+            if key in self._confirmed:
+                return
+
+        image_id = "/".join(key)
+        response = self._request_get(f"{self.api_url}/data/experiments/{quote_plus(experiment)}?format=xml")
+        if not response.ok:
+            raise ValueError(f"Invalid XNAT image id: {image_id!r}; experiment not found ({response.status_code})")
+
+        try:
+            tree = ElementTree.fromstring(response.content)
+        except ElementTree.ParseError as e:
+            raise ValueError(f"Invalid XNAT image id: {image_id!r}; experiment could not be read") from e
+
+        projects = {tree.get("project")}
+        projects.update(n.get("project") for n in tree.findall(".//xnat:sharing/xnat:share", namespaces=xnat_ns))
+        s = tree.find(".//xnat:subject_ID", namespaces=xnat_ns)
+        scans = {n.get("ID") for n in tree.findall(".//xnat:scan", namespaces=xnat_ns)}
+
+        if project not in projects:
+            raise ValueError(f"Invalid XNAT image id: {image_id!r}; the experiment is not in project {project!r}")
+        if s is None or s.text != subject:
+            raise ValueError(f"Invalid XNAT image id: {image_id!r}; the experiment is not of subject {subject!r}")
+        if scan not in scans:
+            raise ValueError(f"Invalid XNAT image id: {image_id!r}; the experiment has no scan {scan!r}")
+
+        with self._confirmed_lock:
+            self._confirmed[key] = True
 
     def _login_xnat(self):
         # Get CSRF token
