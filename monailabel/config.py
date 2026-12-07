@@ -70,10 +70,13 @@ class Settings(BaseSettings):
     MONAI_LABEL_STOW_PREFIX: Optional[str] = None
     MONAI_LABEL_DICOMWEB_FETCH_BY_FRAME: bool = False
     MONAI_LABEL_DICOMWEB_CONVERT_TO_NIFTI: bool = True
-    # Which series are listed for annotation (next sample, datastore listing). It is not an access limit: a viewer
-    # opens any series of the DICOMweb server through the /proxy/dicom routes and can run inference on it. To limit
-    # what users can reach, give this server a DICOMweb account (or endpoint) that only has access to that data.
+    # The series of the DICOMweb server that this deployment works on: they are listed for annotation, and an image
+    # or label named in a request (inference, download, label upload) has to be one of them. An empty filter is all
+    # series. The viewer routes (/proxy/dicom) pass requests on to the DICOMweb server and are not limited by it: to
+    # limit what users can reach there, give this server a DICOMweb account that only has access to that data.
     MONAI_LABEL_DICOMWEB_SEARCH_FILTER: Dict[str, Any] = {"Modality": "CT"}
+    # False: the filter only selects what is listed; a request can name any series of the DICOMweb server
+    MONAI_LABEL_DICOMWEB_SEARCH_FILTER_ENFORCE: bool = True
     MONAI_LABEL_DICOMWEB_CACHE_EXPIRY: int = 7200
     MONAI_LABEL_DICOMWEB_PROXY_TIMEOUT: float = 30.0
     MONAI_LABEL_DICOMWEB_READ_TIMEOUT: float = 5.0

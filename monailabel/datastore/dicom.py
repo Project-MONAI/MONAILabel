@@ -25,6 +25,7 @@ from monailabel.datastore.local import LocalDatastore
 from monailabel.datastore.utils.convert import binary_to_image, dicom_to_nifti, nifti_to_dicom_seg
 from monailabel.datastore.utils.dicom import dicom_web_download_series, dicom_web_upload_dcm
 from monailabel.interfaces.datastore import DefaultLabelTag
+from monailabel.interfaces.exception import ImageNotFoundException, LabelNotFoundException
 from monailabel.utils.others.generic import md5_digest
 
 logger = logging.getLogger(__name__)
@@ -88,10 +89,60 @@ class DICOMWebDatastore(LocalDatastore):
             raise ValueError(f"Invalid id: {series_id!r} does not name a directory inside {root!r}")
         return path
 
+    def _enforce_filter(self) -> bool:
+        return bool(self._search_filter) and settings.MONAI_LABEL_DICOMWEB_SEARCH_FILTER_ENFORCE
+
+    def _in_scope(self, series_id: str) -> bool:
+        """True if ``series_id`` is one of the series selected by the search filter (what list_images returns).
+
+        The filter is the set of series this deployment works on. Requests to the DICOMweb server are made with
+        the server's own account, which can usually read more than that, so a series named by a client has to be
+        in that set before it is read from the cache or fetched.
+        """
+        if not self._enforce_filter():
+            return True
+        if series_id in self.list_images():
+            return True
+
+        # the list is cached for a while: ask for a series that may have arrived since, under the same filter
+        if self._search_filter.get("SeriesInstanceUID") not in (None, series_id):
+            return False
+        search_filters = {**self._search_filter, "SeriesInstanceUID": series_id}
+        for ds in self._client.search_for_series(search_filters=search_filters) or []:
+            found = Dataset.from_json(ds)
+            if found.get("SeriesInstanceUID") and str(found["SeriesInstanceUID"].value) == series_id:
+                return True
+        return False
+
+    def _label_in_scope(self, label_id: str) -> bool:
+        """A label is a SEG series of the DICOMweb server: it is in scope if the image series it refers to is."""
+        if not self._enforce_filter():
+            return True
+
+        for ds in self._client.search_for_series(search_filters={"SeriesInstanceUID": label_id}) or []:
+            found = Dataset.from_json(ds)
+            if not found.get("SeriesInstanceUID") or str(found["SeriesInstanceUID"].value) != label_id:
+                continue
+            if not found.get("StudyInstanceUID"):
+                continue
+            meta = self._client.retrieve_series_metadata(str(found["StudyInstanceUID"].value), label_id)
+            seg = Dataset.from_json(meta[0]) if meta else None
+            if seg is not None and seg.get("ReferencedSeriesSequence"):
+                return self._in_scope(str(seg["ReferencedSeriesSequence"].value[0]["SeriesInstanceUID"].value))
+        return False
+
+    def get_image_info(self, image_id: str) -> Dict[str, Any]:
+        return super().get_image_info(image_id) if self._in_scope(image_id) else {}
+
     def get_image_uri(self, image_id: str) -> str:
         logger.info(f"Image ID: {image_id}")
         image_dir = self._series_dir(self._datastore.image_path(), image_id)
         logger.info(f"Image Dir (cache): {image_dir}")
+
+        # before the cache is read or anything is fetched: a series cached earlier is not served either
+        if not self._in_scope(image_id):
+            logger.warning(f"Image {image_id} is not in the series selected by the DICOMweb search filter")
+            raise ImageNotFoundException(f"Image {image_id} not found in the series selected by the search filter")
 
         if not os.path.exists(image_dir) or not os.listdir(image_dir):
             dicom_web_download_series(None, image_id, image_dir, self._client, self._fetch_by_frame)
@@ -112,6 +163,14 @@ class DICOMWebDatastore(LocalDatastore):
         if label_tag != DefaultLabelTag.FINAL:
             return super().get_label_uri(label_id, label_tag)
 
+        self._series_dir(self._datastore.label_path(label_tag), label_id)
+        # as for images: checked before the cache is read or anything is fetched
+        if not self._label_in_scope(label_id):
+            logger.warning(f"Label {label_id} is not for a series selected by the DICOMweb search filter")
+            raise LabelNotFoundException(f"Label: {label_id} Tag: {label_tag} not found")
+        return self._label_uri(label_id, label_tag, image_id)
+
+    def _label_uri(self, label_id: str, label_tag: str, image_id: str = "") -> str:
         logger.info(f"Label ID: {label_id} => {label_tag}")
         label_dir = self._series_dir(self._datastore.label_path(label_tag), label_id)
         logger.info(f"Label Dir (cache): {label_dir}")
@@ -271,9 +330,10 @@ class DICOMWebDatastore(LocalDatastore):
                 shutil.rmtree(os.path.join(os.path.dirname(label_uri), e), ignore_errors=True)
                 os.unlink(label_uri)
 
+        # these pairs were selected above: the label refers to an image of the filtered list
         for image_label in image_labels:
             self.get_image_uri(image_id=image_label["image"])
-            self.get_label_uri(
+            self._label_uri(
                 label_id=image_label["label"], label_tag=DefaultLabelTag.FINAL, image_id=image_label["image"]
             )
 
