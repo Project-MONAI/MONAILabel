@@ -23,6 +23,10 @@ on:
         description: 'Publish package to main PY Repository'
         required: true
         default: 'false'
+      ref:
+        description: 'Git ref (tag, branch or commit) to build; default is the ref this workflow is run from'
+        required: false
+        default: ''
 
 jobs:
   packaging:
@@ -33,12 +37,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.inputs.ref }}
           fetch-depth: 0
       - uses: actions/setup-node@v7
-      - name: Set up Python 3.10
+      - name: Set up Python 3.11
         uses: actions/setup-python@v7
         with:
-          python-version: 3.10
+          python-version: "3.11"
+      - name: cache weekly timestamp
+        id: pip-cache
+        run: |
+          echo "datew=$(date '+%Y-%V')" >> $GITHUB_OUTPUT
       - name: Cache for pip
         uses: actions/cache@v6
         id: cache
@@ -49,14 +58,17 @@ jobs:
           key: ${{ runner.os }}-pip-${{ steps.pip-cache.outputs.datew }}
       - name: Install dependencies
         run: |
-          rm -rf /opt/hostedtoolcache
+          # keep the interpreter installed by setup-python; drop the rest of the tool cache to free disk
+          find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --user --upgrade pip setuptools wheel
           python -m pip install torch torchvision
       - name: Build Package
         run: |
           ./runtests.sh --clean
-          BUILD_OHIF=true python setup.py sdist bdist_wheel --build-number $(date +'%Y%m%d%H%M')
+          # no --build-number: it also renames the wheel's .data directory, which uv then does not install
+          # (no monailabel command, no sample apps)
+          BUILD_OHIF=true python setup.py sdist bdist_wheel
           ls -l dist
       - name: Verify Package
         run: |
@@ -90,16 +102,29 @@ jobs:
       - name: Check artifacts
         run: |
           rm dist/monai*.tar.gz
+          ls -l dist
+          wheel=$(ls dist/monailabel-*.whl)
+
+          # a release is built from a tag; anything else gets a local version (0.8.5+40.gabcdef) that PyPI rejects
+          case "$wheel" in
+            *+*) echo "::error::$wheel is not built from a release tag"; exit 1 ;;
+          esac
+
+          # the OHIF build must have produced the viewer that the wheel serves under /ohif
+          if ! python -m zipfile -l "$wheel" | grep -q "monailabel/endpoints/static/ohif/index.html"; then
+            echo "::error::$wheel does not contain the OHIF viewer (monailabel/endpoints/static/ohif)"
+            exit 1
+          fi
 
       - name: Publish distribution to Test
         if: ${{ github.event.inputs.test_py == 'true' }}
-        uses: pypa/gh-action-pypi-publish@master
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.TEST_PYPI_TOKEN }}
-          repository_url: https://test.pypi.org/legacy/
+          repository-url: https://test.pypi.org/legacy/
 
       - name: Publish distribution to PyPI
         if: ${{ github.event.inputs.main_py == 'true' }}
-        uses: pypa/gh-action-pypi-publish@master
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_TOKEN }}
