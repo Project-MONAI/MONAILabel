@@ -409,6 +409,14 @@ if [ $doUnitTests = true ]; then
   torch_validate
 
   ${cmdPrefix}${PY_EXE} tests/setup.py
+
+  # Coverage's default tracer follows every line of a module while it is imported. On Python 3.12 that takes
+  # about 20 minutes for highdicom's generated tables (a module of 900,000 lines, imported by the first DICOM SEG
+  # test); with the sys.monitoring core (Python 3.12 and newer) it takes a few seconds.
+  if [ -z "${COVERAGE_CORE:-}" ] && ${PY_EXE} -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then
+    export COVERAGE_CORE=sysmon
+  fi
+
   # --dist loadfile -n auto
   ${cmdPrefix}${cmd} -m pytest --exitfirst --doctest-modules --junitxml=junit/test-results.xml --cov-report xml --cov-report html --cov-report term --cov monailabel tests/unit
 fi
