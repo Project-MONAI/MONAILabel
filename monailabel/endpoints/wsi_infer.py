@@ -15,7 +15,7 @@ import pathlib
 import shutil
 import tempfile
 from enum import Enum
-from typing import Optional, Sequence, Union
+from typing import Any, Dict, Optional, Sequence, Union
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.background import BackgroundTasks
@@ -79,7 +79,7 @@ def run_wsi_inference(
     output: Optional[ResultType] = ResultType.dsa,
     can_save_label: bool = True,
 ):
-    request = {"model": model, "image": image, "output": output.value if output else None}
+    request: Dict[str, Any] = {"model": model, "image": image, "output": output.value if output else None}
 
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
