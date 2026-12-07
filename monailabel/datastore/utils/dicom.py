@@ -25,10 +25,10 @@ logger = logging.getLogger(__name__)
 
 def _instance_file_id(uid) -> str:
     """The SOPInstanceUID is reported by the DICOM server and becomes a local file name."""
-    uid = str(uid)
-    if not is_plain_filename(uid):
-        raise ValueError(f"Invalid SOPInstanceUID: {uid!r} can not be used as a file name")
-    return uid
+    name = str(uid)
+    if not is_plain_filename(name):
+        raise ValueError(f"Invalid SOPInstanceUID: {name!r} can not be used as a file name")
+    return name
 
 
 def generate_key(patient_id: str, study_id: str, series_id: str):

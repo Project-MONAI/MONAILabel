@@ -16,7 +16,7 @@ import pathlib
 import shutil
 import tempfile
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.background import BackgroundTasks
@@ -124,7 +124,7 @@ def run_inference(
     output: Optional[ResultType] = None,
     can_save_label: bool = True,
 ):
-    request = {"model": model, "image": image}
+    request: Dict[str, Any] = {"model": model, "image": image}
 
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
