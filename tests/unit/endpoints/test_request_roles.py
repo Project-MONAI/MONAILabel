@@ -81,7 +81,7 @@ class TestRolesForWrites(unittest.TestCase):
         async def body():
             return b"dicom"
 
-        request = SimpleNamespace(method="POST", headers=headers or {}, body=body)
+        request = SimpleNamespace(method="POST", headers=headers or {}, body=body, url=SimpleNamespace(query=""))
         with patch("requests.post", side_effect=upstream) as post:
             asyncio.run(proxy_dicom(request, "stow", "studies", user))
         return post
@@ -93,8 +93,10 @@ class TestRolesForWrites(unittest.TestCase):
         self.assertEqual(self._post(ANNOTATOR).call_count, 1)
 
         with patch("requests.get", side_effect=upstream) as get:
-            asyncio.run(proxy_dicom(SimpleNamespace(method="GET", headers={}), "qido", "studies", USER))
+            request = SimpleNamespace(method="GET", headers={}, url=SimpleNamespace(query="limit=25"))
+            asyncio.run(proxy_dicom(request, "qido", "studies", USER))
         self.assertEqual(get.call_count, 1)
+        self.assertTrue(get.call_args.args[0].endswith("/studies?limit=25"), get.call_args.args[0])
 
     def test_proxy_forwards_only_content_headers(self):
         headers = {
