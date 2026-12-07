@@ -450,14 +450,19 @@ class BasicInferTask(InferTask):
                 f"Model Path ({self.path}) does not exist/valid",
             )
 
+        # One network is kept per device. It is only reused for the same checkpoint file: a request can select
+        # another file of the model (model_filename), and two files can have the same modification time.
         cached = self._networks.get(device)
         statbuf = os.stat(path) if path else None
         network = None
         if cached:
-            if statbuf and statbuf.st_mtime == cached[1]:
+            if statbuf and statbuf.st_mtime == cached[1] and path == cached[2]:
                 network = cached[0]
             elif statbuf:
-                logger.warning(f"Reload model from cache.  Prev ts: {cached[1]}; Current ts: {statbuf.st_mtime}")
+                logger.warning(
+                    f"Reload model from cache.  Prev: {cached[2]} (ts: {cached[1]}); "
+                    f"Current: {path} (ts: {statbuf.st_mtime})"
+                )
 
         if network is None:
             if self.network:
@@ -484,7 +489,7 @@ class BasicInferTask(InferTask):
                 network.train()
             else:
                 network.eval()
-            self._networks[device] = (network, statbuf.st_mtime if statbuf else 0)
+            self._networks[device] = (network, statbuf.st_mtime if statbuf else 0, path)
 
         return network
 

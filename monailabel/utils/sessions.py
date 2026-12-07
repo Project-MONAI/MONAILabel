@@ -23,6 +23,8 @@ import zipfile
 import zlib
 from typing import Dict, Optional
 
+from monailabel.config import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,27 +36,53 @@ def _is_inside(path: str, base: str) -> bool:
         return False
 
 
-def safe_unpack_archive(archive: str, extract_dir: str) -> None:
+def _check_archive_limits(name: str, files: int, size: int, max_files: int, max_size: int) -> None:
+    if max_files > 0 and files > max_files:
+        raise ValueError(f"Invalid archive: {name!r} has {files} members; the limit is {max_files}")
+    if max_size > 0 and size > max_size:
+        raise ValueError(f"Invalid archive: {name!r} expands to {size} bytes; the limit is {max_size}")
+
+
+def safe_unpack_archive(
+    archive: str, extract_dir: str, max_size: Optional[int] = None, max_files: Optional[int] = None
+) -> None:
     """Extract a zip/tar archive, requiring every member to stay inside ``extract_dir``.
 
     Tar member names are written as-is by :mod:`tarfile` on Python < 3.14, so each one is
     resolved against the extraction directory before anything is written, and links and
     special files (devices, fifos) are not extracted. :mod:`zipfile` already drops absolute
-    and ``..`` components from member names. Raises :class:`ValueError` for a rejected
-    member, a corrupt archive or an unsupported format.
+    and ``..`` components from member names.
+
+    A small archive can expand to any size, so the number of members and the total size after
+    extraction are checked before anything is written (``max_files`` / ``max_size`` in bytes; default
+    ``MONAI_LABEL_SESSION_ARCHIVE_MAX_FILES`` / ``MONAI_LABEL_SESSION_ARCHIVE_MAX_SIZE``; 0 is no limit).
+    Both formats stop writing a member at the size it declares, so the declared sizes bound what is written.
+
+    Raises :class:`ValueError` for a rejected member, an archive over the limits, a corrupt archive or an
+    unsupported format.
     """
     base = os.path.realpath(extract_dir)
     name = os.path.basename(archive)
+    max_size = settings.MONAI_LABEL_SESSION_ARCHIVE_MAX_SIZE if max_size is None else max_size
+    max_files = settings.MONAI_LABEL_SESSION_ARCHIVE_MAX_FILES if max_files is None else max_files
 
     try:
         if zipfile.is_zipfile(archive):
             with zipfile.ZipFile(archive) as zf:
+                infos = zf.infolist()
+                _check_archive_limits(name, len(infos), sum(i.file_size for i in infos), max_files, max_size)
                 zf.extractall(base)
             return
 
         if tarfile.is_tarfile(archive):
             with tarfile.open(archive) as tf:
-                members = tf.getmembers()
+                # the member list is read one header at a time: stop as soon as a limit is passed
+                members = []
+                total = 0
+                for member in tf:
+                    members.append(member)
+                    total += member.size if member.isfile() else 0
+                    _check_archive_limits(name, len(members), total, max_files, max_size)
                 for member in members:
                     if not (member.isfile() or member.isdir()):
                         raise ValueError(f"Invalid archive: member {member.name!r} is a link or special file")
@@ -81,6 +109,8 @@ class SessionInfo:
         self.create_ts: int = c.get("create_ts") if c and c.get("create_ts") else 0
         self.last_access_ts: int = c.get("last_access_ts") if c and c.get("last_access_ts") else 0
         self.expiry: int = c.get("expiry") if c and c.get("expiry") else 0
+        # user who created the session (empty: created without authentication)
+        self.owner: str = c.get("owner") if c and c.get("owner") else ""
 
     def to_str(self, indent=None):
         return json.dumps(self.__dict__, indent=indent)
@@ -175,7 +205,7 @@ class Sessions(dict):
             self.pop(session_id)
         shutil.rmtree(path, ignore_errors=True)
 
-    def add_session(self, data_file: str, expiry: int = 0, uncompress: bool = False, session_id=None):
+    def add_session(self, data_file: str, expiry: int = 0, uncompress: bool = False, session_id=None, owner: str = ""):
         start = time.time()
         logger.debug(f"Load Data from: {data_file}")
 
@@ -221,6 +251,7 @@ class Sessions(dict):
         session_info.create_ts = int(time.time())
         session_info.last_access_ts = int(time.time())
         session_info.expiry = min(expiry, self.expiry)
+        session_info.owner = owner if owner else ""
 
         self._write_meta_info(session_id, session_info)
 

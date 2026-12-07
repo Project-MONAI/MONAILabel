@@ -104,6 +104,14 @@ class EndPointDatastore(BasicEndpointTestSuite):
         assert response.status_code == 200
         time.sleep(1)
 
+    def test_012_label_for_an_image_that_is_not_there_is_not_found(self):
+        with open(os.path.join(self.studies, "labels", "final", "spleen_3.nii.gz"), "rb") as f:
+            response = self.client.put(
+                "/datastore/label?image=no_such_image&tag=test", files={"label": ("label.nii.gz", f)}
+            )
+        assert response.status_code == 404
+        assert "no_such_image" in response.json()["detail"]
+
 
 if __name__ == "__main__":
     unittest.main()

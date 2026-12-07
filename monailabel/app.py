@@ -13,11 +13,11 @@ import os
 import pathlib
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from monailabel.config import settings
@@ -38,6 +38,7 @@ from monailabel.endpoints import (
     wsi_infer,
 )
 from monailabel.endpoints.user.auth import RBAC, User
+from monailabel.interfaces.exception import ImageNotFoundException, LabelNotFoundException
 from monailabel.interfaces.utils.app import app_instance, clear_cache
 
 # browsers send the Origin without a trailing slash; pydantic's url type adds one, which would never match
@@ -76,6 +77,14 @@ app = FastAPI(
         )
     ],
 )
+
+
+@app.exception_handler(ImageNotFoundException)
+@app.exception_handler(LabelNotFoundException)
+async def not_found(request: Request, exc):
+    # an image or label that the datastore does not have (or does not give out) is a 404, not a server error
+    return JSONResponse(status_code=404, content={"detail": exc.msg})
+
 
 static_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "endpoints", "static")
 project_root_absolute = pathlib.Path(__file__).parent.parent.resolve()
