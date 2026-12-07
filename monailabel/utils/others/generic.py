@@ -290,6 +290,42 @@ def is_openslide_supported(name):
     return False
 
 
+def download_latest_zoo_bundle(name, versions, model_dir, zoo_repo, max_versions=3):
+    """Download the newest version of a model zoo bundle that can actually be downloaded.
+
+    The model zoo lists a version as soon as it is released, which can be before its files are where they are
+    downloaded from. The server would then not start for anyone who has no copy of the bundle yet, so the
+    versions before it are tried as well (newest first, ``max_versions`` in total).
+
+    Args:
+        name: bundle name
+        versions: versions of the bundle in the model zoo, oldest first (as returned by ``get_bundle_versions``)
+        model_dir: directory to download into; the bundle ends up in ``<model_dir>/<name>``
+        zoo_repo: model zoo repository
+        max_versions: number of versions to try
+
+    Returns:
+        the version that was downloaded (None if the model zoo listed no versions)
+    """
+    candidates = list(reversed(versions))[:max_versions] or [None]
+    errors = []
+    for version in candidates:
+        try:
+            download(name=name, version=version, bundle_dir=model_dir, source="monaihosting", repo=zoo_repo)
+        except Exception as e:
+            logger.warning(f"Bundle {name}: version {version} could not be downloaded: {e}")
+            # nothing existed here before (the caller checked): remove what a failed download left behind
+            shutil.rmtree(os.path.join(model_dir, name), ignore_errors=True)
+            errors.append(e)
+            continue
+
+        if version != candidates[0]:
+            logger.warning(f"Bundle {name}: using version {version}; the latest ({candidates[0]}) is not available")
+        return version
+
+    raise errors[-1]
+
+
 def get_zoo_bundle(model_dir, conf, models, conf_key):
     zoo_repo = conf.get("zoo_repo", settings.MONAI_ZOO_REPO)
     zoo_info = get_all_bundles_list()
@@ -342,9 +378,11 @@ def get_zoo_bundle(model_dir, conf, models, conf_key):
             if not os.path.exists(p):
                 name = k if k in available else version_to_name.get(k)
                 version = None if k in available else name_to_version.get(k)
-                download(name=name, version=version, bundle_dir=model_dir, source="monaihosting", repo=zoo_repo)
                 if version:
+                    download(name=name, version=version, bundle_dir=model_dir, source="monaihosting", repo=zoo_repo)
                     shutil.move(os.path.join(model_dir, name), p)
+                else:
+                    download_latest_zoo_bundle(name, available_with_version.get(name, []), model_dir, zoo_repo)
         bundles[k] = p
 
     return bundles
