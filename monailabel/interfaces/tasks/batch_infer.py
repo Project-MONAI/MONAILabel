@@ -14,6 +14,7 @@ import logging
 import multiprocessing
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from enum import Enum
 from typing import Callable
 
@@ -98,7 +99,7 @@ class BatchInferTask:
             futures = {}
             with ThreadPoolExecutor(max_workers if max_workers else None, "WSI Infer") as executor:
                 for t in infer_tasks:
-                    futures[t["_id"]] = t, executor.submit(run_infer_task, t, datastore, infer)
+                    futures[t["_id"]] = t, executor.submit(copy_context().run, run_infer_task, t, datastore, infer)
 
                 for tid, (t, future) in futures.items():
                     image_id = t["_image_id"]

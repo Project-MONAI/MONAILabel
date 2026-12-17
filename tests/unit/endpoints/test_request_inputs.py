@@ -12,8 +12,10 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -21,8 +23,11 @@ from fastapi import BackgroundTasks, HTTPException, UploadFile
 
 from monailabel.endpoints import batch_infer, datastore, infer, train, wsi_infer
 from monailabel.interfaces.app import MONAILabelApp
+from monailabel.interfaces.datastore import DatastoreUser, current_user
 from monailabel.interfaces.exception import ImageNotFoundException
 from monailabel.interfaces.tasks.batch_infer import BatchInferTask
+from monailabel.interfaces.utils import app as worker
+from monailabel.utils.async_tasks import utils as task_utils
 
 
 class TestRequestInputs(unittest.TestCase):
@@ -63,10 +68,10 @@ class TestRequestInputs(unittest.TestCase):
         self.task.assert_not_called()
 
     def test_datastore_lookup_and_slicer_label_name(self):
-        self._infer("case", {"label": "spleen"})
+        self._infer("case", {"label": "liver/segment: 1"})
         args = self.task.call_args.args[0]
         self.assertEqual(args["image"], str(self.path))
-        self.assertEqual(args["label_name"], "spleen")
+        self.assertEqual(args["label_name"], "liver/segment: 1")
         self.assertNotIn("label", args)
 
     def test_class_names_do_not_become_local_label_files(self):
@@ -101,7 +106,6 @@ class TestRequestInputs(unittest.TestCase):
         for param in (
             {"image": "other"},
             {"session": {}},
-            {"label": "subdir/label"},
             {"label": ["example.nii"]},
             {"label_tag": "a/b"},
         ):
@@ -112,6 +116,44 @@ class TestRequestInputs(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 batch_infer.run("example", params=param)
         self.task.assert_not_called()
+
+    def test_parallel_batch_keeps_the_caller_identity(self):
+        user = DatastoreUser("batch-owner", True)
+        token = current_user.set(user)
+        try:
+            request = {"images": ["first", "second"], "multi_gpu": False, "device": "cpu", "max_workers": 2}
+            result = BatchInferTask()(request, self.ds, lambda *_: {"user": current_user.get()})
+            self.assertEqual([v["user"] for v in result.values()], [user, user])
+        finally:
+            current_user.reset(token)
+
+    def test_background_batch_identity_is_separate_from_task_parameters(self):
+        owner = DatastoreUser("original author", True)
+        method = "batch_infer"
+        process = MagicMock(returncode=0)
+        process.poll.return_value = 0
+        request = {"batch_user": "untrusted", "model": "example"}
+        with (
+            patch.dict(task_utils.background_processes, {method: {}}),
+            patch.dict(task_utils.background_tasks, {method: []}),
+            patch.dict(task_utils.background_executors),
+            patch.object(task_utils.subprocess, "Popen", return_value=process) as start,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            task_utils.background_executors[method] = executor
+            token = current_user.set(owner)
+            try:
+                status = task_utils.run_background_task(request, method)
+            finally:
+                current_user.reset(token)
+        self.assertNotIn(owner.username, str(status))
+        cmd = start.call_args.args[0]
+        seen = []
+        with patch.object(sys, "argv", cmd[2:]), patch.object(worker, "app_instance") as application:
+            application.return_value.batch_infer.side_effect = lambda _: seen.append(current_user.get())
+            worker.run_main()
+        self.assertEqual(seen, [owner])
+        self.assertIsNone(current_user.get())
 
     def test_batch_uses_the_datastore_for_each_id(self):
         self.ds.get_image_uri.return_value = ""

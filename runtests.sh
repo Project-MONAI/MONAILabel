@@ -471,6 +471,11 @@ function run_integration_tests() (
 # network training/inference/eval integration tests
 if [ $doNetTests = true ]; then
   # Exercise the installed package without importing the checkout or modifying local test data.
+  # A configured relative interpreter path is relative to the checkout.
+  case "$PY_EXE" in
+    /*) ;;
+    */*) PY_EXE="$homedir/$PY_EXE"; cmd="$PY_EXE" ;;
+  esac
   net_dir=$(mktemp -d)
   trap 'rm -rf "$net_dir"' EXIT
   mkdir -p "$net_dir/tests"

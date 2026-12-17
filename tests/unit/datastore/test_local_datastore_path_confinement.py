@@ -16,8 +16,10 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from monailabel.datastore.local import LocalDatastore
+from monailabel.interfaces.exception import DatastorePermissionError
 
 
 class TestLocalDatastorePathConfinement(unittest.TestCase):
@@ -124,6 +126,86 @@ class TestLocalDatastorePathConfinement(unittest.TestCase):
             self.assertEqual(Path(self.image_file).read_bytes(), b"image")
             path.unlink()
             path.write_bytes(b"image")
+
+    def test_distinct_records_must_have_distinct_files(self):
+        ds = self.datastore
+        other = self.image_id + ".review"
+        ds.add_image(other, self.image_file, {})
+        label = Path(self.base, "label.json")
+        label.write_bytes(b"review")
+        ds.save_label(other, str(label), "final", {})
+        ds.save_label(self.image_id, self.image_file, "final", {})
+        with self.assertRaises(DatastorePermissionError):
+            ds._write_destination(self.image_id, ".review.json", "final")
+        self.assertEqual(ds.get_label(other, "final").read(), b"review")
+        self.assertEqual(ds.get_label(self.image_id, "final").read(), b"image")
+
+    def test_failed_copy_preserves_original_and_allows_retry(self):
+        ds = self.datastore
+
+        def fail(source, destination):
+            Path(destination).write_bytes(b"partial")
+            raise OSError("copy interrupted")
+
+        with patch("monailabel.datastore.local.shutil.copy", side_effect=fail):
+            with self.assertRaises(OSError):
+                ds.add_image(self.image_id, self.image_file, {})
+            with self.assertRaises(OSError):
+                ds.save_label(self.image_id, self.image_file, "final", {})
+        self.assertEqual(ds.get_image(self.image_id).read(), b"image")
+        self.assertEqual(list(Path(self.studies, "labels", "final").iterdir()), [])
+        ds.save_label(self.image_id, self.image_file, "final", {})
+        self.assertEqual(ds.get_label(self.image_id, "final").read(), b"image")
+
+    def test_delete_is_persisted_without_waiting_for_a_watcher(self):
+        ds = self.datastore
+        label = Path(self.base, "label.bin")
+        label.write_bytes(b"annotation")
+        ds.save_label(self.image_id, str(label), "final", {})
+        with patch.object(ds, "_auto_reload", True):
+            ds.remove_label(self.image_id, "final")
+            other = LocalDatastore(self.studies, read_only=True)
+            self.assertFalse(other.get_labels_by_image_id(self.image_id))
+            ds.remove_image(self.image_id)
+            self.assertFalse(LocalDatastore(self.studies, read_only=True).list_images())
+
+    def test_file_without_an_id_is_not_indexed(self):
+        Path(self.studies, ".nii.gz").write_bytes(b"no id")
+        self.datastore.refresh()
+        self.assertEqual(LocalDatastore(self.studies).list_images(), [self.image_id])
+
+    def test_archive_reloads_and_holds_the_index_lock_during_copy(self):
+        ds = self.datastore
+        other = LocalDatastore(self.studies)
+        other.save_label(self.image_id, self.image_file, "final", {})
+        write = zipfile.ZipFile.write
+
+        def checked_write(archive, filename, **kwargs):
+            self.assertTrue(ds._lock.is_locked)
+            return write(archive, filename, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "write", checked_write):
+            archive = ds.get_dataset_archive(None)
+        self.addCleanup(os.unlink, archive)
+        self.assertFalse(ds._lock.is_locked)
+
+    def test_limit_precedes_validation_of_unselected_paths(self):
+        ds = self.datastore
+        ds.add_image("second", self.image_file, {})
+        for key in (self.image_id, "second"):
+            ds.save_label(key, self.image_file, "final", {})
+        path = Path(ds.get_label_uri("second", "final"))
+        path.unlink()
+        try:
+            path.symlink_to(self.image_file)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        archive = ds.get_dataset_archive(1)
+        self.addCleanup(os.unlink, archive)
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(list(json.loads(z.read("metadata.json"))["objects"]), [self.image_id])
+        with self.assertRaises(ValueError):
+            ds.get_dataset_archive(None)
 
     def test_archive_metadata_matches_selected_pairs(self):
         ds = self.datastore

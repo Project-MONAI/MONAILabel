@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import time
 import zipfile
+from itertools import islice
 from typing import Any, Dict, List, Optional, Tuple
 
 from filelock import FileLock
@@ -234,8 +235,7 @@ class LocalDatastore(Datastore):
         for e in extensions:
             if file.endswith(e):
                 ext = e
-        id = file.replace(ext, "")
-        return id, ext
+        return (file[: -len(ext)] if ext else file), ext
 
     def _filename(self, id: str, ext: str) -> str:
         return id + ext
@@ -318,20 +318,46 @@ class LocalDatastore(Datastore):
             raise UnsafeRequestError("Expected a regular datastore file")
         return self._confine_path(path, root)
 
+    def _write_destination(self, key: str, ext: str, tag: Optional[str] = None) -> str:
+        """A destination may belong to only one record, even with compound extensions."""
+        dest = self._object_path(key, ext, tag)
+        name = os.path.normcase(os.path.basename(dest))
+        for other, obj in self._datastore.objects.items():
+            if other == key:
+                continue
+            record = obj.image if tag is None else obj.labels.get(tag)
+            if record and os.path.normcase(self._filename(other, record.ext)) == name:
+                raise DatastorePermissionError("This file belongs to a different datastore record")
+        return dest
+
+    @staticmethod
+    def _copy_file(source: str, dest: str) -> None:
+        # Stage on the same filesystem. A failed copy must leave the old file intact
+        # and must not create an unowned file that blocks a retry.
+        fd, staged = tempfile.mkstemp(dir=os.path.dirname(dest))
+        os.close(fd)
+        try:
+            shutil.copy(source, staged)
+            os.replace(staged, dest)
+        finally:
+            pathlib.Path(staged).unlink(missing_ok=True)
+
     def _to_bytes(self, file):
         return io.BytesIO(pathlib.Path(file).read_bytes())
 
     def _dataset_objects(self) -> Dict[str, ImageLabelModel]:
         return self._datastore.filter_by_tag(DefaultLabelTag.FINAL)
 
-    def _dataset_pairs(self) -> Dict[str, Dict[str, str]]:
+    def _dataset_pairs(self, limit_cases: Optional[int] = None) -> Dict[str, Dict[str, str]]:
         tag = DefaultLabelTag.FINAL
+        objects = self._dataset_objects()
+        limit = min(limit_cases, len(objects)) if limit_cases is not None else len(objects)
         return {
             key: {
                 "image": self._object_path(key, obj.image.ext),
                 "label": self._object_path(key, obj.labels[tag].ext, tag),
             }
-            for key, obj in self._dataset_objects().items()
+            for key, obj in islice(objects.items(), limit)
         }
 
     def datalist(self, full_path=True) -> List[Dict[str, Any]]:
@@ -463,14 +489,18 @@ class LocalDatastore(Datastore):
         :param limit_cases: limit the included cases to this number
         :return: path to ZIP archive of the full dataset
         """
-        pairs = self._dataset_pairs()
-        if not pairs:
-            raise ImageNotFoundException("No labeled cases to export")
-        if limit_cases is not None:
-            if limit_cases < 1:
-                raise UnsafeRequestError("limit_cases must be positive")
-            pairs = dict(list(pairs.items())[:limit_cases])
+        if limit_cases is not None and limit_cases < 1:
+            raise UnsafeRequestError("limit_cases must be positive")
 
+        # Keep the index, metadata and file contents consistent across server workers.
+        with self._lock:
+            self._init_from_datastore_file(throw_exception=True)
+            pairs = self._dataset_pairs(limit_cases)
+            if not pairs:
+                raise ImageNotFoundException("No labeled cases to export")
+            return self._write_archive(pairs)
+
+    def _write_archive(self, pairs: Dict[str, Dict[str, str]]) -> str:
         # Metadata is subject to the same scope and case limit as the files.
         metadata = self._datastore.model_dump_json(
             exclude={"base_path"},
@@ -527,11 +557,11 @@ class LocalDatastore(Datastore):
         with self._lock:
             self._init_from_datastore_file(throw_exception=True)
             existing = self._datastore.objects.get(image_id)
-            dest = self._object_path(image_id, image_ext)
+            dest = self._write_destination(image_id, image_ext)
             user = current_user.get() if self._local_ownership else None
             if user and not user.is_admin and (existing or os.path.exists(dest)):
                 raise DatastorePermissionError("Only an administrator can replace an existing image")
-            shutil.copy(image_filename, dest)
+            self._copy_file(image_filename, dest)
 
             image_info = image_info if image_info else {}
             image_info["ts"] = int(time.time())
@@ -562,8 +592,8 @@ class LocalDatastore(Datastore):
             for path in [*labels, image]:
                 pathlib.Path(path).unlink(missing_ok=True)
 
-            if not self._auto_reload:
-                self.refresh()
+            del self._datastore.objects[image_id]
+            self._update_datastore_file()
 
     def _check_label_owner(self, label: Optional[LabelModel], dest: str = "") -> str:
         user = current_user.get() if self._local_ownership else None
@@ -596,10 +626,13 @@ class LocalDatastore(Datastore):
             obj = self._datastore.objects.get(image_id)
             if not obj:
                 raise ImageNotFoundException(f"Image {image_id} not found")
-            dest = self._object_path(image_id, label_ext, label_tag)
-            owner = self._check_label_owner(obj.labels.get(label_tag), dest)
+            dest = self._write_destination(image_id, label_ext, label_tag)
+            label = obj.labels.get(label_tag)
+            owner = self._check_label_owner(label, dest)
+            if label and label.ext != label_ext and os.path.exists(dest):
+                raise DatastorePermissionError("The new label format would replace an existing file")
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.copy(label_filename, dest)
+            self._copy_file(label_filename, dest)
 
             label_info = label_info if label_info else {}
             label_info["ts"] = int(time.time())
@@ -619,9 +652,8 @@ class LocalDatastore(Datastore):
             label = self._datastore.label(label_id, label_tag)
             if label:
                 pathlib.Path(self._object_path(label_id, label.ext, label_tag)).unlink(missing_ok=True)
-
-            if not self._auto_reload:
-                self.refresh()
+                del self._datastore.objects[label_id].labels[label_tag]
+                self._update_datastore_file()
 
     def update_image_info(self, image_id: str, info: Dict[str, Any]) -> None:
         """
@@ -710,6 +742,8 @@ class LocalDatastore(Datastore):
         image_ids = list(self._datastore.objects.keys())
         for image_file in local_images:
             image_id, image_ext = self._to_id(image_file)
+            if not is_plain_filename(image_id):
+                continue
             if image_id not in image_ids:
                 logger.info(f"Adding New Image: {image_id} => {image_file}")
 

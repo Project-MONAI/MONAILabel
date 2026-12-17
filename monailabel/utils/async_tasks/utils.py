@@ -19,10 +19,13 @@ import sys
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime
 from typing import Dict
 
 import psutil
+
+from monailabel.interfaces.datastore import current_user
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,12 @@ def _task_func(task, method, callback=None):
         "-r",
         json.dumps(request, separators=(",", ":")),
     ]
+
+    # The worker identity comes from the authenticated request context, outside
+    # the client-controlled task parameters and the public task status.
+    user = current_user.get()
+    if method == "batch_infer" and user is not None:
+        cmd.extend(["--batch-user", json.dumps(user)])
 
     logger.info(f"COMMAND:: {' '.join(cmd)}")
     process = subprocess.Popen(
@@ -113,7 +122,7 @@ def run_background_task(request, method, callback=None, debug=False):
         _task_func(task, method)
     else:
         executor = background_executors[method]
-        executor.submit(_task_func, task, method, callback)
+        executor.submit(copy_context().run, _task_func, task, method, callback)
     return task
 
 

@@ -126,8 +126,8 @@ def parse_infer_params(params):
     params = params.copy()
     label = params.pop("label", None)
     if label is not None and label != "":
-        if not is_plain_filename(label):
-            raise HTTPException(status_code=400, detail="Upload label files as multipart data")
+        if not isinstance(label, str):
+            raise HTTPException(status_code=400, detail="The active segment name must be text")
         params["label_name"] = label
     return params
 
