@@ -43,7 +43,7 @@ girder-client==3.2.9
 ninja==1.13.2
 einops==0.7.0
 pyyaml==6.0.1
-filelock==4.2.1
+filelock==4.6.1
 passlib==1.7.4
 pyjwt==2.15.0
 bcrypt==4.1.2

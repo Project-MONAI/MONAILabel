@@ -38,8 +38,7 @@
         "@ohif/core": "3.11.0"
     },
     "dependencies": {
-        "@babel/runtime": "^7.20.13",
-        "i18next": "^17.0.3"
+        "@babel/runtime": "^7.20.13"
     },
     "devDependencies": {
         "@babel/core": "7.29.6",
