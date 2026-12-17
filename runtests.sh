@@ -427,7 +427,7 @@ function check_server_running() {
 }
 
 
-function run_integration_tests() {
+function run_integration_tests() (
   echo "${separator}${blue}integration${noColor}"
   torch_validate
 
@@ -436,13 +436,17 @@ function run_integration_tests() {
   echo "$1 - Starting MONAILabel server..."
   rm -rf tests/data/apps
   monailabel apps -n $1 -o tests/data/apps -d
-  monailabel start_server -a tests/data/apps/$1 -c models "$3" -s $2 -p ${MONAILABEL_SERVER_PORT:-8000} -c sam2 $5 &
+  monailabel start_server -a "tests/data/apps/$1" -c models "$3" -s "$2" -p "${MONAILABEL_SERVER_PORT:-8000}" -c sam2 "$5" &
+  server_pid=$!
+  # Stop only the server started for this suite, including when pytest or startup fails.
+  trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
 
   wait_time=0
   server_is_up=0
   start_time_out=240
 
   while [[ $wait_time -le ${start_time_out} ]]; do
+    kill -0 "$server_pid" 2>/dev/null || break
     if [ "$(check_server_running)" == "200" ]; then
       server_is_up=1
       break
@@ -461,12 +465,22 @@ function run_integration_tests() {
   fi
 
   ${cmdPrefix}${cmd} -m pytest -v tests/integration/$1/$4 --no-summary -x
-  echo "$1 - Finished All Integration Tests;  Stop/Kill MONAILabel Server..."
-  kill -9 $(ps -ef | grep monailabel | grep start_server | grep -v grep | awk '{print $2}')
-}
+  echo "$1 - Finished integration tests"
+)
 
 # network training/inference/eval integration tests
 if [ $doNetTests = true ]; then
+  # Exercise the installed package without importing the checkout or modifying local test data.
+  net_dir=$(mktemp -d)
+  trap 'rm -rf "$net_dir"' EXIT
+  mkdir -p "$net_dir/tests"
+  cp -R tests/__init__.py tests/setup.py tests/integration "$net_dir/tests/"
+  if [ -d tests/downloads ]; then
+    ln -s "$homedir/tests/downloads" "$net_dir/tests/downloads"
+  fi
+  cd "$net_dir"
+  unset PYTHONPATH
+  ${cmdPrefix}${PY_EXE} -c 'import monailabel; print("Testing installed package", monailabel.__file__)'
   # last argument: load SAM2 (downloads an 856MB checkpoint at startup); no integration test uses it
   run_integration_tests "radiology" "tests/data/dataset/local/spleen" "deepedit,segmentation_spleen,segmentation,deepgrow_2d,deepgrow_3d" "." false
   run_integration_tests "pathology" "tests/data/pathology" "segmentation_nuclei,nuclick,classification_nuclei" "." false

@@ -50,10 +50,20 @@ else:
     print("Building OHIF (SKIPPED)...")
 
 
+# The Docker build uses the pinned upstream SAM-2 distribution. Keep its internal
+# wheel metadata consistent with the dependencies installed in the runtime image.
+options = {}
+if os.environ.get("MONAI_LABEL_DOCKER_BUILD") == "1":
+    with open("requirements.txt") as requirements:
+        options["install_requires"] = [
+            line.strip() for line in requirements if line.strip() and not line.startswith("#")
+        ]
+
+
 setup(
     version=versioneer.get_version(),
     cmdclass=versioneer.get_cmdclass(),
-    packages=find_packages(exclude=("tests", "docs", "sample-apps", "plugins")),
+    packages=find_packages(include=("monailabel", "monailabel.*")),
     zip_safe=False,
     package_data={"monailabel": ["py.typed"]},
     include_package_data=True,
@@ -62,4 +72,5 @@ setup(
         "monailabel/scripts/monailabel.bat",
     ],
     data_files=data_files,
+    **options,
 )

@@ -74,7 +74,7 @@ jobs:
           find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --user --upgrade pip setuptools wheel
-          python -m pip install torch torchvision
+          python -m pip install "torch<2.16" torchvision
       - name: Build Package
         run: |
           ./runtests.sh --clean
@@ -90,8 +90,13 @@ jobs:
 
           # install from wheel
           python -m pip install "$tmp_dir"/monailabel*.whl
-          python -c 'import monailabel; monailabel.print_config()' 2>&1 | grep -iv "unknown"
-          python -c 'import monailabel; print(monailabel.__file__)'
+          # Verify the installed distribution outside the source tree.
+          (
+            cd "$tmp_dir"
+            python -m pip check
+            python -c 'import monailabel; monailabel.print_config(); print(monailabel.__file__)'
+            monailabel --version
+          )
 
           # install test utilities
           python -m pip install pytest

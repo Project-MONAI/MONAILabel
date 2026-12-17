@@ -72,6 +72,10 @@ jobs:
           DOCKER_BUILDKIT=0 docker build -t "projectmonai/monailabel:${IMAGE_TAG}" -f Dockerfile .
       - name: Verify
         run: |
+          if [[ "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            docker run --rm "projectmonai/monailabel:${IMAGE_TAG}" python -c \
+              'import monailabel, sys; assert monailabel.__version__ == sys.argv[1], monailabel.__version__' "$IMAGE_TAG"
+          fi
           docker run --rm -i --ipc=host --net=host -v "$(pwd)":/workspace "projectmonai/monailabel:${IMAGE_TAG}" /workspace/runtests.sh --net
       - name: Publish
         env:

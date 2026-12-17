@@ -35,13 +35,13 @@ RUN python -m pip install pip setuptools wheel twine
 RUN python -m pip install --no-cache-dir ninja torch --extra-index-url https://download.pytorch.org/whl/cpu
 ADD . /opt/monailabel/
 COPY --from=ohifbuild /opt/ohifv3/release /opt/monailabel/monailabel/endpoints/static/ohif
-RUN BUILD_OHIF=false python setup.py bdist_wheel --build-number $(date +'%Y%m%d%H%M')
+# Match the release wheel's script and data directories.
+RUN BUILD_OHIF=false MONAI_LABEL_DOCKER_BUILD=1 python setup.py bdist_wheel
 
 # Phase3: Build Final Docker
 FROM ${FINAL_IMAGE}
 LABEL maintainer="monai.contact@gmail.com"
 WORKDIR /opt/monailabel
-COPY requirements.txt /opt/monailabel/requirements.txt
 
 RUN apt update -y && apt install -y git curl openslide-tools python3 python-is-python3 python3-pip python3-venv
 
@@ -50,9 +50,9 @@ RUN apt update -y && apt install -y git curl openslide-tools python3 python-is-p
 RUN python3 -m venv --system-site-packages /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
 RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel
-RUN python -m pip install --no-cache-dir pytest torch torchvision torchaudio
+RUN python -m pip install --no-cache-dir pytest "torch<2.16" torchvision torchaudio
+COPY requirements.txt /opt/monailabel/requirements.txt
+RUN python -m pip install --no-cache-dir -r /opt/monailabel/requirements.txt
 
 COPY --from=build /opt/monailabel/dist/monailabel* /opt/monailabel/dist/
-RUN python -m pip install -v --no-cache-dir /opt/monailabel/dist/monailabel*.whl
-RUN python -m pip uninstall sam2 -y
-RUN python -m pip install -v --no-cache-dir -r /opt/monailabel/requirements.txt
+RUN python -m pip install --no-cache-dir --no-deps /opt/monailabel/dist/monailabel*.whl && python -m pip check
