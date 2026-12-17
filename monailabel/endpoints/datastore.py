@@ -101,6 +101,20 @@ def _upload(upload: UploadFile, suffix: str, name: str):
         yield path
 
 
+def _upload_params(params: str, user: Optional[str]) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(params) if params else {}
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid upload metadata")
+    if parsed is None:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Upload metadata must be an object")
+    if user:
+        parsed["user"] = user
+    return parsed
+
+
 def add_image(
     background_tasks: BackgroundTasks,
     image: Optional[str] = None,
@@ -121,9 +135,7 @@ def add_image(
     if not f"{image_id}{file_ext}".lower().endswith(allowed):
         raise HTTPException(status_code=400, detail=f"Invalid image file extension: {file_ext!r}")
     instance: MONAILabelApp = app_instance()
-    save_params: Dict[str, Any] = json.loads(params) if params else {}
-    if user:
-        save_params["user"] = user
+    save_params = _upload_params(params, user)
     with _upload(file, file_ext, "image") as image_file:
         image_id = instance.datastore().add_image(image_id, image_file, save_params)
     return {"image": image_id}
@@ -145,6 +157,7 @@ def save_label(
     user: Optional[str] = None,
 ):
     logger.info(f"Saving Label for {image} for tag: {tag} by {user}")
+    tag = tag or DefaultLabelTag.FINAL.value
     if not is_plain_filename(tag):
         raise HTTPException(status_code=400, detail="Invalid label tag")
     file_ext = "".join(pathlib.Path(label.filename).suffixes) if label.filename else ".nii.gz"
@@ -153,11 +166,7 @@ def save_label(
         raise HTTPException(status_code=400, detail="Invalid label file extension")
 
     instance: MONAILabelApp = app_instance()
-    save_params: Dict[str, Any] = json.loads(params) if params else {}
-    logger.info(f"Save Label params: {params}")
-
-    if user:
-        save_params["user"] = user
+    save_params = _upload_params(params, user)
     with _upload(label, file_ext, "label") as label_file:
         label_id = instance.datastore().save_label(image, label_file, tag, save_params)
     res = instance.on_save_label(image, label_id)

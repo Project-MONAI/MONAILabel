@@ -140,6 +140,27 @@ class TestDatastorePermissions(unittest.TestCase):
         self.assertEqual(self.client.get("/datastore/dataset").status_code, 403)
         self.assertEqual(self.save(), 403)
 
+    def test_label_replacement_cannot_change_another_records_file(self):
+        self.ds.add_image("case.review", str(self.image), {})
+        self.assertEqual(self.save(), 200)
+        self.as_user("bob")
+        response = self.client.put("/datastore/label?image=case.review", files={"label": ("mask.json", b"review")})
+        self.assertEqual(response.status_code, 200)
+        self.as_user("alice")
+        self.assertEqual(self.save(filename="mask.review.json"), 403)
+        self.assertEqual(self.ds.get_label("case.review", "final").read(), b"review")
+        self.assertEqual(self.ds.get_label("case", "final").read(), b"original")
+
+    def test_empty_tag_and_null_metadata_use_defaults(self):
+        url = "/datastore/label?image=case&tag="
+        files = {"label": ("label.nii.gz", b"label")}
+        for invalid in ("[]", "1", "invalid"):
+            self.assertEqual(self.client.put(url, data={"params": invalid}, files=files).status_code, 400)
+        self.assertEqual(self.client.put(url, data={"params": "null"}, files=files).status_code, 200)
+        self.assertEqual(self.ds.get_label_info("case", "final")["user"], "alice")
+        self.as_user("bob")
+        self.assertEqual(self.save(), 403)
+
     def test_local_mode_preserves_shared_edits(self):
         with patch.object(settings, "MONAI_LABEL_AUTH_ENABLE", False):
             self.assertEqual(self.save(), 200)
