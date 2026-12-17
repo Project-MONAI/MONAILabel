@@ -19,7 +19,7 @@ from typing import Callable
 
 import torch
 
-from monailabel.interfaces.datastore import Datastore, DefaultLabelTag
+from monailabel.interfaces.datastore import Datastore, DatastoreImageId, DefaultLabelTag
 from monailabel.utils.others.generic import handle_torch_linalg_multithread, name_to_device, remove_file
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,7 @@ class BatchInferTask:
             req["_id"] = idx
             req["_image_id"] = image_id
 
-            req["image"] = image_id
+            req["image"] = DatastoreImageId(image_id)
             req["save_label"] = True
             req["label_tag"] = label_tag
             req["logging"] = request.get("logging", "INFO")

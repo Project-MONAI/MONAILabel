@@ -21,7 +21,7 @@ from dicomweb_client import DICOMwebClient
 from pydicom.dataset import Dataset
 
 from monailabel.config import settings
-from monailabel.datastore.local import LocalDatastore
+from monailabel.datastore.local import ImageLabelModel, LocalDatastore
 from monailabel.datastore.utils.convert import binary_to_image, dicom_to_nifti, nifti_to_dicom_seg
 from monailabel.datastore.utils.dicom import dicom_web_download_series, dicom_web_upload_dcm
 from monailabel.interfaces.datastore import DefaultLabelTag
@@ -41,6 +41,9 @@ class DICOMwebClientX(DICOMwebClient):
 
 
 class DICOMWebDatastore(LocalDatastore):
+    # Cached series are shared copies. Access is governed by the remote service.
+    _local_ownership = False
+
     def __init__(
         self,
         client: DICOMwebClient,
@@ -178,7 +181,7 @@ class DICOMWebDatastore(LocalDatastore):
                 raise LabelNotFoundException(f"Label: {label_id} Tag: {label_tag} not found")
             return super().get_label_uri(label_id, label_tag)
 
-        self._series_dir(self._datastore.label_path(label_tag), label_id)
+        self._series_dir(self._label_dir(label_tag), label_id)
         # as for images: checked before the cache is read or anything is fetched
         if not self._label_in_scope(label_id):
             logger.warning(f"Label {label_id} is not for a series selected by the DICOMweb search filter")
@@ -187,7 +190,7 @@ class DICOMWebDatastore(LocalDatastore):
 
     def _label_uri(self, label_id: str, label_tag: str, image_id: str = "") -> str:
         logger.info(f"Label ID: {label_id} => {label_tag}")
-        label_dir = self._series_dir(self._datastore.label_path(label_tag), label_id)
+        label_dir = self._series_dir(self._label_dir(label_tag), label_id)
         logger.info(f"Label Dir (cache): {label_dir}")
 
         if not os.path.exists(label_dir) or not os.listdir(label_dir):
@@ -196,10 +199,8 @@ class DICOMWebDatastore(LocalDatastore):
         if not self._convert_to_nifti:
             return label_dir
 
-        label_nii_gz = os.path.realpath(
-            os.path.join(self._datastore.label_path(DefaultLabelTag.FINAL), f"{image_id}.nii.gz")
-        )
-        if not os.path.exists(label_nii_gz):
+        label_nii_gz = self._object_path(image_id, ".nii.gz", label_tag) if image_id else ""
+        if not label_nii_gz or not os.path.exists(label_nii_gz):
             label_nii_gz = dicom_to_nifti(label_dir, is_seg=True)
             if label_nii_gz:
                 super().save_label(image_id, label_nii_gz, label_tag, self._dicom_info(label_id))
@@ -337,6 +338,8 @@ class DICOMWebDatastore(LocalDatastore):
                 )
 
         invalid = set(super().get_labeled_images()) - {image_label["image"] for image_label in image_labels}
+        if self._enforce_filter():
+            invalid.intersection_update(self.list_images())
         logger.info(f"Invalid Labels: {invalid}")
         for e in invalid:
             logger.info(f"Label {e} not exist on remote;  Remove from local")
@@ -352,6 +355,10 @@ class DICOMWebDatastore(LocalDatastore):
                 label_id=image_label["label"], label_tag=DefaultLabelTag.FINAL, image_id=image_label["image"]
             )
 
-    def datalist(self, full_path=True) -> List[Dict[str, Any]]:
+    def _dataset_objects(self) -> Dict[str, ImageLabelModel]:
         self._download_labeled_data()
-        return super().datalist(full_path)
+        objects = super()._dataset_objects()
+        if self._enforce_filter():
+            selected = set(self.list_images())
+            objects = {key: obj for key, obj in objects.items() if key in selected}
+        return objects

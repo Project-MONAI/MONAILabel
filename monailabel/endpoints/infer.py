@@ -29,8 +29,9 @@ from monailabel.datastore.utils.convert import binary_to_image, nifti_to_dicom_s
 from monailabel.endpoints.session import session_for_user
 from monailabel.endpoints.user.auth import RBAC, User, can_annotate
 from monailabel.interfaces.app import MONAILabelApp
+from monailabel.interfaces.datastore import DatastoreImageId
 from monailabel.interfaces.utils.app import app_instance
-from monailabel.utils.others.generic import UnsafeRequestError, get_mime_type, remove_file
+from monailabel.utils.others.generic import UnsafeRequestError, get_mime_type, is_plain_filename, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +115,23 @@ def send_response(datastore, result, output, background_tasks):
     return Response(content=return_message.to_string(), media_type=return_message.content_type)
 
 
+def parse_infer_params(params):
+    """Only the endpoint selects the image, uploaded files and session."""
+    if not isinstance(params, dict) or "image" in params or "session" in params:
+        raise HTTPException(status_code=400, detail="Use the image, file or session_id input for inference")
+    if "label_tag" in params and not is_plain_filename(params["label_tag"]):
+        raise HTTPException(status_code=400, detail="Invalid label tag")
+    # Slicer sends the active segment name in JSON. Keep names separate from the
+    # label file consumed by image readers, including for a bare filename.
+    params = params.copy()
+    label = params.pop("label", None)
+    if label is not None and label != "":
+        if not is_plain_filename(label):
+            raise HTTPException(status_code=400, detail="Upload label files as multipart data")
+        params["label_name"] = label
+    return params
+
+
 def run_inference(
     background_tasks: BackgroundTasks,
     model: str,
@@ -126,12 +144,15 @@ def run_inference(
     can_save_label: bool = True,
     user: Optional[User] = None,
 ):
-    request: Dict[str, Any] = {"model": model, "image": image}
+    request: Dict[str, Any] = {"model": model, "image": DatastoreImageId(image)}
 
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
 
+    p = parse_infer_params(json.loads(params) if params else {})
     instance: MONAILabelApp = app_instance()
+    request.update(instance.info().get("config", {}).get("infer", {}))
+    request.update(p)
 
     if file:
         file_ext = "".join(pathlib.Path(file.filename).suffixes) if file.filename else ".nii.gz"
@@ -156,12 +177,6 @@ def run_inference(
             label_file = binary_to_image(image_uri, label_file)
 
         request["label"] = label_file
-
-    config = instance.info().get("config", {}).get("infer", {})
-    request.update(config)
-
-    p = json.loads(params) if params else {}
-    request.update(p)
 
     # saving the result as a label of the image is a datastore write: same role as PUT /datastore/label
     if not can_save_label:

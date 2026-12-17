@@ -52,6 +52,7 @@ class TestDICOMWebDatastorePathConfinement(unittest.TestCase):
         observer = getattr(self.datastore, "_observer", None)
         if observer is not None:
             observer.stop()
+            observer.join()
         shutil.rmtree(self.base, ignore_errors=True)
 
     def _bad_ids(self):

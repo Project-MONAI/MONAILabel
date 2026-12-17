@@ -9,10 +9,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import shutil
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import MagicMock, patch
 
 from pydicom.dataset import Dataset
@@ -71,6 +73,7 @@ class TestDICOMWebSearchFilter(unittest.TestCase):
         observer = getattr(self.datastore, "_observer", None)
         if observer is not None:
             observer.stop()
+            observer.join()
         shutil.rmtree(self.base, ignore_errors=True)
 
     def _datastore(self, search_filter):
@@ -205,10 +208,31 @@ class TestDICOMWebSearchFilter(unittest.TestCase):
             self.assertEqual(self.datastore.get_image_uri(MR1), cached)
             self.assertEqual(self.datastore.list_images(), [CT1])
 
+    def test_training_and_archive_use_the_same_filter_as_the_listing(self):
+        ds = self.datastore
+        for uid in (MR1, CT1):
+            LocalDatastore.add_image(ds, uid, self.label_file, {"patient": uid})
+            LocalDatastore.save_label(ds, uid, self.label_file, "final", {})
+        # Simulate an existing cache while the remote download has nothing to add.
+        with patch.object(ds, "_download_labeled_data"):
+            for full_path in (True, False):
+                pairs = ds.datalist(full_path)
+                self.assertEqual(len(pairs), 1)
+                self.assertIn(CT1, pairs[0]["image"])
+                self.assertIn(CT1, pairs[0]["label"])
+            filename = ds.get_dataset_archive(None)
+            self.addCleanup(os.unlink, filename)
+            with zipfile.ZipFile(filename) as archive:
+                self.assertNotIn(MR1, str(archive.namelist()))
+                self.assertEqual(list(json.loads(archive.read("metadata.json"))["objects"]), [CT1])
+            with patch.object(settings, "MONAI_LABEL_DICOMWEB_SEARCH_FILTER_ENFORCE", False):
+                self.assertEqual(len(ds.datalist()), 2)
+
     def test_empty_filter_is_every_series(self):
         observer = getattr(self.datastore, "_observer", None)
         if observer is not None:
             observer.stop()
+            observer.join()
         self.datastore = self._datastore({})
         cached = self._cache(MR1)
         self.assertEqual(self.datastore.get_image_uri(MR1), cached)

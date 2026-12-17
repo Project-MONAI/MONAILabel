@@ -21,6 +21,7 @@ from passlib.context import CryptContext
 from pydantic import BaseModel
 
 from monailabel.config import settings
+from monailabel.interfaces.datastore import DatastoreUser, current_user
 
 logger = logging.getLogger(__name__)
 
@@ -156,11 +157,23 @@ def can_annotate(user: User) -> bool:
     return not settings.MONAI_LABEL_AUTH_ENABLE or settings.MONAI_LABEL_AUTH_ROLE_ANNOTATOR in user.roles
 
 
+async def _request_user(user: User = Security(get_current_user)):
+    """Carry the authenticated identity through app callbacks and inference saves."""
+    if not settings.MONAI_LABEL_AUTH_ENABLE:
+        yield user
+        return
+    token = current_user.set(DatastoreUser(user.username, settings.MONAI_LABEL_AUTH_ROLE_ADMIN in user.roles))
+    try:
+        yield user
+    finally:
+        current_user.reset(token)
+
+
 class RBAC:
     def __init__(self, roles: Union[str, Sequence[str]]):
         self.roles = roles
 
-    async def __call__(self, user: User = Security(get_current_user)):
+    async def __call__(self, user: User = Security(_request_user)):
         if not settings.MONAI_LABEL_AUTH_ENABLE:
             return user
 

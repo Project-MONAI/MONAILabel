@@ -30,6 +30,8 @@ ubuntu_venv/
 # apps
 sample-apps/*/logs
 sample-apps/*/train
-sample-apps/*/model
+# Keep the tracked placeholders so Versioneer sees a clean checkout in Docker.
+sample-apps/*/model/*
+!sample-apps/*/model/.gitignore
 docs/build
 docs/source/apidocs
