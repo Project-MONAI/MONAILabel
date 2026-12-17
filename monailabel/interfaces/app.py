@@ -38,8 +38,8 @@ from monailabel.datastore.dicom import DICOMwebClientX, DICOMWebDatastore
 from monailabel.datastore.dsa import DSADatastore
 from monailabel.datastore.local import LocalDatastore
 from monailabel.datastore.xnat import XNATDatastore
-from monailabel.interfaces.datastore import Datastore, DefaultLabelTag
-from monailabel.interfaces.exception import MONAILabelError, MONAILabelException
+from monailabel.interfaces.datastore import Datastore, DatastoreImageId, DefaultLabelTag
+from monailabel.interfaces.exception import ImageNotFoundException, MONAILabelError, MONAILabelException
 from monailabel.interfaces.tasks.batch_infer import BatchInferImageType, BatchInferTask
 from monailabel.interfaces.tasks.infer_v2 import InferTask
 from monailabel.interfaces.tasks.scoring import ScoringMethod
@@ -289,10 +289,13 @@ class MONAILabelApp:
         image_id = request["image"]
         if isinstance(image_id, str):
             datastore = datastore if datastore else self.datastore()
-            if os.path.exists(image_id):
+            # Only uploads, authorized sessions and direct Python calls can supply local paths.
+            if not isinstance(image_id, DatastoreImageId) and os.path.exists(image_id):
                 request["save_label"] = False
             else:
-                request["image"] = datastore.get_image_uri(request["image"])
+                request["image"] = datastore.get_image_uri(str(image_id))
+                if not request["image"]:
+                    raise ImageNotFoundException("Image not found")
 
             if os.path.isdir(request["image"]):
                 logger.info("Input is a Directory; Consider it as DICOM")
@@ -633,9 +636,11 @@ class MONAILabelApp:
             return res
 
         request = copy.deepcopy(request)
-        if not os.path.exists(image):
+        if isinstance(image, DatastoreImageId) or not os.path.exists(image):
             datastore = datastore if datastore else self.datastore()
-            image = datastore.get_image_uri(request["image"])
+            image = datastore.get_image_uri(str(img_id))
+            if not image:
+                raise ImageNotFoundException("Image not found")
 
         # Possibly region (e.g. DSA)
         if not os.path.exists(image):

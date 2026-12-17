@@ -37,10 +37,22 @@ def status(all: bool = False, check_if_running: bool = False):
     return res
 
 
+def _check_train_params(params):
+    # The Python training API accepts dataset files and lists of file paths from the
+    # application. HTTP requests must use the configured datastore instead.
+    if params is not None and (not isinstance(params, dict) or "train_ds" in params or "val_ds" in params):
+        raise HTTPException(status_code=400, detail="Training and validation datasets are configured by the server")
+
+
 def run(params: Optional[dict] = None, run_sync: Optional[bool] = False):
+    _check_train_params(params)
     instance: MONAILabelApp = app_instance()
+    models = instance.info()["trainers"]
+    # Validate all model overrides before starting the first task.
+    for model in models:
+        _check_train_params(params.get(model) if params else None)
     result = {}
-    for model in instance.info()["trainers"]:
+    for model in models:
         request = {"model": model}
         if params and params.get(model):
             request.update(params[model])
@@ -52,6 +64,7 @@ def run(params: Optional[dict] = None, run_sync: Optional[bool] = False):
 def run_model(
     model: str, params: Optional[dict] = None, run_sync: Optional[bool] = False, enqueue: Optional[bool] = False
 ):
+    _check_train_params(params)
     request = {"model": model} if model else {}
     res, detail = AsyncTask.run("train", request=request, params=params, force_sync=run_sync, enqueue=enqueue)
     if res is None:

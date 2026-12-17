@@ -39,6 +39,29 @@ Refer to [MONAI Label Tutorial](https://github.com/Project-MONAI/tutorials/tree/
 > closed, trusted local area network (LAN). Do not expose the MONAI Label server, or any proxy in front of it, to the
 > public internet.
 
+### Server access and shared studies
+
+`monailabel start_server` listens on `127.0.0.1` by default when authentication is disabled.
+Anyone who can reach an unauthenticated server has full access. For a shared deployment, configure
+authentication (`MONAI_LABEL_AUTH_ENABLE=true`), TLS and network restrictions. With authentication
+enabled the default bind address is `0.0.0.0`. Use `--host` to choose a specific interface.
+For Docker bridge networking, publish only to the intended host interface and explicitly set the
+server bind address inside the container. If you start Uvicorn directly, configure its bind address separately.
+
+A datastore is a shared workspace. Only put studies together if every user with read access may
+see all of them. Use separate deployments and storage credentials for separate access groups.
+
+* The user role can read studies and labels. The annotator role can upload images, edit image metadata,
+  save annotations and download the dataset. Deleting studies or labels requires the admin role.
+* With authentication enabled, the local datastore records the authenticated username for each new
+  image and label tag pair. Editing that label or its metadata requires the original author or an
+  admin with the required write role. The same check applies to labels saved during inference.
+  Existing labels without a verified author require an admin. Use stable, unique usernames.
+* Replacing an existing local image requires an admin with the upload role and preserves its labels.
+  Assign each required role explicitly. Admin privileges do not imply the annotator role.
+* Remote services govern permissions on their stored data. Configure their credentials and dataset
+  scope separately. Restrict filesystem access to the datastore, index and server configuration.
+
 ### Table of Contents
 - [Overview](#overview)
   - [Highlights and Features](#highlights-and-features)

@@ -51,7 +51,8 @@ class Main:
             help="config for the app.  Example: --conf key1 value1 --conf key2 value2",
         )
 
-        parser.add_argument("-i", "--host", default="0.0.0.0", type=str, help="Server IP")
+        host = "0.0.0.0" if settings.MONAI_LABEL_AUTH_ENABLE else "127.0.0.1"
+        parser.add_argument("-i", "--host", default=host, type=str, help=f"Server IP (default: {host})")
         parser.add_argument("-p", "--port", default=8000, type=int, help="Server Port")
 
         parser.add_argument("--uvicorn_app", default="monailabel.app:app", type=str, help="Uvicorn App (<path>:<app>)")
@@ -239,6 +240,13 @@ class Main:
 
         if args.dryrun:
             return
+
+        if not settings.MONAI_LABEL_AUTH_ENABLE and args.host not in ("127.0.0.1", "::1", "localhost"):
+            logger.warning(
+                "Authentication is disabled. Anyone who can reach %s may read, modify or delete studies. "
+                "Restrict network access or enable MONAI_LABEL_AUTH_ENABLE.",
+                args.host,
+            )
 
         uvicorn.run(
             args.uvicorn_app,

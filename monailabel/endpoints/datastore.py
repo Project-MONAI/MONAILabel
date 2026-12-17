@@ -15,10 +15,11 @@ import os
 import pathlib
 import shutil
 import tempfile
+from contextlib import contextmanager
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.background import BackgroundTasks
 from fastapi.responses import FileResponse
 
@@ -84,12 +85,20 @@ IMAGE_EXTENSIONS = (
 )
 
 
-def _check_upload(path: str, name: str):
-    try:
-        check_image_file(path, name)
-    except UnsafeRequestError as e:
-        remove_file(path)
-        raise HTTPException(status_code=400, detail=str(e))
+@contextmanager
+def _upload(upload: UploadFile, suffix: str, name: str):
+    # Clean up rejected writes too. Response background tasks only run on success.
+    if not is_plain_filename("upload" + suffix):
+        raise HTTPException(status_code=400, detail=f"Invalid {name} file name")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "upload" + suffix)
+        with open(path, "wb") as buffer:
+            shutil.copyfileobj(upload.file, buffer)
+        try:
+            check_image_file(path, name)
+        except UnsafeRequestError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        yield path
 
 
 def add_image(
@@ -111,18 +120,12 @@ def add_image(
     allowed = tuple(e.lstrip("*").lower() for e in settings.MONAI_LABEL_DATASTORE_FILE_EXT) + IMAGE_EXTENSIONS
     if not f"{image_id}{file_ext}".lower().endswith(allowed):
         raise HTTPException(status_code=400, detail=f"Invalid image file extension: {file_ext!r}")
-    image_file = tempfile.NamedTemporaryFile(suffix=file_ext).name
-
-    with open(image_file, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        background_tasks.add_task(remove_file, image_file)
-    _check_upload(image_file, "image")
-
     instance: MONAILabelApp = app_instance()
     save_params: Dict[str, Any] = json.loads(params) if params else {}
     if user:
         save_params["user"] = user
-    image_id = instance.datastore().add_image(image_id, image_file, save_params)
+    with _upload(file, file_ext, "image") as image_file:
+        image_id = instance.datastore().add_image(image_id, image_file, save_params)
     return {"image": image_id}
 
 
@@ -142,20 +145,21 @@ def save_label(
     user: Optional[str] = None,
 ):
     logger.info(f"Saving Label for {image} for tag: {tag} by {user}")
+    if not is_plain_filename(tag):
+        raise HTTPException(status_code=400, detail="Invalid label tag")
     file_ext = "".join(pathlib.Path(label.filename).suffixes) if label.filename else ".nii.gz"
-    label_file = tempfile.NamedTemporaryFile(suffix=file_ext).name
-    tag = tag if tag else DefaultLabelTag.FINAL.value
-
-    with open(label_file, "wb") as buffer:
-        shutil.copyfileobj(label.file, buffer)
-        background_tasks.add_task(remove_file, label_file)
-    _check_upload(label_file, "label")
+    allowed = tuple(e.lstrip("*").lower() for e in settings.MONAI_LABEL_DATASTORE_FILE_EXT) + IMAGE_EXTENSIONS
+    if not file_ext.lower().endswith(allowed + (".json", ".xml", ".csv", ".bin", ".geojson")):
+        raise HTTPException(status_code=400, detail="Invalid label file extension")
 
     instance: MONAILabelApp = app_instance()
     save_params: Dict[str, Any] = json.loads(params) if params else {}
     logger.info(f"Save Label params: {params}")
 
-    label_id = instance.datastore().save_label(image, label_file, tag, save_params)
+    if user:
+        save_params["user"] = user
+    with _upload(label, file_ext, "label") as label_file:
+        label_id = instance.datastore().save_label(image, label_file, tag, save_params)
     res = instance.on_save_label(image, label_id)
     res = res if res else {}
     res.update(
@@ -367,7 +371,7 @@ async def api_update_label_info(
 @router.get("/dataset", summary=f"{RBAC_ANNOTATOR}Download full dataset as ZIP archive")
 async def api_download_dataset(
     background_tasks: BackgroundTasks,
-    limit_cases: Optional[int] = None,
+    limit_cases: Optional[int] = Query(None, gt=0),
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_ANNOTATOR)),
 ):
     return download_dataset(background_tasks, limit_cases)

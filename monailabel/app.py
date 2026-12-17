@@ -38,8 +38,9 @@ from monailabel.endpoints import (
     wsi_infer,
 )
 from monailabel.endpoints.user.auth import RBAC, User
-from monailabel.interfaces.exception import ImageNotFoundException, LabelNotFoundException
+from monailabel.interfaces.exception import DatastorePermissionError, ImageNotFoundException, LabelNotFoundException
 from monailabel.interfaces.utils.app import app_instance, clear_cache
+from monailabel.utils.others.generic import UnsafeRequestError
 
 # browsers send the Origin without a trailing slash; pydantic's url type adds one, which would never match
 origins = (
@@ -77,6 +78,16 @@ app = FastAPI(
         )
     ],
 )
+
+
+@app.exception_handler(DatastorePermissionError)
+async def forbidden(request: Request, exc: DatastorePermissionError):
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+
+@app.exception_handler(UnsafeRequestError)
+async def bad_request(request: Request, exc: UnsafeRequestError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
 @app.exception_handler(ImageNotFoundException)

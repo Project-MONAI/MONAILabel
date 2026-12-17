@@ -16,11 +16,14 @@ import ipaddress
 import os
 import shutil
 import ssl
+import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -89,6 +92,22 @@ def _slicer_client():
     return module
 
 
+def _cellprofiler_client():
+    path = os.path.join(BASE_DIR, "plugins", "cellprofiler", "runvista2d.py")
+    spec = importlib.util.spec_from_file_location("cellprofiler_client_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    # Only the host application's UI classes are stubbed. Use the plugin's actual network client.
+    stubs = {
+        "cellprofiler_core.module.image_segmentation": SimpleNamespace(ImageSegmentation=object),
+        "cellprofiler_core.object": SimpleNamespace(Objects=object),
+        "cellprofiler_core.setting.choice": SimpleNamespace(Choice=object),
+        "cellprofiler_core.setting.text": SimpleNamespace(Text=object),
+    }
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
 class TestClientTlsVerify(unittest.TestCase):
     """An https server has to present a certificate that the client trusts, unless that is switched off."""
 
@@ -108,7 +127,7 @@ class TestClientTlsVerify(unittest.TestCase):
         cls.url = f"https://127.0.0.1:{cls.server.server_address[1]}"
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
-        cls.clients = [main_client, _slicer_client()]
+        cls.clients = [main_client, _slicer_client(), _cellprofiler_client()]
 
     @classmethod
     def tearDownClass(cls):
@@ -153,6 +172,16 @@ class TestClientTlsVerify(unittest.TestCase):
             for call in self._calls(module):
                 with self._env("false"):
                     self.assertEqual(call()[0], 200)
+
+    def test_uploads_also_verify_certificates(self):
+        for module in self.clients:
+            for method in ("POST", "PUT"):
+                args = (method, self.url, "/session", {}, [self.cert_file])
+                with self.subTest(client=module.__name__, method=method):
+                    with self._env(None), self.assertRaises(requests.exceptions.SSLError):
+                        module.MONAILabelUtils.http_upload(*args)
+                    with self._env(self.cert_file):
+                        self.assertEqual(module.MONAILabelUtils.http_upload(*args)[0], 200)
 
     def test_setting_values(self):
         utils = main_client.MONAILabelUtils
