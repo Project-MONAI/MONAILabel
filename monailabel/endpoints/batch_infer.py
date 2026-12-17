@@ -16,7 +16,7 @@ import torch
 from fastapi import APIRouter, Depends, HTTPException
 
 from monailabel.config import RBAC_ADMIN, RBAC_USER, settings
-from monailabel.endpoints.infer import check_infer_params
+from monailabel.endpoints.infer import parse_infer_params
 from monailabel.endpoints.user.auth import RBAC, User
 from monailabel.interfaces.datastore import DefaultLabelTag
 from monailabel.interfaces.tasks.batch_infer import BatchInferImageType
@@ -44,7 +44,8 @@ def run(
     params: Optional[dict] = None,
     run_sync: Optional[bool] = False,
 ):
-    check_infer_params(params or {})
+    if params is not None:
+        params = parse_infer_params(params)
     request = {"model": model, "images": images}
     res, detail = AsyncTask.run("batch_infer", request=request, params=params, force_sync=run_sync)
     if res is None:

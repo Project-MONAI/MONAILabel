@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from monailabel.config import RBAC_USER, settings
-from monailabel.endpoints.infer import check_infer_params
+from monailabel.endpoints.infer import parse_infer_params
 from monailabel.endpoints.session import session_for_user
 from monailabel.endpoints.user.auth import RBAC, User, can_annotate
 from monailabel.interfaces.app import MONAILabelApp
@@ -92,7 +92,7 @@ def run_wsi_inference(
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
 
-    check_infer_params(wsi.params or {})
+    params = parse_infer_params(wsi.params or {})
     instance: MONAILabelApp = app_instance()
 
     if file and file.filename:
@@ -107,8 +107,7 @@ def run_wsi_inference(
     config = instance.info().get("config", {}).get("infer", {})
     request.update(config)
     request.update(wsi.model_dump(exclude={"params"}))
-    if wsi.params:
-        request.update(wsi.params)
+    request.update(params)
 
     # saving the result as a label of the image is a datastore write: same role as PUT /datastore/label
     if not can_save_label:

@@ -62,6 +62,11 @@ see all of them. Use separate deployments and storage credentials for separate a
 * Remote services govern permissions on their stored data. Configure their credentials and dataset
   scope separately. Restrict filesystem access to the datastore, index and server configuration.
 
+For HTTP inference, supply a datastore image ID, a multipart upload or an authorized session.
+Custom inference tasks receive the active segment name from the JSON `label` parameter as
+`label_name`. The `label` file input is reserved for multipart uploads. Configure training and
+validation datasets on the server.
+
 ### Table of Contents
 - [Overview](#overview)
   - [Highlights and Features](#highlights-and-features)

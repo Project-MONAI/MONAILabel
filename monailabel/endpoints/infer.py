@@ -115,16 +115,21 @@ def send_response(datastore, result, output, background_tasks):
     return Response(content=return_message.to_string(), media_type=return_message.content_type)
 
 
-def check_infer_params(params):
+def parse_infer_params(params):
     """Only the endpoint selects the image, uploaded files and session."""
     if not isinstance(params, dict) or "image" in params or "session" in params:
         raise HTTPException(status_code=400, detail="Use the image, file or session_id input for inference")
-    # Slicer also sends the name of the active class in the label field.
-    label = params.get("label")
-    if label is not None and label != "" and (not is_plain_filename(label) or os.path.exists(label)):
-        raise HTTPException(status_code=400, detail="Upload label files as multipart data")
     if "label_tag" in params and not is_plain_filename(params["label_tag"]):
         raise HTTPException(status_code=400, detail="Invalid label tag")
+    # Slicer sends the active segment name in JSON. Keep names separate from the
+    # label file consumed by image readers, including for a bare filename.
+    params = params.copy()
+    label = params.pop("label", None)
+    if label is not None and label != "":
+        if not is_plain_filename(label):
+            raise HTTPException(status_code=400, detail="Upload label files as multipart data")
+        params["label_name"] = label
+    return params
 
 
 def run_inference(
@@ -144,8 +149,7 @@ def run_inference(
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
 
-    p = json.loads(params) if params else {}
-    check_infer_params(p)
+    p = parse_infer_params(json.loads(params) if params else {})
     instance: MONAILabelApp = app_instance()
     request.update(instance.info().get("config", {}).get("infer", {}))
     request.update(p)

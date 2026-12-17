@@ -66,7 +66,25 @@ class TestRequestInputs(unittest.TestCase):
         self._infer("case", {"label": "spleen"})
         args = self.task.call_args.args[0]
         self.assertEqual(args["image"], str(self.path))
-        self.assertEqual(args["label"], "spleen")
+        self.assertEqual(args["label_name"], "spleen")
+        self.assertNotIn("label", args)
+
+    def test_class_names_do_not_become_local_label_files(self):
+        for wsi in (False, True):
+            self._infer("case", {"label": "example.nii"}, wsi)
+            args = self.task.call_args.args[0]
+            self.assertEqual(args["label_name"], "example.nii")
+            self.assertNotIn("label", args)
+
+    def test_multipart_label_is_the_only_label_file(self):
+        upload = UploadFile(io.BytesIO(b"annotation"), filename="mask.nii.gz")
+        infer.run_inference(
+            BackgroundTasks(), "example", image="case", params='{"label": "spleen"}', file=None, label=upload
+        )
+        args = self.task.call_args.args[0]
+        self.addCleanup(os.unlink, args["label"])
+        self.assertEqual(Path(args["label"]).read_bytes(), b"annotation")
+        self.assertEqual(args["label_name"], "spleen")
 
     def test_local_python_calls_and_uploads_can_still_use_files(self):
         self.app.infer({"model": "example", "image": str(self.path)})
