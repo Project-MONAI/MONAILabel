@@ -91,6 +91,14 @@ class TestModelUploads(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"approved")
         self.assertEqual(list(self.target.parent.iterdir()), [self.target])
 
+    def test_failed_replacement_cleans_up_verified_upload(self):
+        settings.MONAI_LABEL_MODEL_UPLOAD_SHA256["seg"] = self.digest
+        with patch.object(model.os, "replace", side_effect=PermissionError("model is in use")) as replace:
+            with self.assertRaises(PermissionError):
+                self.upload()
+        replace.assert_called_once()
+        self.assert_original()
+
     def test_interrupted_upload_preserves_existing_model(self):
         settings.MONAI_LABEL_MODEL_UPLOAD_SHA256["seg"] = self.digest
         with patch.object(model.shutil, "copyfileobj", side_effect=OSError("interrupted")):

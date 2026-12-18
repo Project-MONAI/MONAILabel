@@ -16,11 +16,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi import BackgroundTasks, HTTPException
+from fastapi.testclient import TestClient
 
 from monailabel.config import settings
-from monailabel.endpoints import infer, wsi_infer
+from monailabel.endpoints import infer, train, wsi_infer
 from monailabel.endpoints.proxy import proxy_dicom
-from monailabel.endpoints.user.auth import DEFAULT_USER, RBAC, User, can_annotate
+from monailabel.endpoints.user.auth import DEFAULT_USER, RBAC, User, can_annotate, get_current_user
 
 from .context import BasicEndpointTestSuite
 
@@ -114,6 +115,25 @@ class TestRolesForWrites(unittest.TestCase):
             {k.lower(): v for k, v in sent.items()},
             {"content-type": "multipart/related; boundary=x", "accept": "application/dicom+json"},
         )
+
+    def test_training_changes_require_admin_before_dispatch(self):
+        from monailabel.app import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        actions = (
+            ("POST", "/train/", "run"),
+            ("POST", "/train/seg", "run_model"),
+            ("DELETE", "/train/", "stop"),
+        )
+        for method, path, handler in actions:
+            with self.subTest(method=method, path=path), patch.object(train, handler, return_value={}) as dispatch:
+                with patch.dict(app.dependency_overrides, {get_current_user: lambda: ANNOTATOR}):
+                    self.assertEqual(client.request(method, path).status_code, 403)
+                dispatch.assert_not_called()
+                with patch.dict(app.dependency_overrides, {get_current_user: lambda: ADMIN}):
+                    self.assertEqual(client.request(method, path).status_code, 200)
+                dispatch.assert_called_once()
 
     def test_reload_needs_the_admin_role(self):
         from monailabel.app import app
