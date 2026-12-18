@@ -26,7 +26,7 @@ from monai.handlers import CheckpointLoader
 
 from monailabel.config import settings
 from monailabel.interfaces.datastore import Datastore
-from monailabel.interfaces.tasks.train import TrainTask
+from monailabel.interfaces.tasks.train import TrainTask, check_tracking_uri, get_tracking_backend
 from monailabel.utils.others.class_utils import unload_module
 from monailabel.utils.others.generic import (
     UnsafeConfigValueError,
@@ -147,12 +147,7 @@ class BundleTrainTask(TrainTask):
             "val_split": 0.2,  # VALIDATION SPLIT; -1 TO USE DEFAULT FROM BUNDLE
             "multi_gpu": True,  # USE MULTI-GPU
             "gpus": "all",  # COMMA SEPARATE DEVICE INDEX
-            "tracking": (
-                ["mlflow", "None"]
-                if self.enable_tracking and settings.MONAI_LABEL_TRACKING_ENABLED
-                else ["None", "mlflow"]
-            ),
-            "tracking_uri": settings.MONAI_LABEL_TRACKING_URI,
+            "tracking": ["mlflow", "None"] if self.enable_tracking else ["None", "mlflow"],
             "tracking_experiment_name": "",
             "run_id": "",  # bundle run id, if different from default
             "model_filename": pytorch_models,
@@ -162,6 +157,9 @@ class BundleTrainTask(TrainTask):
             if self.bundle_config.get(k):
                 config_options.update(self.bundle_config.get_parsed_content(k, instantiate=True))  # type: ignore
 
+        config_options.pop("tracking_uri", None)
+        if not settings.MONAI_LABEL_TRACKING_ENABLED:
+            config_options["tracking"] = ["None"]
         return config_options
 
     def _fetch_datalist(self, request, datastore: Datastore):
@@ -217,6 +215,7 @@ class BundleTrainTask(TrainTask):
                 train_handlers.insert(0, loader)
 
     def __call__(self, request, datastore: Datastore):
+        check_tracking_uri(request)
         logger.info(f"Train Request: {request}")
         ds = self._fetch_datalist(request, datastore)
         train_ds, val_ds = self._partition_datalist(ds, request)
@@ -244,23 +243,14 @@ class BundleTrainTask(TrainTask):
         device = name_to_device(check_config_value(request.get("device", "cuda"), "device"))
         logger.info(f"Using device: {device}; Type: {type(device)}")
 
-        tracking = request.get(
-            "tracking", "mlflow" if self.enable_tracking and settings.MONAI_LABEL_TRACKING_ENABLED else ""
-        )
-        tracking = tracking[0] if isinstance(tracking, list) else tracking
-        # MONAI loads any other string as a tracking settings *file*, i.e. as more bundle config to evaluate
-        tracking = "mlflow" if isinstance(tracking, str) and tracking.lower() == "mlflow" else None
-        tracking_uri = request.get("tracking_uri")
-        tracking_uri = check_config_value(
-            tracking_uri if tracking_uri else settings.MONAI_LABEL_TRACKING_URI, "tracking_uri"
-        )
+        tracking = get_tracking_backend(request, "mlflow" if self.enable_tracking else None)
+        tracking_uri = check_config_value(settings.MONAI_LABEL_TRACKING_URI, "tracking_uri")
         tracking_experiment_name = request.get("tracking_experiment_name")
         tracking_experiment_name = check_config_value(
             tracking_experiment_name if tracking_experiment_name else request.get("model"), "tracking_experiment_name"
         )
         tracking_run_name = check_config_value(request.get("tracking_run_name"), "tracking_run_name")
         logger.info(f"(Experiment Management) Tracking: {tracking}")
-        logger.info(f"(Experiment Management) Tracking URI: {tracking_uri}")
         logger.info(f"(Experiment Management) Experiment Name: {tracking_experiment_name}")
         logger.info(f"(Experiment Management) Run Name: {tracking_run_name}")
 
@@ -286,7 +276,9 @@ class BundleTrainTask(TrainTask):
         for k in self.const.key_displayable_configs():
             if self.bundle_config.get(k):
                 displayable_configs = self.bundle_config.get_parsed_content(k, instantiate=True)
-                overrides[k] = {c: check_config_value(request[c], c) for c in displayable_configs.keys()}
+                overrides[k] = {
+                    c: check_config_value(request[c], c) for c in displayable_configs if c != "tracking_uri"
+                }
 
         if tracking:
             overrides[self.const.key_tracking()] = tracking

@@ -11,7 +11,7 @@
 
 monai[nibabel, skimage, pillow, tensorboard, gdown, ignite, torchvision, tqdm, lmdb, psutil, openslide, fire, mlflow]>=1.4.0
 # Keep the PyTorch and ITK requirements in sync with setup.cfg.
-torch<2.16
+torch>=2.6,<2.16
 itk-io>=5.2
 itk-registration>=5.2
 itk-segmentation>=5.2

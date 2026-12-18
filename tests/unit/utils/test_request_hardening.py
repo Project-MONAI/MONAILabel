@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from monailabel.client.client import MONAILabelUtils
+from monailabel.config import settings
 from monailabel.datastore.cvat import CVATDatastore
 from monailabel.datastore.dsa import DSADatastore, is_object_id
 from monailabel.datastore.local import LocalDatastore
@@ -195,6 +196,7 @@ class TestBundleTrainHardening(BundleFixture):
             task(base, datastore)
         return single, multi
 
+    @patch.object(settings, "MONAI_LABEL_TRACKING_ENABLED", True)
     def test_tracking_is_mlflow_or_nothing(self):
         # MONAI loads any other string as a config file (tracking settings), i.e. as bundle config to evaluate
         settings_file = os.path.join(self.base, "tracking.json")
@@ -207,6 +209,20 @@ class TestBundleTrainHardening(BundleFixture):
             single, _ = self._run(tracking=value)
             self.assertEqual(single.call_args.args[1]["tracking"], "mlflow")
 
+    @patch.object(settings, "MONAI_LABEL_TRACKING_URI", "https://tracking.example.org")
+    def test_tracking_destination_is_private_server_configuration(self):
+        task = self._task()
+        self.assertNotIn("tracking_uri", task.config())
+        with self.assertRaises(UnsafeConfigValueError):
+            self._run(task, tracking="mlflow", tracking_uri="https://other.example.org")
+        with patch.object(settings, "MONAI_LABEL_TRACKING_ENABLED", True):
+            single, _ = self._run(task, tracking="mlflow", tracking_uri="")
+            self.assertEqual(single.call_args.args[1]["tracking_uri"], settings.MONAI_LABEL_TRACKING_URI)
+        with patch.object(settings, "MONAI_LABEL_TRACKING_ENABLED", False):
+            single, _ = self._run(task, tracking="mlflow")
+            self.assertNotIn("tracking", single.call_args.args[1])
+            self.assertNotIn("tracking_uri", single.call_args.args[1])
+
     def test_run_id_is_a_config_id(self):
         for value in ("--config_file=/tmp/x.json", "--tracking={'a':1}", "run --x", "'run'", "", "run;id", ["run"], 1):
             with self.assertRaises(UnsafeConfigValueError, msg=repr(value)):
@@ -214,10 +230,11 @@ class TestBundleTrainHardening(BundleFixture):
         single, _ = self._run(run_id="train#trainer")
         single.assert_called_once()
 
+    @patch.object(settings, "MONAI_LABEL_TRACKING_ENABLED", True)
+    @patch.object(settings, "MONAI_LABEL_TRACKING_URI", "https://tracking.example.org")
     def test_multi_gpu_command_line_has_no_client_strings(self):
         # python-fire parses the command line again: "--x=y" is an override, quoted text and {..} are evaluated
         client_values = {
-            "tracking_uri": "'" + self.expression_writing_marker() + "'",
             "tracking_experiment_name": "--config_file=/tmp/x.json",
             "tracking_run_name": "{'_target_': 'os.system'}",
         }
@@ -231,7 +248,9 @@ class TestBundleTrainHardening(BundleFixture):
         # the values are in the exported config file instead, as plain strings
         with open(os.path.join(self.bundle, "configs", "monailabel_train.json")) as fp:
             exported = json.load(fp)
-        self.assertEqual(exported["tracking_uri"], client_values["tracking_uri"])
+        self.assertEqual(exported["tracking_uri"], settings.MONAI_LABEL_TRACKING_URI)
+        self.assertEqual(exported["experiment_name"], client_values["tracking_experiment_name"])
+        self.assertEqual(exported["run_name"], client_values["tracking_run_name"])
 
     def test_detection_boxes_from_label_files_are_numbers(self):
         task = self._task()

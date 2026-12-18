@@ -11,20 +11,19 @@
 
 import logging
 import os
-import pathlib
 import shutil
 import tempfile
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
-from fastapi.background import BackgroundTasks
 from fastapi.responses import FileResponse
 
 from monailabel.config import RBAC_ADMIN, settings
 from monailabel.endpoints.user.auth import RBAC, User
 from monailabel.interfaces.app import MONAILabelApp
 from monailabel.interfaces.utils.app import app_instance
-from monailabel.utils.others.generic import file_checksum, file_ext, get_mime_type, remove_file
+from monailabel.utils.others.generic import file_checksum, file_ext, get_mime_type
 
 logger = logging.getLogger(__name__)
 
@@ -55,28 +54,28 @@ def download_model(model: str):
     return FileResponse(file, media_type=get_mime_type(file), filename=filename)
 
 
-def update_model(background_tasks: BackgroundTasks, model: str, file: UploadFile):
-    ext = "".join(pathlib.Path(file.filename).suffixes) if file.filename else ".pt"
-    model_file = tempfile.NamedTemporaryFile(suffix=ext).name
+def update_model(model: str, file: UploadFile):
+    expected = settings.MONAI_LABEL_MODEL_UPLOAD_SHA256.get(model)
+    if not settings.MONAI_LABEL_AUTH_ENABLE or not expected:
+        raise HTTPException(status_code=403, detail="Model uploads are disabled for this model")
 
-    with open(model_file, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        background_tasks.add_task(remove_file, model_file)
+    destination = app_instance().model_file(model, validate=False)
+    if not destination:
+        raise HTTPException(status_code=404, detail="Model file is not configured")
 
-    instance: MONAILabelApp = app_instance()
-    prev_file = instance.model_file(model, validate=False)
-    if not prev_file:
-        raise HTTPException(status_code=500, detail=f"Model File Name NOT configured for {model}")
-
-    if not os.path.exists(prev_file):
-        logger.info(f"Previous Model File [{prev_file}] NOT Found for {model}; Adding new one!")
-
-    logger.info(f"Updating Model File for model: {model}; {model_file} => {prev_file}")
-    shutil.copy(model_file, prev_file)
-
-    s = os.stat(prev_file)
-    checksum = file_checksum(prev_file)
-    return {"checksum": checksum, "modified_time": int(s.st_mtime)}
+    # Never deserialize an upload to decide whether to trust it. This also covers TorchScript models.
+    # A subdirectory keeps the unverified upload out of the selectable model filenames.
+    # Keep it on the same filesystem so publication is atomic.
+    with tempfile.TemporaryDirectory(dir=Path(destination).parent) as staging:
+        staged = Path(staging) / "upload"
+        with staged.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        checksum = file_checksum(staged)
+        if checksum != f"SHA256:{expected.lower()}":
+            raise HTTPException(status_code=400, detail="Model file does not match the configured SHA-256")
+        modified_time = int(staged.stat().st_mtime)
+        os.replace(staged, destination)
+        return {"checksum": checksum, "modified_time": modified_time}
 
 
 def delete_model(model: str):
@@ -108,13 +107,12 @@ async def api_model_info(
 
 
 @router.put("/{model}", summary=f"{RBAC_ADMIN}Upload/Update Model File")
-async def api_update_model(
-    background_tasks: BackgroundTasks,
+def api_update_model(
     model: str,
     file: UploadFile,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_ADMIN)),
 ):
-    return update_model(background_tasks, model, file)
+    return update_model(model, file)
 
 
 @router.delete("/{model}", summary=f"{RBAC_ADMIN}Delete Model File")

@@ -67,6 +67,26 @@ Custom inference tasks receive the active segment name from the JSON `label` par
 `label_name`. The `label` file input is reserved for multipart uploads. Configure training and
 validation datasets on the server.
 
+### Model updates and training
+
+HTTP model uploads are disabled by default. To enable updates for a specific model, enable
+authentication, give the operator the admin role, and set `MONAI_LABEL_MODEL_UPLOAD_SHA256` on
+the server. This setting is a JSON object that maps model names to their trusted 64-character
+SHA-256 digests. For example, set it before starting the server with a model named `deepedit`.
+
+```bash
+export MONAI_LABEL_MODEL_UPLOAD_SHA256='{"deepedit":"<sha256-from-a-trusted-source>"}'
+```
+
+Replace the placeholder with the digest of the exact file approved for deployment. Verify its
+source independently, especially for TorchScript models, which can contain executable code.
+The server checks the digest before replacing the file. Review existing model files when
+upgrading. The minimum supported PyTorch version is 2.6.
+
+Set `MONAI_LABEL_TRACKING_URI` on the server to choose the MLflow destination. Remove
+`tracking_uri` from training requests. Older clients can send an empty value. Set
+`MONAI_LABEL_TRACKING_ENABLED=false` to disable tracking in the built-in training tasks.
+
 ### Table of Contents
 - [Overview](#overview)
   - [Highlights and Features](#highlights-and-features)
