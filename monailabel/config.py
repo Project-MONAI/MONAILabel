@@ -108,6 +108,8 @@ class Settings(BaseSettings):
 
     MONAI_LABEL_INFER_CONCURRENCY: int = -1
     MONAI_LABEL_INFER_TIMEOUT: int = 600
+    # HTTP model updates require authentication, the admin role and a trusted SHA-256 for the named model.
+    MONAI_LABEL_MODEL_UPLOAD_SHA256: Dict[str, str] = {}
     MONAI_LABEL_TRACKING_ENABLED: bool = True
     MONAI_LABEL_TRACKING_URI: str = ""
 

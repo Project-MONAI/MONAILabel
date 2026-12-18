@@ -39,7 +39,6 @@
     "dependencies": {
         "@babel/runtime": "^7.5.5",
         "axios": "^0.34.0",
-        "arraybuffer-concat": "^0.0.1",
         "ndarray": "^1.0.19",
         "md5.js": "^1.3.5",
         "nrrd-js": "^0.2.1",

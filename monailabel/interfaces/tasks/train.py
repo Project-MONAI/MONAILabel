@@ -11,7 +11,25 @@
 
 from abc import ABCMeta, abstractmethod
 
+from monailabel.config import settings
 from monailabel.interfaces.datastore import Datastore
+from monailabel.utils.others.generic import UnsafeConfigValueError
+
+
+def check_tracking_uri(request):
+    # Older clients echo the empty field from the training form. Only the server can set a destination.
+    if request.get("tracking_uri") not in (None, ""):
+        raise UnsafeConfigValueError("The tracking URI is configured by the server")
+
+
+def get_tracking_backend(request, default):
+    if not settings.MONAI_LABEL_TRACKING_ENABLED:
+        return None
+    tracking = request.get("tracking", default)
+    if isinstance(tracking, list):
+        tracking = tracking[0] if tracking else None
+    # MONAI interprets other strings as paths to tracking configuration files.
+    return "mlflow" if isinstance(tracking, str) and tracking.lower() == "mlflow" else None
 
 
 class TrainTask(metaclass=ABCMeta):

@@ -54,7 +54,7 @@ from monai.transforms import Compose
 
 from monailabel.config import settings
 from monailabel.interfaces.datastore import Datastore
-from monailabel.interfaces.tasks.train import TrainTask
+from monailabel.interfaces.tasks.train import TrainTask, check_tracking_uri, get_tracking_backend
 from monailabel.tasks.train.handler import PublishStatsAndModel, prepare_stats
 from monailabel.utils.others.generic import (
     device_list,
@@ -173,8 +173,7 @@ class BasicTrainTask(TrainTask):
             "gpus": "all",
             "dataset": ["SmartCacheDataset", "CacheDataset", "PersistentDataset", "Dataset"],
             "dataloader": ["ThreadDataLoader", "DataLoader"],
-            "tracking": ["mlflow", "None"] if settings.MONAI_LABEL_TRACKING_ENABLED else ["None", "mlflow"],
-            "tracking_uri": tracking_uri if tracking_uri else "",
+            "tracking": ["mlflow", "None"] if settings.MONAI_LABEL_TRACKING_ENABLED else ["None"],
             "tracking_experiment_name": "",
         }
         if config:
@@ -197,7 +196,8 @@ class BasicTrainTask(TrainTask):
         self._disable_meta_tracking = disable_meta_tracking
 
         self._tracking = tracking
-        self._tracking_uri = tracking_uri
+        # Keep application configuration private, including any credentials in the URI.
+        self._tracking_uri = self._config.pop("tracking_uri", tracking_uri)
         self._tracking_experiment_name = tracking_experiment_name
 
     def info(self):
@@ -439,6 +439,7 @@ class BasicTrainTask(TrainTask):
         raise ValueError(f"{step} {name}-transforms are not of `list` or `Compose` type")
 
     def __call__(self, request, datastore: Datastore):
+        check_tracking_uri(request)
         logger.info(f"Train Request (input): {request}")
 
         req = copy.deepcopy(self._config)
@@ -529,7 +530,7 @@ class BasicTrainTask(TrainTask):
         context.events_dir = os.path.join(context.output_dir, f"events_{context.run_id}")
         logger.info(f"Run/Output Path: {context.output_dir}")
 
-        tracking_uri = request.get("tracking_uri", self._tracking_uri)
+        tracking_uri = self._tracking_uri
         if not tracking_uri:
             # MLflow >= 3.13 (and MONAI's MLFlowHandler) no longer accept the file store, so use SQLite
             tracking_uri = path_to_sqlite_uri(os.path.join(context.output_dir, "mlruns.db"))
@@ -538,14 +539,12 @@ class BasicTrainTask(TrainTask):
         run_name = request.get("tracking_run_name")
         run_name = run_name if run_name else f"run_{context.run_id}"
 
-        context.tracking = request.get("tracking", self._tracking)
-        context.tracking = context.tracking[0] if isinstance(context.tracking, list) else context.tracking
+        context.tracking = get_tracking_backend(request, self._tracking)
         context.tracking_uri = tracking_uri
         context.tracking_experiment_name = experiment_name
         context.tracking_run_name = run_name
 
         logger.info(f"Tracking: {context.tracking} ")
-        logger.info(f"Tracking URI: {context.tracking_uri}; ")
         logger.info(f"Tracking Experiment Name: {experiment_name}; Run Name: {run_name}")
 
         if not os.path.exists(context.output_dir):

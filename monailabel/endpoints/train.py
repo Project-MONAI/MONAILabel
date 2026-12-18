@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from monailabel.config import RBAC_ADMIN, RBAC_USER, settings
 from monailabel.endpoints.user.auth import RBAC, User
 from monailabel.interfaces.app import MONAILabelApp
+from monailabel.interfaces.tasks.train import check_tracking_uri
 from monailabel.interfaces.utils.app import app_instance
 from monailabel.utils.async_tasks.task import AsyncTask
 
@@ -42,6 +43,8 @@ def _check_train_params(params):
     # application. HTTP requests must use the configured datastore instead.
     if params is not None and (not isinstance(params, dict) or "train_ds" in params or "val_ds" in params):
         raise HTTPException(status_code=400, detail="Training and validation datasets are configured by the server")
+    if params:
+        check_tracking_uri(params)
 
 
 def run(params: Optional[dict] = None, run_sync: Optional[bool] = False):

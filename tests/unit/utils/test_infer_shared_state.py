@@ -23,6 +23,7 @@ from monai.transforms import Resized
 
 from monailabel.interfaces.tasks.infer_v2 import InferType
 from monailabel.tasks.infer.basic_infer import BasicInferTask
+from monailabel.tasks.scoring.epistemic import EpistemicScoring
 
 BASE_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", ".."))
 
@@ -54,6 +55,19 @@ class TestCheckpointCache(unittest.TestCase):
     @staticmethod
     def _weight(network):
         return float(network.weight.detach().flatten()[0])
+
+    def test_checkpoint_loaders_explicitly_request_weights(self):
+        path = self._checkpoint("model.pt", 1.0, 1_700_000_000)
+        network = torch.nn.Linear(1, 1)
+        task = _Task(
+            path=path, network=network, type=InferType.SEGMENTATION, labels=None, dimension=3, description="test"
+        )
+        with patch.object(torch, "load", wraps=torch.load) as load:
+            task._get_network("cpu", {})
+            EpistemicScoring(path)._load_model(path, network)
+        self.assertEqual(load.call_count, 2)
+        for call in load.call_args_list:
+            self.assertIs(call.kwargs.get("weights_only"), True)
 
     def test_another_checkpoint_with_the_same_timestamp_is_loaded(self):
         default = self._checkpoint("model.pt", 1.0, 1_700_000_000)

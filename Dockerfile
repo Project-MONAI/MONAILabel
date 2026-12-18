@@ -50,7 +50,7 @@ RUN apt update -y && apt install -y git curl openslide-tools python3 python-is-p
 RUN python3 -m venv --system-site-packages /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
 RUN python -m pip install --no-cache-dir --upgrade pip setuptools wheel
-RUN python -m pip install --no-cache-dir pytest "torch<2.16" torchvision torchaudio
+RUN python -m pip install --no-cache-dir pytest "torch>=2.6,<2.16" torchvision torchaudio
 COPY requirements.txt /opt/monailabel/requirements.txt
 RUN python -m pip install --no-cache-dir -r /opt/monailabel/requirements.txt
 

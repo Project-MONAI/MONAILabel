@@ -74,7 +74,7 @@ jobs:
           find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --user --upgrade pip setuptools wheel
-          python -m pip install "torch<2.16" torchvision
+          python -m pip install "torch>=2.6,<2.16" torchvision
       - name: Build Package
         run: |
           ./runtests.sh --clean
