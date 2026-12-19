@@ -11,10 +11,77 @@
 
 """Workspace navigation, bundled resources and administrator role assignment."""
 
+import httpx
 import pytest
 from conftest import VideoStack
 
+from monailabel.client.client import Client
+
 pytestmark = pytest.mark.browser_e2e
+
+
+def test_manager_review_and_removal_while_a_form_is_open(tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with httpx.Client(base_url=stack.url, timeout=30) as http, sync_playwright() as playwright:
+            admin = Client(http=http)
+            admin.post("/api/auth/setup", {"username": stack.username, "password": stack.password})
+            manager = {"username": "review-manager", "password": stack.password}
+            user = admin.post("/api/auth/users", manager)
+            stack.app.state.services.presets.enabled = True
+            project = admin.post("/api/demo")["project_id"]
+            prefix = f"/api/projects/{project}"
+            member = admin.request(
+                "PUT", prefix + "/members", {"user_id": user["id"], "roles": ["manager"]}
+            )
+            asset = admin.get(prefix + "/assets")[0]
+            path = f"/api/assets/{asset['id']}"
+            admin.post(
+                path + "/review",
+                {
+                    "base_revision": 0,
+                    "covered_labels": [0, 1, 2],
+                    "mask": admin.get(path + "/fixture")["mask"],
+                },
+            )
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                assert page.request.post(stack.url + "/api/auth/login", data=manager).ok
+                page.goto(stack.url + f"/reviews?project={project}")
+                page.locator("[data-review-selection]").check()
+                with page.expect_response("**/review-decisions") as decision:
+                    page.locator("[data-review-decision]").select_option("accepted")
+                assert decision.value.ok
+                assert decision.value.json()[0]["verdict"] == "accepted"
+
+                page.locator('#workspace nav [data-page="datasets"]').click()
+                page.locator('#content [data-action="dicom"]').click()
+                expect(page.locator("#notice")).to_contain_text("administrator")
+                expect(page.locator("#dialog")).not_to_be_visible()
+
+                page.locator('#workspace nav [data-page="models"]').click()
+                expect(page.locator("#breadcrumb")).to_contain_text("Synthetic demo")
+                expect(page.locator("#content")).to_contain_text("standard model presets")
+                expect(page.locator("[data-model-id]")).to_have_count(6)
+                expect(page.locator("[data-model-id]").filter(has_text="VISTA3D")).to_contain_text(
+                    "Default"
+                )
+                page.locator('#content [data-action="model"]').click()
+                expect(page.locator("#dialog")).to_be_visible()
+                expect(page.locator('#dialog [data-id="endpoint"]')).to_have_count(0)
+                http.delete(prefix + "/members/" + member["id"]).raise_for_status()
+                expect(page.locator("#dialog")).not_to_be_visible(timeout=10000)
+                expect(page.locator("#project-select")).to_have_value("")
+                assert page.request.get(stack.url + prefix).status == 403
+                assert admin.get(prefix + "/decisions")[0]["verdict"] == "accepted"
+            finally:
+                browser.close()
+    finally:
+        stack.stop_workspace()
 
 
 def test_pages_links_model_notices_and_manual_accounts(tmp_path):
@@ -77,10 +144,21 @@ def test_pages_links_model_notices_and_manual_accounts(tmp_path):
                 assert next(
                     member["roles"] for member in members if member["username"] == "manual-reviewer"
                 ) == ["annotator", "reviewer"]
+                row.get_by_role("button", name="Remove access", exact=True).click()
+                form.get_by_role("button", name="Remove access", exact=True).click()
+                expect(page.locator("#dialog")).not_to_be_visible()
+                expect(row).to_have_count(0)
+
+                page.locator('#workspace nav [data-page="datasets"]').click()
+                page.locator('#content [data-action="dicom"]').click()
+                expect(page.get_by_label("Server URL (DICOMweb)", exact=True)).to_be_visible()
+                page.locator("#close-dialog").click()
 
                 page.locator('#workspace nav [data-page="models"]').click()
                 cards = page.locator("[data-model-id]")
                 expect(cards).to_have_count(6)
+                expect(page.locator("#breadcrumb")).to_have_text("Navigation")
+                expect(page.locator("#content")).not_to_contain_text("synthetic demo")
                 widths = cards.evaluate_all(
                     "cards => cards.map(card => card.getBoundingClientRect().width)"
                 )
@@ -249,6 +327,92 @@ def test_export_selected_samples(tmp_path):
                 page.locator('#workspace nav [data-page="activity"]').click()
                 page.get_by_role("button", name="Details", exact=True).click()
                 expect(page.get_by_role("link", name="Download ZIP", exact=True)).to_be_visible()
+            finally:
+                browser.close()
+    finally:
+        stack.stop_workspace()
+
+
+def test_deleting_all_samples_clears_unused_structures_before_next_import(tmp_path):
+    import io
+
+    from PIL import Image
+    from playwright.sync_api import expect, sync_playwright
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page()
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.goto(stack.url)
+                page.get_by_label("Username", exact=True).fill(stack.username)
+                page.get_by_label("Password", exact=True).fill(stack.password)
+                page.route(
+                    "**/api/auth/setup", lambda route: route.abort("connectionreset"), times=1
+                )
+                page.locator("#login-button").click()
+                expect(page.locator("#auth-error")).to_contain_text("Cannot reach the server")
+                page.locator("#login-button").click()
+                expect(page.locator("#workspace")).to_be_visible()
+                project = page.request.post(
+                    stack.url + "/api/projects",
+                    data={
+                        "name": "Replace dataset",
+                        "labels": [{"id": 0, "name": "Background"}, {"id": 1, "name": "Snare"}],
+                    },
+                ).json()
+                prefix = stack.url + f"/api/projects/{project['id']}"
+                stream = io.BytesIO()
+                Image.new("RGB", (16, 16), "gray").save(stream, format="PNG")
+
+                def upload(name):
+                    response = page.request.post(
+                        prefix + "/assets/upload?name=" + name,
+                        data=stream.getvalue(),
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    assert response.status == 201
+                    return response.json()
+
+                asset = upload("old-image.png")
+                page.goto(f"{stack.url}/datasets?project={project['id']}")
+                page.get_by_role("checkbox", name="Select old-image.png", exact=True).check()
+                page.get_by_role("button", name="Delete selected files", exact=True).click()
+                expect(page.locator("#dialog")).to_contain_text(
+                    "Deleting the last sample clears leftover unused structures"
+                )
+                page.get_by_role("button", name="Delete files", exact=True).click()
+                expect(page.locator("#dialog")).not_to_be_visible()
+                expect(page.get_by_role("button", name="old-image.png", exact=True)).to_have_count(
+                    0
+                )
+                assert [label["name"] for label in page.request.get(prefix).json()["labels"]] == [
+                    "Background"
+                ]
+                replacement = upload("new-image.png")
+                assert replacement["id"] != asset["id"]
+                reads = []
+
+                def fetch_samples(route):
+                    reads.append(route.request.method)
+                    if len(reads) == 1:
+                        route.abort("connectionreset")
+                    else:
+                        route.continue_()
+
+                page.route(prefix + "/assets", fetch_samples)
+                page.reload()
+                expect(page.get_by_role("button", name="new-image.png", exact=True)).to_be_visible()
+                assert reads == ["GET", "GET"]
+                assert [label["name"] for label in page.request.get(prefix).json()["labels"]] == [
+                    "Background"
+                ]
+                assert not errors
+                page.screenshot(path=str(tmp_path / "replaced-dataset.png"))
             finally:
                 browser.close()
     finally:

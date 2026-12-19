@@ -64,15 +64,21 @@ class ProjectCreate(Contract):
         return self
 
 
+StructureGuide = Annotated[dict[int, Annotated[str, Field(max_length=1000)]], Field(max_length=31)]
+
+
 class Project(ProjectCreate, Record):
+    structure_guide: StructureGuide = Field(default_factory=dict)
     defaults: dict[int, str] = Field(default_factory=dict)
     annotation_model_id: str | None = None
     version: int = 0
     protocol_version: int = 1
     is_demo: bool = False
+    label_id_high_watermark: int = Field(default=0, ge=0, le=255)
 
 
 class ProjectUpdate(Contract):
+    structure_guide: StructureGuide | None = None
     name: str = Field(min_length=1, max_length=120)
     instructions: str = Field(default="", max_length=8000)
     base_version: int = Field(ge=0)
@@ -129,6 +135,7 @@ class Asset(Record):
     revision: int = 0
     annotation_id: str | None = None
     fixture_key: str | None = None
+    source_labels: list[str] = Field(default_factory=list)
 
 
 class DicomSeries(Record):
@@ -457,6 +464,7 @@ class BatchAnnotateRequest(Contract):
 
 
 class Proposal(Record):
+    editor_owner_id: str | None = None
     project_id: str
     asset_id: str
     base_revision: int
@@ -486,6 +494,8 @@ class ReviewRequest(Contract):
 
 
 class Annotation(Record):
+    uncertain_labels: list[int] = Field(default_factory=list)
+    consensus_id: str | None = None
     project_id: str
     asset_id: str
     revision: int
@@ -495,6 +505,16 @@ class Annotation(Record):
     proposal_id: str | None = None
     restored_from: str | None = None
     regions: list[ImageRegion] | None = None
+
+    def for_project(self, project: Project) -> Self:
+        """Resolve coverage against the current label list without rewriting a revision."""
+        ids = {label.id for label in project.labels}
+        return self.model_copy(
+            update={
+                "covered_labels": [i for i in self.covered_labels if i in ids],
+                "uncertain_labels": [i for i in self.uncertain_labels if i in ids],
+            }
+        )
 
 
 class RestoreRequest(Contract):
@@ -680,7 +700,19 @@ class ModelMetrics(Contract):
     mean_dice: float
 
 
+class CaseComparison(Contract):
+    asset_id: str
+    revision: int
+    candidate_dice: float | None
+    baseline_dice: float | None
+    slice_index: int | None = None
+    frame_index: int | None = None
+    region: ImageRegion | None = None
+    preview_key: str
+
+
 class Evaluation(Record):
+    cases: list[CaseComparison] = Field(default_factory=list)
     evaluation_version_id: str | None = None
     project_id: str
     snapshot_id: str | None
@@ -771,9 +803,21 @@ class JobLogPage(Contract):
 
 
 class SelectionRequest(Contract):
-    strategy: Literal["random", "disagreement"] = "random"
+    strategy: Literal[
+        "random",
+        "disagreement",
+        "representative",
+        "cold_start",
+        "target",
+        "hybrid",
+        "cost",
+        "entropy",
+    ] = "random"
     limit: int = Field(default=5, ge=1, le=100)
-    model_ids: list[str] = Field(default_factory=list)
+    model_ids: list[str] = Field(default_factory=list, max_length=2)
+    label_ids: list[int] = Field(default_factory=list, max_length=31)
+    learner_id: str | None = None
+    kind: Literal["image2d", "volume3d"] | None = None
     seed: int = 42
 
 
@@ -781,6 +825,12 @@ class WorkItem(Contract):
     asset_id: str
     score: float
     reason: str
+    revision: int = 0
+    label_id: int | None = None
+    slice_index: int | None = None
+    disagreement: float | None = None
+    diversity: float | None = None
+    estimated_seconds: int | None = None
 
 
 class VideoPrompt(Contract):

@@ -15,15 +15,41 @@ import base64
 
 import numpy as np
 
+from monailabel.core.colors import normalize
+from monailabel.core.geometry import label_counts
 from monailabel.core.models import (
+    Asset,
     ImageImport,
     Label,
-    ModelRecord,
+    Project,
     ProjectCreate,
+    Proposal,
     Split,
 )
+from monailabel.core.ports import Mask
 from monailabel.server.data import Datasets, nifti_bytes
 from monailabel.server.storage import Artifacts, Store
+
+DEMO_STRUCTURES = (
+    Label(id=1, name="Structure A", color="#32d6bb"),
+    Label(id=2, name="Structure B", color="#f6ad55"),
+)
+
+
+def imported_coverage(
+    project: Project, asset: Asset, coverage: list[int], mask: Mask, proposal: Proposal | None
+) -> list[int]:
+    """Exclude unused practice targets from a viewer's blanket submission on an import."""
+    practice = {label.id for label in project.labels if label in DEMO_STRUCTURES}
+    if not practice or not set(coverage) - practice - {0}:
+        return coverage
+    practice.difference_update(
+        label.id for label in DEMO_STRUCTURES if normalize(label.name) in asset.source_labels
+    )
+    if proposal:
+        practice.difference_update(proposal.label_ids)
+    counts = label_counts(mask)
+    return [i for i in coverage if i not in practice or counts[i]]
 
 
 def create_demo(store: Store, artifacts: Artifacts, datasets: Datasets) -> dict[str, str]:
@@ -36,28 +62,12 @@ def create_demo(store: Store, artifacts: Artifacts, datasets: Datasets) -> dict[
             ),
             labels=[
                 Label(id=0, name="Background", color="#18212f"),
-                Label(id=1, name="Structure A", color="#32d6bb"),
-                Label(id=2, name="Structure B", color="#f6ad55"),
+                *DEMO_STRUCTURES,
             ],
         )
     )
-    teacher = ModelRecord(
-        project_id=project.id,
-        name="Demo intensity thresholds",
-        provider="threshold",
-        label_ids=[0, 1, 2],
-        config={"thresholds": [0.50, 0.89]},
-    )
     with store.transaction() as session:
-        session.insert(teacher)
-        session.update(
-            project.model_copy(
-                update={
-                    "is_demo": True,
-                    "defaults": {1: teacher.id, 2: teacher.id},
-                }
-            )
-        )
+        session.update(project.model_copy(update={"is_demo": True}))
     affine: list[list[float]] = [[-1.2, 0, 0, 42], [0, 1.5, 0, -30], [0, 0, 2.0, 10], [0, 0, 0, 1]]
     x, y, z = np.indices((48, 40, 24))
     for index in range(12):
@@ -71,6 +81,9 @@ def create_demo(store: Store, artifacts: Artifacts, datasets: Datasets) -> dict[
         reference[region_a] = 1
         reference[region_b] = 2
         signal = np.asarray([0.08, 0.49, 0.84], dtype=np.float32)[reference]
+        # Include a contrast shift so learning on several cases can improve on one.
+        if index == 0:
+            signal += 0.20
         image = (signal + rng.normal(0, 0.035, x.shape)).astype(np.float32)
         split = Split.TRAIN if index < 6 else Split.VALIDATION if index < 9 else Split.POOL
         asset = datasets.import_image(
@@ -84,4 +97,4 @@ def create_demo(store: Store, artifacts: Artifacts, datasets: Datasets) -> dict[
         )
         with store.transaction() as session:
             session.update(asset.model_copy(update={"fixture_key": artifacts.put_array(reference)}))
-    return {"project_id": project.id, "baseline_id": teacher.id}
+    return {"project_id": project.id}

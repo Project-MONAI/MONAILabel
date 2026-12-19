@@ -35,7 +35,7 @@ Allow several hours and ample disk space for the first build. Cached build files
 Create the administrator from localhost. For LAN access, start the server with:
 
 ```bash
-uv run monailabel --host 0.0.0.0 --port 8000 --assistant-variant lightning
+uv run monailabel --host 0.0.0.0 --https --port 8000 --assistant-variant lightning
 ```
 
 Use the server's hostname or IP from other devices. Configure [HTTPS, allowed hosts and firewall access](viewers.md#phones-tablets-and-other-computers).

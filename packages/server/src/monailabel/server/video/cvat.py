@@ -24,8 +24,11 @@ from monailabel.core.errors import DomainError
 from monailabel.core.models import Project, User
 from monailabel.core.video import VideoAsset
 from monailabel.server.access import Principal, Service
+from monailabel.server.network import read_limited
 from monailabel.server.service import Services
 from monailabel.server.video.models import VideoEditor
+
+MAX_ANNOTATION_BYTES = 32 * 1024 * 1024
 
 router = APIRouter()
 STATIC = Path(__file__).parents[1] / "static"
@@ -214,9 +217,9 @@ async def proxy(path: str, request: Request, service: Service, user: Principal) 
         raise DomainError(
             "This CVAT operation is not available in the workspace viewer.", status=403
         )
-    body = await request.body()
-    if len(body) > 32 * 1024 * 1024:
-        raise DomainError("CVAT annotation request exceeds 32 MiB.", status=413)
+    body = await read_limited(
+        request, MAX_ANNOTATION_BYTES, "CVAT annotation request exceeds 32 MiB."
+    )
     client = await run_in_threadpool(service.video_editors.configured)
     try:
         upstream = await run_in_threadpool(

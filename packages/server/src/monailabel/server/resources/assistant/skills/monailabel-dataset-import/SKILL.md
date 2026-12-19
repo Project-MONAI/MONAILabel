@@ -11,7 +11,7 @@ metadata:
 
 # Dataset import
 
-Only import when the user requests data. Creating a model for already imported labels uses monailabel-model-training; it does not request another import.
+If the user wants a dataset without naming one, call open_form with form=dataset. They can select files or a source in the workspace. Only import when the user requests data. Creating a model for already imported labels uses monailabel-model-training; it does not request another import.
 
 The attached workspace data lists available dataset templates. Resolve the user's dataset name to its template_id there; inspect_workspace(dataset_templates) can provide more details. Never ask the user for a catalog ID or local path. Use import_dataset_template for one portion. Default five images for annotation (split=pool), labels only if requested. Evaluation (split=validation) always includes supplied labels. For this single-portion tool, “all” sets all_samples=true. Source test sections have no labels. Honor counts, modality and structures; TotalSegmentator needs explicit structures. Browsing does not import.
 

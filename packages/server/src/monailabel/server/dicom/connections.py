@@ -13,6 +13,7 @@
 
 import base64
 import json
+from collections import Counter
 from typing import Literal
 
 from pydantic import JsonValue
@@ -22,6 +23,7 @@ from monailabel.core.dicom import (
     DicomFilters,
     DicomImportSelection,
     DicomSearch,
+    RemoteDicomSeries,
 )
 from monailabel.core.errors import Cancelled, Conflict, DomainError
 from monailabel.core.models import Asset, DicomSeries, Job, JobStatus, Project, Split
@@ -31,6 +33,36 @@ from monailabel.server.evaluation_sets import EvaluationSets
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.secrets import Secrets
 from monailabel.server.storage import Artifacts, Store
+
+
+def shortlist(rows: list[RemoteDicomSeries], limit: int, truncated: bool) -> DicomSearch:
+    """Prefer the latest supported series per patient within the retrieved search."""
+    selected: list[RemoteDicomSeries] = []
+    excluded: Counter[str] = Counter()
+    patients: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    for row in sorted(
+        rows, key=lambda r: (r.study_date, r.instance_count or 0, r.series_uid), reverse=True
+    ):
+        patient = row.patient_id.strip()
+        key = (row.study_uid, row.series_uid)
+        if row.imported_asset_id:
+            excluded["Already imported"] += 1
+        elif row.unsupported_reason:
+            excluded["Unsupported"] += 1
+        elif key in seen:
+            excluded["Duplicate series"] += 1
+        elif not patient:
+            excluded["Missing patient ID"] += 1
+        elif patient in patients:
+            excluded["Same patient"] += 1
+        elif len(selected) >= limit:
+            excluded["Beyond requested count"] += 1
+        else:
+            patients.add(patient)
+            selected.append(row)
+        seen.add(key)
+    return DicomSearch(items=selected, truncated=truncated, excluded=dict(excluded))
 
 
 class DicomConnections:
@@ -64,19 +96,20 @@ class DicomConnections:
         url = endpoint(url)
         headers = self.headers(authentication, username, password, token)
         DicomwebClient(url, headers).check()
-        credential = (
-            self.secrets.save(project_id, f"DICOM · {name}", json.dumps(headers))
-            if headers
-            else None
-        )
-        connection = DicomConnection(
-            project_id=project_id,
-            name=name,
-            url=url,
-            authentication=authentication,
-            credential_id=credential.id if credential else None,
-        )
         with self.store.transaction() as session:
+            # No intermediate commit where the archive secret looks like a model key.
+            credential = (
+                self.secrets.insert(session, project_id, f"DICOM · {name}", json.dumps(headers))
+                if headers
+                else None
+            )
+            connection = DicomConnection(
+                project_id=project_id,
+                name=name,
+                url=url,
+                authentication=authentication,
+                credential_id=credential.id if credential else None,
+            )
             session.insert(connection)
         return connection
 
@@ -88,9 +121,7 @@ class DicomConnections:
 
     def client(self, connection: DicomConnection) -> DicomwebClient:
         headers = (
-            json.loads(self.secrets.resolve(connection.project_id, connection.credential_id))
-            if connection.credential_id
-            else {}
+            json.loads(self.secrets.resolve_dicom(connection)) if connection.credential_id else {}
         )
         return DicomwebClient(connection.url, headers)
 
@@ -106,11 +137,16 @@ class DicomConnections:
             row = row.model_copy(
                 update={"imported_asset_id": existing.get((row.study_uid, row.series_uid))}
             )
+            if filters.shortlist:
+                result.append(row)
+                continue
             if filters.import_status == "new" and row.imported_asset_id:
                 continue
             if filters.import_status == "imported" and not row.imported_asset_id:
                 continue
             result.append(row)
+        if filters.shortlist:
+            return shortlist(result, filters.shortlist, truncated)
         result.sort(
             key=lambda row: (row.study_date, row.patient_id, row.series_description), reverse=True
         )

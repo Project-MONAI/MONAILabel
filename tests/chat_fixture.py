@@ -17,9 +17,25 @@ These explicit fixtures keep geometry, permissions and persistence tests offline
 
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
+
+
+def call(tool_name, **arguments):
+    return ChatMessage(
+        role="assistant", tool_calls=[ToolCall(id=uuid4().hex, name=tool_name, arguments=arguments)]
+    )
+
+
+def request_tool(http, project_id, message, tool_name, **arguments):
+    """Script only the planner output. Use the normal authenticated tool and domain services."""
+    http.app.state.services.assistants.provider.queue = [call(tool_name, **arguments)]
+    response = http.post(f"/api/projects/{project_id}/assistant", json={"message": message})
+    if response.is_success:
+        assert response.json()["tools"] == [tool_name], response.text
+    return response
 
 
 class ScriptedChat:

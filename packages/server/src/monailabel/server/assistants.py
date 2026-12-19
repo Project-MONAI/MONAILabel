@@ -39,7 +39,7 @@ from monailabel.core.models import (
 from monailabel.core.video import VideoAsset
 from monailabel.server.assistant_tools import catalog
 from monailabel.server.assistant_tools.base import ToolContext
-from monailabel.server.assistant_tools.workspace import model_summary, native_viewer_command
+from monailabel.server.assistant_tools.workspace import direct_command, model_summary
 from monailabel.server.batch_annotation import candidates
 from monailabel.server.instructions import (
     WORKFLOW_TOOL_REMINDER,
@@ -62,8 +62,9 @@ class Assistants:
         self.locks = [threading.Lock() for _ in range(64)]
 
     def run(
-        self, project_id: str | None, request: AssistantRequest, user: "User"
+        self, project_id: str | None, request: AssistantRequest, token: str | None
     ) -> AssistantReply:
+        user = self.services.auth.authenticate(token)
         if project_id:
             self.services.auth.require(user, project_id)
         identifier = request.conversation_id or request.request_id
@@ -74,12 +75,17 @@ class Assistants:
                 "before sending another."
             )
         try:
-            return self._run(identifier, project_id, request, user)
+            return self._run(identifier, project_id, request, user, token)
         finally:
             lock.release()
 
     def _run(
-        self, identifier: str, project_id: str | None, request: AssistantRequest, user: "User"
+        self,
+        identifier: str,
+        project_id: str | None,
+        request: AssistantRequest,
+        user: "User",
+        token: str | None,
     ) -> AssistantReply:
         store = self.services.store
         try:
@@ -208,7 +214,7 @@ class Assistants:
         repair_tool: str | None = None
         routing_error: DomainError | None = None
         repairs = 0
-        native_command = native_viewer_command(request.message, context)
+        native_command = direct_command(request.message, context, project=bool(project_id))
         for step in range(8):
             if step == 0 and request.continue_tool:
                 if (
@@ -238,6 +244,11 @@ class Assistants:
                     # Typed validation and the repair loop still guard actual actions.
                     require_tool=not skill_session.active,
                 )
+                # A sign-out or membership change may have happened while the
+                # coordinator was working. Recheck before acting on its reply.
+                current_user = self.services.auth.authenticate(token)
+                if project_id:
+                    self.services.auth.require(current_user, project_id)
             if response.role != "assistant" or len(response.tool_calls) > 1:
                 raise DomainError(
                     (
@@ -353,7 +364,7 @@ class Assistants:
                 ):
                     raise
                 repairs += 1
-                repair_tool = call.name
+                repair_tool = repair_tool or call.name
                 output = ChatMessage(
                     role="tool",
                     tool_call_id=call.id,
@@ -396,6 +407,10 @@ class Assistants:
             current.append(output)
             messages.append(output)
             if call.name in {"inspect_workspace", "list_videos"}:
+                # A corrected lookup can resume planning. A failed write still requires
+                # the original action, even when a lookup also needed a repair.
+                if repair_tool == call.name:
+                    repair_tool = None
                 reply = result
                 continue
             # Operational replies come from the actual tool, not an LLM's claim of success.
@@ -437,7 +452,7 @@ class Assistants:
         result: dict[str, Any] = {"context": context}
         if ctx.project_id:
             project = ctx.project
-            result["project"] = project.model_dump(mode="json")
+            result["project"] = project.model_dump(mode="json", exclude={"structure_guide"})
             with self.services.store.transaction() as session:
                 assets = session.list(Asset, project.id)
                 decisions = {

@@ -72,7 +72,7 @@ The TNBC nuclei template uses the [Naylor et al. release](https://zenodo.org/rec
 
 ## Documentation images
 
-Repository screenshots include Decathlon CT, OpenSlide pathology and HyperKvasir video images. Source attribution, modifications and dataset-specific image licenses are recorded in [screenshot credits](docs/assets/README.md), including the corresponding frames of `gallery.gif`. These images are not covered solely by the project’s Apache code license.
+Repository screenshots include Decathlon CT, OpenSlide pathology and HyperKvasir video images. Source attribution, modifications and dataset-specific image licenses are recorded in [screenshot credits](docs/assets/README.md). These images are not covered solely by the project’s Apache code license.
 
 ## Updating third-party material
 

@@ -29,7 +29,7 @@ from monailabel.providers.chat.config import CoordinatorConfig
 from monailabel.providers.spatial import MODELS as SPATIAL_MODELS
 from monailabel.server.assistant_tools import catalog
 from monailabel.server.assistant_tools.base import ToolContext
-from monailabel.server.assistant_tools.workspace import native_viewer_command
+from monailabel.server.assistant_tools.workspace import direct_command
 from monailabel.server.coordinator_runtime import CoordinatorRuntime
 from monailabel.server.instructions import (
     WORKFLOW_TOOL_REMINDER,
@@ -259,6 +259,7 @@ def main() -> None:
     )
     parser.add_argument("--variant", choices=["4b", "9b", "lightning"], default="lightning")
     parser.add_argument("--model", help="Explicit hosted assistant model.")
+    parser.add_argument("--gpu", default="0", help="GPU for a managed local assistant.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--story", choices=["radiology", "pathology", "endoscopy"])
@@ -267,14 +268,17 @@ def main() -> None:
     )
     parser.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
-        "--suite", choices=["golden", "regression", "viewer-edits", "quickstart"], default="golden"
+        "--suite",
+        choices=["golden", "regression", "viewer-edits", "quickstart", "agents"],
+        default="golden",
     )
     args = parser.parse_args()
     if args.provider == "local":
         thinking = args.thinking is not False
         config = CoordinatorConfig(
             variant=args.variant,
-            thinking=thinking,
+            gpu=args.gpu,
+            thinking=args.thinking,
             temperature=0,
             max_tokens=(8192 if args.variant == "lightning" else 4096) if thinking else 2048,
         )
@@ -296,6 +300,8 @@ def main() -> None:
             for story in ([args.story] if args.story else ("radiology", "pathology", "endoscopy"))
             for step in json.loads((root / f"examples/prompts/{story}.json").read_text())["steps"]
         ]
+    elif args.suite == "agents":
+        cases = json.loads((root / "tests/fixtures/agent_prompts.json").read_text())
     elif args.suite == "viewer-edits":
         cases = json.loads((root / "tests/fixtures/viewer_edit_prompts.json").read_text())
     else:
@@ -344,7 +350,9 @@ def main() -> None:
             + json.dumps({key: value for key, value in data.items() if key != "dataset_templates"})
         )
         start = time.monotonic()
-        native_command = native_viewer_command(case["prompt"], context)
+        native_command = direct_command(
+            case["prompt"], context, project=case["context"] != "workspace"
+        )
         try:
             messages = [
                 ChatMessage(role="system", content=prompt),
@@ -480,7 +488,7 @@ def main() -> None:
                     if repairs >= 2:
                         raise ValueError(error)
                     repairs += 1
-                    repair_tool = call.name
+                    repair_tool = repair_tool or call.name
                     messages.append(
                         ChatMessage(
                             role="tool",
@@ -499,6 +507,8 @@ def main() -> None:
                     continue
                 valid = True
                 if call.name == "inspect_workspace" and case["tool"] != "inspect_workspace":
+                    if repair_tool == call.name:
+                        repair_tool = None
                     collection = actual_args["collection"]
                     messages.append(
                         ChatMessage(
@@ -587,7 +597,7 @@ def main() -> None:
             item = dict(
                 case,
                 passed=passed,
-                dispatch="native_viewer_command" if native_command else "coordinator",
+                dispatch="direct_command" if native_command else "coordinator",
                 attempts=len(trace),
                 trace=trace,
                 seconds=round(time.monotonic() - start, 3),

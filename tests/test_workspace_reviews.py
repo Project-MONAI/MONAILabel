@@ -105,9 +105,14 @@ def test_chat_pending_scope_reset_and_native_viewer_draft_protection(client, htt
                 ],
             )
         ]
+        before = client.get(prefix + "/decisions")
         reply = client.post(prefix + "/assistant", {"message": "Update the saved reviews"})
         assert reply["tools"] == ["review_saved_annotations"]
-        assert "2 saved reviews" in reply["message"]
+        assert client.get(prefix + "/decisions") == before
+        preview = reply["data"]["review_preview"]
+        assert len(preview["items"]) == 2 and preview["verdict"] == verdict
+        client.post(prefix + "/review-decisions", preview)
+        assert http.post(prefix + "/review-decisions", json=preview).status_code == 409
     decisions = client.get(prefix + "/decisions")
     assert len(decisions) == 4 and all(d["verdict"] == "pending" for d in decisions[-2:])
     planner.queue = [

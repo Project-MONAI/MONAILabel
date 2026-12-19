@@ -95,6 +95,7 @@ def _builder(
 
 
 def ensure_local_certificate(workspace: Path, host: str) -> LocalCertificate:
+    workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
     directory = workspace / ".tls"
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     directory.chmod(0o700)

@@ -347,7 +347,13 @@ class EvaluationSets:
             # Reservations intentionally survive deletion. Deleting a name never releases eval data.
 
     def for_training(
-        self, project_id: str, identifier: str, label_ids: list[int], user_id: str
+        self,
+        project_id: str,
+        identifier: str,
+        label_ids: list[int],
+        user_id: str,
+        *,
+        preview: bool = False,
     ) -> EvaluationSetVersion:
         """Reuse fixed references, preparing the first compatible version when needed."""
         with self.store.transaction() as session:
@@ -368,10 +374,17 @@ class EvaluationSets:
             identifier,
             EvaluationSetPublish(base_version=record.version, label_ids=label_ids),
             user_id,
+            preview=preview,
         )
 
     def publish(
-        self, project_id: str, identifier: str, request: EvaluationSetPublish, user_id: str
+        self,
+        project_id: str,
+        identifier: str,
+        request: EvaluationSetPublish,
+        user_id: str,
+        *,
+        preview: bool = False,
     ) -> EvaluationSetVersion:
         with self.store.transaction() as session:
             record = self.get(session, project_id, identifier)
@@ -391,7 +404,9 @@ class EvaluationSets:
                 a for a in session.list(Asset, project_id) if a.group_id in record.member_groups
             ]
             if not assets:
-                raise DomainError("This evaluation set has no reserved cases yet.")
+                raise DomainError(
+                    "This evaluation set has no reserved cases yet.", code="missing_references"
+                )
             decisions = {d.annotation_id: d for d in session.list(ReviewDecision, project_id)}
             samples = []
             for asset in assets:
@@ -443,6 +458,8 @@ class EvaluationSets:
                 samples=samples,
                 published_by=user_id,
             )
+            if preview:
+                return version
             session.insert(version)
             session.update(
                 record.model_copy(

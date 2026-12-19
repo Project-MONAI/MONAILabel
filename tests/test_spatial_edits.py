@@ -16,6 +16,7 @@ import gzip
 import nibabel as nib
 import numpy as np
 import pytest
+from model_fixture import gaussian_checkpoint
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
@@ -416,10 +417,10 @@ def test_toolbar_update_without_spatial_inputs(client, http, spatial_project, sc
         )
     model = ModelRecord(
         project_id=project["id"],
-        name="Test threshold",
-        provider="threshold",
+        name="Test segmenter",
+        provider="pixel-gaussian",
         label_ids=[0, 1],
-        config={"thresholds": [-0.5]},
+        state_key=gaussian_checkpoint(service, (-1.0, 0.0)),
     )
     with service.store.transaction() as session:
         session.insert(model)

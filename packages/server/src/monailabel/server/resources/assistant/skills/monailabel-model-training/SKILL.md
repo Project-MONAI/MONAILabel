@@ -10,6 +10,8 @@ metadata:
 
 # Model training
 
+For readiness questions open the project agent with plan_agent(task=learn). Training readiness depends on group counts and accepted references. Training settings and defaults describe recipe hyperparameters.
+
 Using an existing model to annotate or segment is inference. Load monailabel-radiology for a volume/slice, monailabel-pathology for an image/region, or monailabel-video for a video/frame, then call its annotation tool. Training requires an explicit request to train, fine-tune, continue training or create a training setup; a selected learner does not request training.
 
 For questions about default training parameters, inspect_workspace(collection=training_recipes, recipe_id=the requested recipe). These are the actual hyperparameters; action-tool arguments are not training defaults. Use learners to inspect a named setup's saved config.

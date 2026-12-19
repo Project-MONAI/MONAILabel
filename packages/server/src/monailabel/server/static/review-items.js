@@ -11,12 +11,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Index each refresh in server order so the last decision per revision wins.
+export function reviewIndex(units = [], decisions = []) {
+  const unitsByAsset = new Map();
+  for (const unit of units) {
+    if (!unitsByAsset.has(unit.asset_id)) unitsByAsset.set(unit.asset_id, []);
+    unitsByAsset.get(unit.asset_id).push(unit);
+  }
+  return {
+    unitsByAsset,
+    decisionsByAnnotation: new Map(decisions.map((d) => [d.annotation_id, d])),
+  };
+}
+
 // Reviews belong to a complete source or to its independently submitted regions/ranges.
 export function reviewItems(state) {
   return [...state.assets, ...(state.videos || [])].flatMap((source) => {
-    const units = (state.reviewUnits || []).filter(
-      (u) => u.asset_id === source.id,
-    );
+    const units = state.unitsByAsset.get(source.id) || [];
     return units.length
       ? units
           .filter((u) => u.annotation_id)
@@ -34,37 +45,41 @@ export function reviewItems(state) {
   });
 }
 
+export function pendingReviews(state, statusOf) {
+  return reviewItems(state).filter((item) => statusOf(item) === "pending");
+}
+
+function unitStatus(unit, latestDecision) {
+  return unit.annotation_id
+    ? latestDecision(unit)?.verdict || "pending"
+    : "unannotated";
+}
+
 export function reviewStatus(state, source, latestDecision) {
-  const units = source.unit_id
-    ? []
-    : (state.reviewUnits || []).filter((u) => u.asset_id === source.id);
-  if (!units.length)
-    return source.annotation_id
-      ? latestDecision(source)?.verdict || "pending"
-      : "unannotated";
-  const verdicts = units.map(
-    (unit) => latestDecision(unit)?.verdict || "pending",
-  );
+  const units = source.unit_id ? [] : state.unitsByAsset.get(source.id) || [];
+  if (!units.length) return unitStatus(source, latestDecision);
+  const verdicts = units.map((unit) => unitStatus(unit, latestDecision));
   return verdicts.includes("changes_requested")
     ? "changes_requested"
     : verdicts.includes("pending")
       ? "pending"
-      : "accepted";
+      : verdicts.includes("unannotated")
+        ? "unannotated"
+        : "accepted";
 }
 
 export function reviewSummary(state, source, latestDecision) {
-  const units = (state.reviewUnits || []).filter(
-    (u) => u.asset_id === source.id,
-  );
+  const units = state.unitsByAsset.get(source.id) || [];
   const names = {
     accepted: "accepted",
     pending: "pending",
     changes_requested: "need changes",
+    unannotated: "not submitted",
   };
   return Object.entries(names)
     .map(([verdict, name]) => {
       const count = units.filter(
-        (u) => (latestDecision(u)?.verdict || "pending") === verdict,
+        (u) => unitStatus(u, latestDecision) === verdict,
       ).length;
       return count ? `${count} ${name}` : "";
     })

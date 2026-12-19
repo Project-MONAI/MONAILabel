@@ -20,12 +20,12 @@ from typing import Annotated
 import numpy as np
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import Field, JsonValue, ValidationError
+from pydantic import JsonValue, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from monailabel.core import __version__
 from monailabel.core.dataset_templates import DatasetTemplate, DatasetTemplateImport
-from monailabel.core.errors import Conflict, DomainError
+from monailabel.core.errors import DomainError
 from monailabel.core.models import (
     TERMINAL_STATUSES,
     AnnotateRequest,
@@ -36,57 +36,36 @@ from monailabel.core.models import (
     BatchReviewRequest,
     ClassificationProposal,
     CompleteReview,
-    Contract,
     DecisionRequest,
     DeleteAssetsRequest,
-    DeleteModelRequest,
     DeleteProjectRequest,
     DeletionResult,
-    EvaluateRequest,
-    Evaluation,
     ImageImport,
     ImageMetadata,
     Job,
     JobLogPage,
-    Learner,
-    LearnerCreate,
-    LearnerUpdate,
-    ModelRecord,
-    ModelRegister,
-    ModelUpdate,
     Project,
     ProjectCreate,
     ProjectUpdate,
-    PromoteRequest,
-    Promotion,
     Proposal,
-    RecipeInfo,
     RegionProposal,
     RestoreRequest,
     ReviewDecision,
     ReviewRequest,
     Role,
-    SelectionRequest,
-    Snapshot,
-    SnapshotRequest,
     Split,
-    StartTraining,
-    TrainingReport,
-    TrainingSource,
-    TrainRequest,
     ViewerInferenceRequest,
 )
-from monailabel.server.access import Principal, Service, authorize
+from monailabel.server.access import Idempotency, Principal, Service, authorize, request_token
 from monailabel.server.assistant_tools.base import ToolContext
 from monailabel.server.assistant_tools.interaction import update as update_viewer
 from monailabel.server.data import decode_image, nifti_bytes
 from monailabel.server.dataset_exports import ExportRequest
+from monailabel.server.dataset_release import Release
 from monailabel.server.demo import create_demo
-from monailabel.server.training_samples import training_sources
-from monailabel.server.uploads import read_upload
+from monailabel.server.uploads import read_grid, read_upload
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
-Idempotency = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200)]
 
 
 @router.get("/classification-proposals/{classification_id}")
@@ -147,6 +126,7 @@ def delete_asset(asset_id: str, service: Service) -> DeletionResult:
 @router.post("/demo", status_code=201)
 def demo(service: Service, user: Principal) -> dict[str, str]:
     result = create_demo(service.store, service.artifacts, service.datasets)
+    service.presets.ensure(result["project_id"])
     service.auth.add_member(result["project_id"], user.id, [Role.MANAGER])
     return result
 
@@ -171,13 +151,6 @@ async def upload_image(
 def assets(project_id: str, service: Service) -> list[Asset]:
     service.store.get(Project, project_id)
     return service.store.list(Asset, project_id)
-
-
-@router.get("/projects/{project_id}/training-sources")
-def list_training_sources(project_id: str, service: Service) -> list[TrainingSource]:
-    with service.store.transaction() as session:
-        session.get(Project, project_id)
-        return training_sources(session, project_id)
 
 
 @router.get("/assets/{asset_id}")
@@ -276,10 +249,7 @@ async def review_binary(
     covered_labels: Annotated[list[int], Query(min_length=1, max_length=32)],
     proposal_id: str | None = None,
 ) -> Annotation:
-    asset = service.store.get(Asset, asset_id)
-    content = await read_upload(request)
-    if len(content) != int(np.prod(asset.spatial_shape)):
-        raise DomainError("Binary mask must have one uint8 value per source voxel in IJK order.")
+    asset, content = await read_grid(request, service, user, asset_id, base_revision, "annotate")
     mask = np.frombuffer(content, dtype=np.uint8).reshape(asset.spatial_shape)
     body = ReviewRequest(
         base_revision=base_revision,
@@ -301,10 +271,9 @@ async def complete_review(
         )
     except ValidationError:
         raise DomainError("Provide valid review revision, coverage and comment metadata.") from None
-    asset = service.store.get(Asset, asset_id)
-    content = await read_upload(request)
-    if len(content) != int(np.prod(asset.spatial_shape)):
-        raise DomainError("Binary mask must have one uint8 value per source voxel in IJK order.")
+    asset, content = await read_grid(
+        request, service, user, asset_id, metadata.base_revision, "review"
+    )
     mask = np.frombuffer(content, dtype=np.uint8).reshape(asset.spatial_shape)
     body = ReviewRequest(
         base_revision=metadata.base_revision,
@@ -328,7 +297,12 @@ def restore(asset_id: str, body: RestoreRequest, service: Service, user: Princip
 @router.get("/assets/{asset_id}/annotations")
 def annotations(asset_id: str, service: Service) -> list[Annotation]:
     asset = service.store.get(Asset, asset_id)
-    return [a for a in service.store.list(Annotation, asset.project_id) if a.asset_id == asset_id]
+    project = service.store.get(Project, asset.project_id)
+    return [
+        a.for_project(project)
+        for a in service.store.list(Annotation, project.id)
+        if a.asset_id == asset_id
+    ]
 
 
 @router.post("/assets/{asset_id}/mask-import", status_code=201)
@@ -393,118 +367,11 @@ def export_segmentation(asset_id: str, service: Service) -> Response:
     return Response(content, media_type="application/octet-stream")
 
 
-@router.get("/projects/{project_id}/models")
-def models(project_id: str, service: Service, asset_id: str | None = None) -> list[ModelRecord]:
-    return service.models.available(project_id, asset_id)
-
-
-@router.post("/projects/{project_id}/models", status_code=201)
-def register_model(project_id: str, body: ModelRegister, service: Service) -> ModelRecord:
-    return service.models.register(project_id, body)
-
-
-class DefaultModelRequest(Contract):
-    model_id: str
-    base_version: int = Field(ge=0)
-
-
-@router.put("/projects/{project_id}/annotation-model")
-def set_annotation_model(project_id: str, body: DefaultModelRequest, service: Service) -> Project:
-    return service.models.set_default(project_id, body.model_id, body.base_version)
-
-
-class DefaultsRequest(Contract):
-    model_id: str
-    label_ids: list[int] = Field(min_length=1)
-    base_version: int = Field(ge=0)
-
-
-@router.put("/projects/{project_id}/defaults")
-def set_defaults(project_id: str, body: DefaultsRequest, service: Service) -> Project:
-    model = service.models.get(project_id, body.model_id)
-    with service.store.transaction() as session:
-        project = session.get(Project, project_id)
-        supported = (
-            {label.id for label in project.labels}
-            if service.models.promptable(model)
-            else set(model.label_ids)
-        ) - {0}
-        if not set(body.label_ids) <= supported:
-            raise DomainError("The selected model does not support these foreground labels.")
-        if model.read_only or model.inherit_targets:
-            service.models.validate_targets(
-                model, [label.name for label in project.labels if label.id in body.label_ids]
-            )
-        if project.version != body.base_version:
-            raise Conflict("Project defaults changed. Reload before selecting defaults.")
-        project = project.model_copy(
-            update={
-                "defaults": project.defaults | {label: model.id for label in body.label_ids},
-                "version": project.version + 1,
-            }
-        )
-        session.update(project)
-        return project
-
-
-@router.post("/projects/{project_id}/snapshots", status_code=201)
-def create_snapshot(
-    project_id: str, service: Service, user: Principal, body: SnapshotRequest | None = None
-) -> Snapshot:
-    return service.datasets.snapshot(project_id, request=body, authorized_by=user.id)
-
-
-@router.get("/projects/{project_id}/snapshots")
-def snapshots(project_id: str, service: Service) -> list[Snapshot]:
-    return service.store.list(Snapshot, project_id)
-
-
-@router.post("/projects/{project_id}/train", status_code=202)
-def train(project_id: str, body: TrainRequest, service: Service, key: Idempotency = None) -> Job:
-    return service.learning.train(project_id, body, key)
-
-
-@router.post("/projects/{project_id}/evaluate", status_code=202)
-def evaluate(
-    project_id: str,
-    body: EvaluateRequest,
-    service: Service,
-    user: Principal,
-    key: Idempotency = None,
-) -> Job:
-    return service.learning.evaluate(project_id, body, key, authorized_by=user.id)
-
-
-@router.get("/evaluations/{evaluation_id}")
-def evaluation(evaluation_id: str, service: Service) -> Evaluation:
-    return service.store.get(Evaluation, evaluation_id)
-
-
-@router.get("/projects/{project_id}/evaluations")
-def evaluations(project_id: str, service: Service) -> list[Evaluation]:
-    return service.store.list(Evaluation, project_id)
-
-
-@router.post("/projects/{project_id}/promote", status_code=201)
-def promote(project_id: str, body: PromoteRequest, service: Service) -> Promotion:
-    return service.learning.promote(project_id, body)
-
-
-@router.post("/promotions/{promotion_id}/rollback")
-def rollback(promotion_id: str, service: Service) -> Project:
-    return service.learning.rollback(promotion_id)
-
-
-@router.post("/projects/{project_id}/select", status_code=202)
-def select(project_id: str, body: SelectionRequest, service: Service) -> Job:
-    return service.selection.select(project_id, body)
-
-
 @router.post("/projects/{project_id}/assistant")
 def assistant(
-    project_id: str, body: AssistantRequest, service: Service, user: Principal
+    project_id: str, body: AssistantRequest, service: Service, request: Request
 ) -> AssistantReply:
-    return service.assistants.run(project_id, body, user)
+    return service.assistants.run(project_id, body, request_token(request))
 
 
 @router.post("/projects/{project_id}/spatial-inference", include_in_schema=False)
@@ -523,6 +390,11 @@ def viewer_inference(
 @router.get("/projects/{project_id}/jobs")
 def jobs(project_id: str, service: Service) -> list[Job]:
     return service.store.list(Job, project_id)
+
+
+@router.get("/projects/{project_id}/release")
+def release_preview(project_id: str, service: Service) -> Release:
+    return service.dataset_exports.preview(project_id)
 
 
 @router.post("/projects/{project_id}/exports", status_code=202)
@@ -573,30 +445,28 @@ def download_job_log(job_id: str, service: Service) -> StreamingResponse:
     )
 
 
-@router.get("/jobs/{job_id}/training-report")
-def training_report(job_id: str, service: Service) -> TrainingReport | None:
-    return service.training_reports.get(job_id)
-
-
-@router.post("/jobs/{job_id}/training-report", status_code=202)
-def create_training_report(job_id: str, service: Service) -> Job:
-    return service.training_reports.start(job_id)
-
-
 @router.post("/jobs/{job_id}/cancel")
-def cancel(job_id: str, service: Service) -> Job:
+def cancel(job_id: str, service: Service, user: Principal) -> Job:
+    service.auth.require_cancel(user, service.store.get(Job, job_id))
     return service.jobs.cancel(job_id)
 
 
 @router.get("/jobs/{job_id}/events")
-def events(job_id: str, service: Service) -> StreamingResponse:
-    service.store.get(Job, job_id)
+def events(job_id: str, request: Request, service: Service) -> StreamingResponse:
+    token = request_token(request)
 
     def stream() -> Iterator[str]:
         previous = ""
+        next_check = 0.0
         while True:
-            item = service.store.get(Job, job_id)
-            data = item.model_dump_json()
+            try:
+                item = service.store.get(Job, job_id)
+                data = item.model_dump_json()
+                if data != previous or time.monotonic() >= next_check:
+                    service.auth.require(service.auth.authenticate(token), item.project_id)
+                    next_check = time.monotonic() + 5
+            except DomainError:
+                return
             if data != previous:
                 yield f"event: job\ndata: {data}\n\n"
                 previous = data
@@ -610,61 +480,6 @@ def events(job_id: str, service: Service) -> StreamingResponse:
 @router.get("/regions/{region_id}")
 def region(region_id: str, service: Service) -> RegionProposal:
     return service.store.get(RegionProposal, region_id)
-
-
-@router.get("/projects/{project_id}/recipes")
-def recipes(project_id: str, service: Service) -> list[RecipeInfo]:
-    project = service.store.get(Project, project_id)
-    return [
-        recipe
-        for recipe in service.models.recipes.list()
-        if not recipe.demo_only or project.is_demo
-    ]
-
-
-@router.get("/projects/{project_id}/learners")
-def learners(project_id: str, service: Service) -> list[Learner]:
-    return [learner for learner in service.store.list(Learner, project_id) if not learner.archived]
-
-
-@router.post("/projects/{project_id}/learners", status_code=201)
-def create_learner(project_id: str, body: LearnerCreate, service: Service) -> Learner:
-    return service.learning.create(project_id, body)
-
-
-@router.post("/projects/{project_id}/learners/{learner_id}/train", status_code=202)
-def train_learner(
-    project_id: str, learner_id: str, body: StartTraining, service: Service, user: Principal
-) -> Job:
-    return service.learning.start(project_id, learner_id, body, authorized_by=user.id)
-
-
-@router.patch("/projects/{project_id}/learners/{learner_id}")
-def update_learner(
-    project_id: str, learner_id: str, body: LearnerUpdate, service: Service
-) -> Learner:
-    return service.learning.update(project_id, learner_id, body)
-
-
-@router.delete("/projects/{project_id}/learners/{learner_id}")
-def delete_learner(
-    project_id: str, learner_id: str, body: DeleteModelRequest, service: Service
-) -> Learner:
-    return service.learning.delete(project_id, learner_id, body)
-
-
-@router.patch("/projects/{project_id}/models/{model_id}")
-def update_model(
-    project_id: str, model_id: str, body: ModelUpdate, service: Service
-) -> ModelRecord:
-    return service.models.update(project_id, model_id, body)
-
-
-@router.delete("/projects/{project_id}/models/{model_id}")
-def delete_model(
-    project_id: str, model_id: str, body: DeleteModelRequest, service: Service
-) -> ModelRecord:
-    return service.models.delete(project_id, model_id, body)
 
 
 @router.get("/projects/{project_id}/dataset-templates")

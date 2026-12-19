@@ -86,6 +86,7 @@ class InteractionHints {
     }
     void changed() {
         panel.imageData.setProperty('MONAILabel.InputHints', new ArrayList(objects))
+        panel.scheduleDraft()
         viewer.repaint()
     }
     void navigate() { mode = 'navigate'; start = null; viewer?.repaint() }

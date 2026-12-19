@@ -11,6 +11,7 @@
 
 """Workspace navigation and configuration tools; secrets are entered in protected forms."""
 
+import re
 from typing import Literal
 from uuid import uuid4
 
@@ -37,7 +38,40 @@ from monailabel.core.models import (
 from monailabel.providers.spatial import capabilities
 from monailabel.server.training_samples import training_sources
 
-from .base import ToolContext, ToolRegistry
+from .base import ToolContext, ToolRegistry, require_review, require_submission
+
+
+class AgentArgs(Contract):
+    task: Literal["acquire", "rank", "prepare", "compare", "correct", "learn", "release"]
+    strategy: (
+        Literal[
+            "representative",
+            "cold_start",
+            "target",
+            "hybrid",
+            "cost",
+            "entropy",
+            "random",
+            "disagreement",
+        ]
+        | None
+    ) = None
+    limit: int | None = Field(default=None, ge=1, le=100)
+    target: str | None = Field(default=None, max_length=80)
+    modality: str | None = Field(default=None, max_length=16)
+
+
+def open_agent(ctx: ToolContext, args: AgentArgs) -> AssistantReply:
+    # A ranking strategy compares models across cases. A second read uses a submission.
+    if args.task == "compare" and args.strategy:
+        args = args.model_copy(update={"task": "rank"})
+    action = {"prepare": "annotate", "correct": "edit", "release": "read"}.get(args.task, "manage")
+    ctx.service.auth.require(ctx.user, ctx.project.id, action)
+    return AssistantReply(
+        assistant="coordinator",
+        message="Review the options in the workspace. No changes have been applied.",
+        data={"agent": args.model_dump(mode="json", exclude_none=True)},
+    )
 
 
 class ProjectArgs(Contract):
@@ -143,6 +177,17 @@ def model_summary(model: ModelRecord) -> dict[str, JsonValue]:
 
 def register(registry: ToolRegistry) -> None:
     ctx = registry.context
+    if not ctx.context.viewer_actions and not ctx.context.video:
+        registry.add(
+            "plan_agent",
+            "Open a reviewable plan in the web workspace for DICOM discovery (acquire), "
+            "case ranking (rank), mask generation (prepare), second read (compare), "
+            "edits on nearby slices (correct), learning readiness (learn) or a "
+            "reviewed dataset release (release). Never include identifiers or "
+            "credentials.",
+            AgentArgs,
+            lambda a: open_agent(ctx, a),
+        )
     registry.add(
         "clarify_request",
         "Ask for essential missing information before an action. No operation is performed. "
@@ -271,6 +316,11 @@ def form(ctx: ToolContext, args: FormArgs) -> AssistantReply:
 
 
 def create_project(ctx: ToolContext, args: ProjectArgs) -> AssistantReply:
+    # A generated name must never silently create an unrelated project.
+    name = " ".join(args.name.split())
+    message = " ".join(ctx.message.split())
+    if not name or not re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", message, re.IGNORECASE):
+        return form(ctx, FormArgs(form="project"))
     labels = args.labels
     if not any(label.id == 0 for label in labels):
         labels = [Label(id=0, name="Background", color="#000000"), *labels]
@@ -295,9 +345,10 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
     store = ctx.service.store
     items: list[JsonValue]
     if args.collection == "training_recipes":
+        include_demo = bool(ctx.project_id and ctx.project.is_demo)
         recipes = [
             recipe
-            for recipe in ctx.service.learning.recipes.list()
+            for recipe in ctx.service.learning.recipes.list(include_demo=include_demo)
             if not args.recipe_id or recipe.id == args.recipe_id
         ]
         if not recipes:
@@ -448,8 +499,8 @@ def select_model(ctx: ToolContext, args: SelectModelArgs) -> AssistantReply:
 def open_viewer(ctx: ToolContext, args: ViewerArgs) -> AssistantReply:
     if ctx.context.asset_id:
         asset = ctx.asset
-        if (args.viewer == "slicer") != (asset.kind == "volume3d") and args.viewer != "ohif":
-            raise DomainError("Use Slicer for volumes or QuPath for 2D pathology images.")
+        if (args.viewer in {"slicer", "ohif"}) != (asset.kind == "volume3d"):
+            raise DomainError("Use Slicer or OHIF for volumes and QuPath for 2D images.")
     return AssistantReply(
         assistant="viewer",
         message="The client will prepare the viewer and connect it to this project.",
@@ -462,19 +513,40 @@ def open_viewer(ctx: ToolContext, args: ViewerArgs) -> AssistantReply:
     )
 
 
-def native_viewer_command(message: str, context: AssistantContext) -> ToolCall | None:
-    """Dispatch exact undo/redo commands through the same authenticated tool path."""
-    operation = message.strip().rstrip(".!").casefold().removesuffix(" that")
-    if (
-        operation not in {"undo", "redo"}
-        or operation not in context.viewer_actions
-        or not (context.asset_id or context.video)
-    ):
+FORM_COMMANDS = {
+    "new project": "project",
+    "create project": "project",
+    "create a project": "project",
+    "import files": "dataset",
+    "import a dataset": "dataset",
+    "add a model": "model",
+    "configure a model": "model",
+    "manage team": "team",
+    "add an api key": "credential",
+}
+
+
+def direct_command(message: str, context: AssistantContext, *, project: bool) -> ToolCall | None:
+    """Route exact form and viewer commands through the authenticated tool registry."""
+    command = " ".join(message.casefold().split()).rstrip(".!")
+    if not context.viewer_actions and not context.video:
+        form_name = FORM_COMMANDS.get(command)
+        if form_name and (project or form_name == "project"):
+            return ToolCall(id=uuid4().hex, name="open_form", arguments={"form": form_name})
+        return None
+    operation = command.removesuffix(" that").removesuffix(" my last change")
+    if command in {"save draft", "save my draft"}:
+        operation = "save_draft"
+    elif operation not in {"undo", "redo"}:
+        return None
+    if operation not in context.viewer_actions or not (context.asset_id or context.video):
         return None
     return ToolCall(id=uuid4().hex, name="viewer_edit", arguments={"operation": operation})
 
 
 def viewer_edit(ctx: ToolContext, args: ViewerEditArgs) -> AssistantReply:
+    if args.operation == "submit":
+        require_submission(ctx.message)
     if ctx.context.video:
         from monailabel.core.video import EditVideoAction
 
@@ -520,6 +592,7 @@ def cancel(ctx: ToolContext, args: CancelArgs) -> AssistantReply:
     job = ctx.service.store.get(Job, args.job_id)
     if job.project_id != ctx.project_id:
         raise DomainError("Job belongs to another project.")
+    ctx.service.auth.require_cancel(ctx.user, job)
     ctx.service.jobs.cancel(job.id)
     return AssistantReply(
         assistant="coordinator",
@@ -536,6 +609,7 @@ def review(ctx: ToolContext, args: ReviewArgs) -> AssistantReply:
         )
     if not asset.annotation_id:
         raise DomainError("Submit the complete annotation before reviewing it.")
+    require_review(ctx.message, args.verdict)
     return AssistantReply(
         assistant="review",
         message="Recording the review decision in your viewer.",

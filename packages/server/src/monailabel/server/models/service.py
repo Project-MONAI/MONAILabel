@@ -28,6 +28,7 @@ from monailabel.core.models import (
 )
 from monailabel.core.ports import (
     Classifier,
+    EntropyProvider,
     Image,
     Mask,
     PromptedSegmenter,
@@ -36,9 +37,8 @@ from monailabel.core.ports import (
     VolumeSegmenter,
 )
 from monailabel.core.video import VideoAsset
-from monailabel.providers.catalog.presets import DEFAULT_HOSTED_PRESET, HOSTED_PRESETS
+from monailabel.providers.catalog.presets import DEFAULT_HOSTED_PRESET, SUPPORTED_PRESETS
 from monailabel.providers.classification import RemoteClassifier
-from monailabel.providers.local import ThresholdSegmenter
 from monailabel.providers.remote import RemoteSegmenter, parse_config
 from monailabel.providers.spatial import MODELS as SPATIAL_MODELS
 from monailabel.providers.spatial import capabilities
@@ -65,7 +65,6 @@ class Models:
         self.credentials = credentials
         self.recipes = Recipes(artifacts)
         self.providers: dict[str, Segmenter] = {
-            "threshold": ThresholdSegmenter(),
             "http-mask": RemoteSegmenter("http-mask", credentials),
             "huggingface": RemoteSegmenter("huggingface", credentials),
             **{name: RemoteSegmenter(name, credentials) for name in VISION_PROVIDERS},
@@ -74,12 +73,16 @@ class Models:
             name: RemoteClassifier(credentials) for name in VISION_PROVIDERS
         }
 
-    def get(self, project_id: str, identifier: str) -> ModelRecord:
-        model = self.store.get(ModelRecord, identifier)
+    @staticmethod
+    def _check_active(model: ModelRecord, project_id: str) -> None:
         if model.project_id != project_id:
             raise DomainError("Model belongs to another project.", status=403)
         if model.archived:
             raise DomainError("This model has been deleted from the active catalog.")
+
+    def get(self, project_id: str, identifier: str) -> ModelRecord:
+        model = self.store.get(ModelRecord, identifier)
+        self._check_active(model, project_id)
         return self.with_capabilities(model)
 
     def with_capabilities(self, model: ModelRecord, project: Project | None = None) -> ModelRecord:
@@ -131,7 +134,7 @@ class Models:
         return sorted(models, key=lambda model: self.CATALOG_GROUPS.index(model.catalog_group))
 
     def configured(self, model: ModelRecord) -> bool:
-        if model.provider in {recipe.id for recipe in self.recipes.list()}:
+        if model.provider in self.recipes.catalog:
             return bool(model.state_key) or (model.provider in ANATOMY_MODELS and model.read_only)
         if model.provider not in {
             "http-mask",
@@ -216,7 +219,7 @@ class Models:
             model
             for model in candidates
             if model.provider in VISION_PROVIDERS
-            and model.preset not in {spec.key for spec in HOSTED_PRESETS} | {"nvidia-sol"}
+            and model.preset not in {spec.key for spec in SUPPORTED_PRESETS} | {"nvidia-sol"}
         ]
         if len(choices) == 1:
             return choices[0].id
@@ -286,17 +289,40 @@ class Models:
             session.update(updated)
         return updated
 
-    def set_default(self, project_id: str, identifier: str, base_version: int) -> Project:
-        model = self.get(project_id, identifier)
+    def set_default(
+        self,
+        project_id: str,
+        identifier: str,
+        base_version: int,
+        *,
+        label_ids: list[int] | None = None,
+    ) -> Project:
+        """Replace the project default or update only the specified structures."""
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
+            model = session.get(ModelRecord, identifier)
+            self._check_active(model, project_id)
             if project.version != base_version:
                 raise Conflict("Project settings changed. Refresh before choosing a default.")
             supported = self.supported_labels(project, model)
+            if label_ids is None:
+                default: str | None = model.id
+                defaults = dict.fromkeys(supported, model.id)
+            else:
+                if model.read_only or model.inherit_targets:
+                    self.validate_targets(
+                        model, [label.name for label in project.labels if label.id in label_ids]
+                    )
+                if not set(label_ids) <= supported:
+                    raise DomainError(
+                        "The selected model does not support these foreground labels."
+                    )
+                default = project.annotation_model_id
+                defaults = project.defaults | dict.fromkeys(label_ids, model.id)
             updated = project.model_copy(
                 update={
-                    "annotation_model_id": model.id,
-                    "defaults": {label: model.id for label in supported},
+                    "annotation_model_id": default,
+                    "defaults": defaults,
                     "version": project.version + 1,
                 }
             )
@@ -395,6 +421,15 @@ class Models:
             session.insert(model)
         return model
 
+    def regional_entropy(
+        self, model: ModelRecord, image: Image, affine: list[list[float]] | None
+    ) -> dict[int, tuple[float, int | None]]:
+        if model.state_key and model.provider in self.recipes.catalog:
+            segmenter = self.recipes.segmenter(model.provider, self.artifacts.json(model.state_key))
+            if isinstance(segmenter, EntropyProvider):
+                return segmenter.regional_entropy(image, affine, model)
+        raise DomainError("Choose a trained model with a probability output for entropy selection.")
+
     def predict(
         self,
         project: Project,
@@ -408,7 +443,7 @@ class Models:
                 f"{model.name} requires viewer spatial prompts; "
                 "automatic unprompted evaluation is unavailable."
             )
-        if model.provider in {recipe.id for recipe in self.recipes.list()}:
+        if model.provider in self.recipes.catalog:
             if model.state_key is None and not (
                 model.provider in ANATOMY_MODELS and model.read_only
             ):

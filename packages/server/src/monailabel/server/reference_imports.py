@@ -16,6 +16,7 @@ import io
 import numpy as np
 from PIL import Image
 
+from monailabel.core.colors import normalize
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.evaluation import EvaluationReservation, EvaluationSet
 from monailabel.core.models import Annotation, Asset, Project, ReviewDecision, Split
@@ -26,7 +27,13 @@ from monailabel.core.reference_imports import (
 )
 from monailabel.core.video import VideoAsset
 from monailabel.server.data import MAX_FILE_BYTES, MAX_IMAGE_PIXELS, decode_image
-from monailabel.server.evaluation_sets import EvaluationSets, components, reserved, training_history
+from monailabel.server.evaluation_sets import (
+    EvaluationSets,
+    components,
+    reserved,
+    training_history,
+)
+from monailabel.server.inspection import open_pair
 from monailabel.server.labels import imported_labels
 from monailabel.server.model_splits import refresh_percentage_sets
 from monailabel.server.storage import Artifacts, Store
@@ -42,7 +49,10 @@ def decode_labels(name: str, content: bytes) -> tuple[np.ndarray, list[list[floa
         if not name.lower().endswith((".png", ".tif", ".tiff")):
             raise DomainError("Reference labels must be NIfTI, PNG or TIFF label maps.")
         try:
-            with Image.open(io.BytesIO(content)) as image:
+            formats = ["PNG"] if name.lower().endswith(".png") else ["TIFF"]
+            with Image.open(io.BytesIO(content), formats=formats) as image:
+                if getattr(image, "n_frames", 1) != 1:
+                    raise DomainError("Supply a single label image.")
                 if image.width * image.height > MAX_IMAGE_PIXELS:
                     raise DomainError("Label image exceeds the local pixel limit.")
                 values = np.asarray(image).copy()
@@ -122,6 +132,10 @@ class ReferenceImports:
             if len(known) > 1 and request.group_id is None:
                 raise Conflict("This image has multiple patient IDs. Specify which ID to use.")
             asset = next((a for a in same_image if a.group_id == group), None)
+            if asset and open_pair(session, asset):
+                raise Conflict(
+                    "Reconcile or cancel the independent readings before importing a reference."
+                )
             new_asset = asset is None
             if asset is None:
                 asset = Asset(
@@ -135,6 +149,14 @@ class ReferenceImports:
                     affine=affine,
                     source_key=self.artifacts.put(image_content),
                 )
+            asset = asset.model_copy(
+                update={
+                    "source_labels": sorted(
+                        set(asset.source_labels)
+                        | {normalize(name) for name in request.labels.values()}
+                    )
+                }
+            )
             linked = next(
                 group_assets
                 for group_assets in components([*assets, *([asset] if new_asset else [])]).values()
@@ -176,7 +198,9 @@ class ReferenceImports:
             mask_key = self.artifacts.put_array(mask)
             covered = [0, *mapping.values()]
             annotation = (
-                session.get(Annotation, asset.annotation_id) if asset.annotation_id else None
+                session.get(Annotation, asset.annotation_id).for_project(project)
+                if asset.annotation_id
+                else None
             )
             if annotation and (
                 annotation.mask_key != mask_key or set(annotation.covered_labels) != set(covered)
@@ -195,7 +219,10 @@ class ReferenceImports:
                 )
                 session.insert(annotation)
                 asset = asset.model_copy(
-                    update={"revision": annotation.revision, "annotation_id": annotation.id}
+                    update={
+                        "revision": annotation.revision,
+                        "annotation_id": annotation.id,
+                    }
                 )
             if new_asset:
                 session.insert(asset)
@@ -211,7 +238,9 @@ class ReferenceImports:
                 for group_id in groups:
                     old = reservations.get(group_id)
                     reservation = EvaluationReservation(
-                        project_id=project_id, group_id=group_id, image_keys=sorted(keys)
+                        project_id=project_id,
+                        group_id=group_id,
+                        image_keys=sorted(keys),
                     )
                     if old:
                         session.update(

@@ -17,7 +17,6 @@ import re
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
@@ -27,6 +26,7 @@ from monailabel.core.errors import DomainError
 from monailabel.core.models import Asset
 from monailabel.server.access import Principal, Service
 from monailabel.server.desktops.models import DesktopSession
+from monailabel.server.network import same_origin
 from monailabel.server.service import Services
 
 router = APIRouter()
@@ -117,9 +117,7 @@ def client_resource(identifier: str, path: str, service: Service, user: Principa
 @router.websocket("/desktop/{identifier}/socket")
 async def display(websocket: WebSocket, identifier: str) -> None:
     service = cast(Services, websocket.app.state.services)
-    origin = urlparse(websocket.headers.get("origin", ""))
-    scheme = "https" if websocket.url.scheme == "wss" else "http"
-    if origin.scheme != scheme or origin.netloc != websocket.headers.get("host"):
+    if not same_origin(websocket):
         await websocket.close(code=1008)
         return
     token = websocket.cookies.get("monailabel_session")

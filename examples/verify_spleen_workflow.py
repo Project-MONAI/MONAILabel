@@ -261,6 +261,10 @@ def run_workflow(
                         )
                         assert client.get(f"/api/jobs/{reply['job_id']}/logs")["total_lines"] > 5
                     elif step["id"] == "review_training":
+                        preview = result["review_preview"]
+                        assert preview["verdict"] == "accepted" and len(preview["items"]) == 5
+                        assert len(client.get(prefix + "/decisions")) == 9
+                        client.post(prefix + "/review-decisions", preview)
                         decisions = client.get(prefix + "/decisions")
                         assert len(decisions) == 14 and all(
                             d["verdict"] == "accepted" for d in decisions

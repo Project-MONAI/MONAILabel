@@ -72,7 +72,7 @@ class OhifManager:
             node = shutil.which("node")
             if not node:
                 raise DomainError(
-                    "OHIF setup needs Node 22+, Git and Corepack, or MONAILABEL_OHIF_DIST."
+                    "OHIF setup needs Node 24+, Git and Corepack, or MONAILABEL_OHIF_DIST."
                 )
             log = self.source.parent / "build.log"
             env = {

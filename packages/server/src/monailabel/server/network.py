@@ -9,11 +9,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Default HTTP hostnames for local and LAN workspace access."""
+"""Workspace HTTP host, origin and request size checks."""
 
+import io
 import os
 import socket
 from contextlib import suppress
+
+from starlette.requests import HTTPConnection, Request
+
+from monailabel.core.errors import DomainError
+
+
+def same_origin(connection: HTTPConnection) -> bool:
+    """Compare a single browser Origin with the public HTTP origin, including port."""
+    scheme = connection.scope["scheme"]
+    scheme = {"ws": "http", "wss": "https"}.get(scheme, scheme)
+    hosts = connection.headers.getlist("host")
+    origins = connection.headers.getlist("origin")
+    if len(hosts) != 1 or len(origins) != 1:
+        return False
+    return origins[0].lower() == f"{scheme}://{hosts[0]}".lower()
 
 
 def allowed_hosts() -> list[str]:
@@ -37,3 +53,22 @@ def allowed_hosts() -> list[str]:
     except OSError:
         pass
     return sorted(names)
+
+
+async def read_limited(request: Request, limit: int, message: str) -> bytes:
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            size = int(length)
+        except ValueError as exc:
+            raise DomainError("Invalid Content-Length.", status=400) from exc
+        if size < 0:
+            raise DomainError("Invalid Content-Length.", status=400)
+        if size > limit:
+            raise DomainError(message, status=413)
+    with io.BytesIO() as stream:
+        async for block in request.stream():
+            if stream.tell() + len(block) > limit:
+                raise DomainError(message, status=413)
+            stream.write(block)
+        return stream.getvalue()

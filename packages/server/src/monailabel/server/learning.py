@@ -14,7 +14,12 @@
 from pydantic import JsonValue
 
 from monailabel.core.errors import Conflict, DomainError
-from monailabel.core.evaluation import EvaluationSet, EvaluationSetVersion, ModelSplit
+from monailabel.core.evaluation import (
+    EvaluationReadiness,
+    EvaluationSet,
+    EvaluationSetVersion,
+    ModelSplit,
+)
 from monailabel.core.models import (
     Asset,
     DeleteModelRequest,
@@ -28,6 +33,7 @@ from monailabel.core.models import (
     Project,
     PromoteRequest,
     Promotion,
+    Sample,
     Snapshot,
     SnapshotRequest,
     Split,
@@ -38,6 +44,8 @@ from monailabel.core.models import (
 )
 from monailabel.core.ports import TrainingProgress, TrainingVolume, Volume, VolumeTrainer
 from monailabel.core.video import VideoAsset
+from monailabel.core.work import TrainingReadiness
+from monailabel.server.comparisons import Comparisons
 from monailabel.server.data import Datasets
 from monailabel.server.deletion import Deletion
 from monailabel.server.evaluation_sets import EvaluationSets, check_training
@@ -45,6 +53,7 @@ from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.models import Models
 from monailabel.server.models.anatomy import ANATOMY_MODELS
 from monailabel.server.models.anatomy import mapping as anatomy_mapping
+from monailabel.server.readiness import describe_run
 from monailabel.server.scoring import ValidationScorer
 from monailabel.server.storage import Artifacts, Session, Store
 from monailabel.server.training_reports import TrainingReports
@@ -287,14 +296,49 @@ class Learning:
             )
         return self.recipes.validate(learner.recipe, settings | overrides)
 
-    def start(
+    def readiness(
+        self, project_id: str, learner_id: str, request: StartTraining, authorized_by: str
+    ) -> TrainingReadiness:
+        start = self.store.change_version(project_id)
+        project = self.store.get(Project, project_id)
+        learner = self.store.get(Learner, learner_id)
+        if learner.project_id != project_id:
+            raise DomainError("Choose a training setup from this project.")
+        required = set(request.label_ids or learner.label_ids)
+        training: list[Sample] = []
+        validation: list[Sample] = []
+        blocker = None
+        try:
+            run, snapshot, _ = self._prepare_run(
+                project_id, learner_id, request, authorized_by=authorized_by, preview=True
+            )
+            _, training, labels, _ = self._training_inputs(project, run, snapshot)
+            required = set(labels)
+            with self.store.transaction() as session:
+                check_training(session, project_id, training, learner_id)
+            validation = [s for s in snapshot.samples if s.split == Split.VALIDATION]
+        except DomainError as error:
+            if error.status in (401, 403, 404):
+                raise
+            blocker = str(error)
+            training = []
+        with self.store.transaction() as session:
+            report = describe_run(
+                session, project, learner_id, required, training, validation, blocker
+            )
+        if self.store.change_version(project_id) != start:
+            raise Conflict("Project data changed during preview. Check readiness again.")
+        return report
+
+    def _prepare_run(
         self,
         project_id: str,
         learner_id: str,
         request: StartTraining,
         *,
         authorized_by: str | None = None,
-    ) -> Job:
+        preview: bool = False,
+    ) -> tuple[TrainRequest, Snapshot, str | None]:
         learner = self.store.get(Learner, learner_id)
         project = self.store.get(Project, project_id)
         if (
@@ -351,17 +395,18 @@ class Learning:
             elif not any(a.split == Split.VALIDATION for a in self.store.list(Asset, project_id)):
                 # Imported training cases need no separate evaluation dataset.
                 model_split = True
+        reference = None
         if evaluation_set_id:
-            evaluation_version_id = (
-                EvaluationSets(self.store)
-                .for_training(project_id, evaluation_set_id, label_ids, authorized_by or "system")
-                .id
+            # A preview of an unpublished set exists only in memory.
+            reference = EvaluationSets(self.store).for_training(
+                project_id,
+                evaluation_set_id,
+                label_ids,
+                authorized_by or "system",
+                preview=preview,
             )
-        reference = (
-            self.store.get(EvaluationSetVersion, evaluation_version_id)
-            if evaluation_version_id
-            else None
-        )
+        elif evaluation_version_id:
+            reference = self.store.get(EvaluationSetVersion, evaluation_version_id)
         if reference and (
             reference.project_id != project_id
             or reference.protocol_version != project.protocol_version
@@ -389,6 +434,7 @@ class Learning:
                 if request.validation_percentage is not None
                 else (saved_split.validation_percentage if saved_split else 0),
                 parent_model_id=request.parent_model_id,
+                preview=preview,
             )
         )
         if reference:
@@ -402,16 +448,16 @@ class Learning:
                     + reference.samples,
                 }
             )
-            with self.store.transaction() as session:
-                session.insert(snapshot)
+            if not preview:
+                with self.store.transaction() as session:
+                    session.insert(snapshot)
         if snapshot.evaluation_requested and not any(
             s.split == Split.VALIDATION for s in snapshot.samples
         ):
             raise DomainError(
                 "Accept at least one complete held-out validation case before starting this model."
             )
-        job = self.train(
-            project_id,
+        return (
             TrainRequest(
                 snapshot_id=snapshot.id,
                 recipe=learner.recipe,
@@ -422,10 +468,24 @@ class Learning:
                 mode=request.mode,
                 parent_model_id=request.parent_model_id,
             ),
+            snapshot,
+            evaluation_set_id,
         )
 
+    def start(
+        self,
+        project_id: str,
+        learner_id: str,
+        request: StartTraining,
+        *,
+        authorized_by: str | None = None,
+    ) -> Job:
+        training, _, evaluation_set_id = self._prepare_run(
+            project_id, learner_id, request, authorized_by=authorized_by
+        )
+        job = self.train(project_id, training)
         with self.store.transaction() as session:
-            current = session.get(Learner, learner.id)
+            current = session.get(Learner, learner_id)
             if current.evaluation_set_id != evaluation_set_id:
                 session.update(
                     current.model_copy(
@@ -437,10 +497,11 @@ class Learning:
                 )
         return job
 
-    def train(self, project_id: str, request: TrainRequest, key: str | None = None) -> Job:
-        project = self.store.get(Project, project_id)
+    def _training_inputs(
+        self, project: Project, request: TrainRequest, snapshot: Snapshot
+    ) -> tuple[dict[str, JsonValue], list[Sample], list[int], ModelRecord | None]:
+        project_id = project.id
         config = self.recipes.validate(request.recipe, request.config)
-        snapshot = self.store.get(Snapshot, request.snapshot_id)
         if (
             snapshot.project_id != project.id
             or snapshot.protocol_version != project.protocol_version
@@ -507,6 +568,13 @@ class Learning:
             raise DomainError(
                 "No new eligible training samples. Pool and validation data are excluded."
             )
+
+        return config, samples, label_ids, parent
+
+    def train(self, project_id: str, request: TrainRequest, key: str | None = None) -> Job:
+        project = self.store.get(Project, project_id)
+        snapshot = self.store.get(Snapshot, request.snapshot_id)
+        config, samples, label_ids, parent = self._training_inputs(project, request, snapshot)
 
         def work(context: JobContext) -> Outcome:
             context.log(
@@ -633,14 +701,34 @@ class Learning:
             guard=guard,
         )
 
-    def evaluate(
-        self,
-        project_id: str,
-        request: EvaluateRequest,
-        key: str | None = None,
-        *,
-        authorized_by: str | None = None,
-    ) -> Job:
+    def evaluation_readiness(
+        self, project_id: str, request: EvaluateRequest, authorized_by: str
+    ) -> EvaluationReadiness:
+        try:
+            _, candidate, _, labels, reference, validation = self._prepare_evaluation(
+                project_id, request, authorized_by, preview=True
+            )
+        except DomainError as error:
+            if error.status != 422:
+                raise
+            return EvaluationReadiness(
+                blocker=str(error), missing_references=error.code == "missing_references"
+            )
+        return EvaluationReadiness(
+            source="set"
+            if isinstance(reference, EvaluationSetVersion)
+            else "model"
+            if reference.id == candidate.snapshot_id
+            else "project",
+            label_ids=labels,
+            sample_count=len(validation),
+        )
+
+    def _prepare_evaluation(
+        self, project_id: str, request: EvaluateRequest, authorized_by: str | None, *, preview: bool
+    ) -> tuple[
+        Project, ModelRecord, ModelRecord, list[int], Snapshot | EvaluationSetVersion, list[Sample]
+    ]:
         project = self.store.get(Project, project_id)
         candidate = self.models.get(project_id, request.candidate_id)
         baseline = self.models.get(project_id, request.baseline_id)
@@ -663,18 +751,41 @@ class Learning:
             set_id = active[0].id if active else None
         if set_id:
             snapshot: Snapshot | EvaluationSetVersion = EvaluationSets(self.store).for_training(
-                project_id, set_id, [0, *label_ids], authorized_by or "system"
+                project_id, set_id, [0, *label_ids], authorized_by or "system", preview=preview
             )
         elif request.evaluation_version_id:
             snapshot = self.store.get(EvaluationSetVersion, request.evaluation_version_id)
         elif request.snapshot_id:
             snapshot = self.store.get(Snapshot, request.snapshot_id)
         else:
-            snapshot = self.datasets.snapshot(
-                project_id, request=SnapshotRequest(label_ids=[0, *label_ids])
+            # A model's percentage split lives in its frozen run, not on shared assets.
+            saved = (
+                self.store.get(Snapshot, candidate.snapshot_id) if candidate.snapshot_id else None
             )
+            if saved and any(s.split == Split.VALIDATION for s in saved.samples):
+                snapshot = saved
+            else:
+                snapshot = self.datasets.snapshot(
+                    project_id,
+                    request=SnapshotRequest(label_ids=[0, *label_ids]),
+                    validation_only=True,
+                    preview=preview,
+                )
         validation = self.scorer.samples(project, candidate, snapshot, label_ids)
         self.scorer.samples(project, baseline, snapshot, label_ids)
+        return project, candidate, baseline, label_ids, snapshot, validation
+
+    def evaluate(
+        self,
+        project_id: str,
+        request: EvaluateRequest,
+        key: str | None = None,
+        *,
+        authorized_by: str | None = None,
+    ) -> Job:
+        project, candidate, baseline, label_ids, snapshot, validation = self._prepare_evaluation(
+            project_id, request, authorized_by, preview=False
+        )
 
         def work(context: JobContext) -> Outcome:
             names = ", ".join(label.name for label in project.labels if label.id in label_ids)
@@ -683,6 +794,7 @@ class Learning:
                 f"held-out cases. Structures: {names}."
             )
             scores = []
+            comparisons = Comparisons(validation, self.artifacts)
             for index, model in enumerate((candidate, baseline)):
                 context.log(f"Evaluating model {index + 1} of 2: {model.name}.")
 
@@ -704,6 +816,8 @@ class Learning:
                     label_ids,
                     progress,
                     context.check_cancelled,
+                    comparisons=comparisons,
+                    baseline=index == 1,
                 )
                 scores.append(score)
                 context.log(f"{model.name}: mean Dice {score.mean_dice:.4f}.")
@@ -713,6 +827,10 @@ class Learning:
                             f"{model.name} · {label.name}: Dice {score.per_class[label.id]:.4f}."
                         )
             candidate_score, baseline_score = scores
+            context.log(
+                f"Mean Dice was {candidate_score.mean_dice:.4f} for the candidate "
+                f"and {baseline_score.mean_dice:.4f} for the baseline."
+            )
             eligible = [
                 label
                 for label in label_ids
@@ -736,6 +854,7 @@ class Learning:
                 min_dice=request.min_dice,
                 min_improvement=request.min_improvement,
                 validation_assets=[s.asset_id for s in validation],
+                cases=comparisons.results(),
             )
             return Outcome({"evaluation_id": evaluation.id}, [evaluation])
 

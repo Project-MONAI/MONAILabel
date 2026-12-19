@@ -1,50 +1,119 @@
-# Design
+# MONAI Label 1.0 system architecture
 
-Projects share datasets, models, reviews and learning across the web workspace, Slicer, QuPath, OHIF and CVAT.
+MONAI Label turns medical images and video into reviewed datasets. Teams can use the same references to train models, compare versions and prepare a local release.
 
-![Workspace, assistant, annotation models and viewers](assets/system-overview.svg)
+## System boundaries
 
-## Model roles
+One server process owns a workspace. The browser, viewer extensions and Python client share its API. The server checks project access and revisions before writing changes.
 
-| Role | Models | Purpose |
+```mermaid
+flowchart TB
+    web["Web workspace<br/>Projects, My Work, reviews, learning"]
+    viewers["Viewer integrations<br/>3D Slicer, OHIF, QuPath, CVAT"]
+    client["Python client and CLI"]
+    subgraph server[" "]
+      api["MONAI Label API<br/>Authentication and project roles"]
+      chat["Assistant<br/>Typed tools"]
+      services["Project services<br/>Agents, annotations, decisions and snapshots"]
+      jobs["Job workers<br/>Progress, cancellation and results"]
+      api --> services
+      api --> chat --> services
+      services --> jobs
+    end
+    web --> api
+    viewers --> api
+    client --> api
+    services --> records[("SQLite<br/>Revisions, decisions and private mask drafts")]
+    jobs --> files[("Artifact storage<br/>Sources, masks, exports and checkpoints")]
+    jobs --> models["Local model runtimes<br/>Inference and training"]
+    jobs -.-> remote["Optional hosted inference"]
+    jobs -.-> archive["DICOMweb and sample downloads"]
+```
+
+The assistant translates requests into typed actions. Direct controls call the same services. A configured conversation model can receive messages and workspace context. A separately selected annotation provider can receive image data. [Security and data handling](security.md) covers both paths.
+
+## Deployment
+
+| Component | Where it runs | What it owns |
 | --- | --- | --- |
-| Conversation | Nemotron, OpenAI GPT, Anthropic Claude or another configured endpoint | Interpret requests and call typed tools |
-| Annotation | VISTA3D, TotalSegmentator CT/MRI, nnInteractive, SAM 2.1, MedSAM2, trained models and hosted vision | Produce masks, boxes or polygons |
-| Video tracking | SAM 2.1 | Propagate a box or mask across frames |
-| Training | U-Net, nnU-Net v2, VISTA3D and TotalSegmentator CT/MRI | Learn from accepted annotations and publish derived versions |
+| Workspace | Browser | Navigation, task lists, previews and job controls |
+| Slicer and QuPath | Native desktop on localhost or an account-specific server desktop | Volume and pathology editing |
+| OHIF | Browser with the MONAI Label extension | Volume inspection and segmentation |
+| Managed CVAT | Browser with a separate Docker Compose service | Video tracks and saved CVAT drafts |
+| Server | Linux host | Project membership, data, job queue and review history |
+| Model adapters | Local processes or configured endpoints | Predictions, training and checkpoint handling |
 
-Conversation and annotation models are configured separately. Explicit annotation choices and compatible project defaults take precedence. New projects default to GPT-6 Astra when available. Named models override that default; local VISTA3D remains available for CT volumes.
+External CVAT uses its own sign-in. A browser desktop streams the native application. Large volume and model jobs run on the host or the selected provider.
 
-## Annotation flow
-
-```mermaid
-flowchart LR
-    Request[Prompt or UI action] --> Checks[Authorization, geometry and revision checks]
-    Checks --> Job[Model job]
-    Job --> Draft[Editable viewer result]
-    Draft --> Submit[Submitted revision]
-    Submit --> Review[Reviewer decision]
-```
-
-Users inspect and correct results before submission. New edits must not overwrite newer revisions or viewer drafts. CVAT applies completed proposals to its draft automatically; submission remains separate.
-
-## Review and learning
+## Annotation and review
 
 ```mermaid
-flowchart LR
-    Accepted[Accepted annotations] --> Split[Stable source groups per model]
-    Split --> Train[Immutable training snapshot]
-    Train --> Derived[Derived model with lineage]
-    Base[Preserved base model] --> Derived
-    HeldOut[Accepted held-out references] --> Compare[Compare models]
-    Base --> Compare
-    Derived --> Compare
+sequenceDiagram
+    actor A as Annotator
+    participant V as Viewer
+    participant S as Server
+    participant M as Model
+    actor R as Reviewer
+    A->>V: Open sample and annotation guide
+    V->>S: Load source and current revision
+    opt AI assistance
+        V->>S: Request a prediction on a target
+        S->>M: Run on the selected image or region
+        M-->>S: Return a proposed mask or track
+        S-->>V: Return the proposal and base revision
+    end
+    A->>V: Inspect and edit the draft
+    V->>S: Submit against the base revision
+    S->>S: Check access, geometry and revision
+    S-->>R: Queue an immutable revision for review
+    R->>S: Accept or request changes
 ```
 
-Patient, slide and procedure groups stay together. Independent evaluation-only sets are excluded from all training. Evaluation rejects known training overlap. Training can run without evaluation and does not automatically change the annotation default.
+A stale submission requires the user to reopen the current revision. Saved drafts remain recoverable. Whole scans, pathology regions and video ranges have distinct review scopes. A change to one region or range preserves decisions on unaffected units.
 
-## Viewer deployment
+| State | Effect |
+| --- | --- |
+| Proposal | A model result awaits inspection. It has no review decision. |
+| Draft | The annotator can continue editing. Slicer and OHIF share private volume drafts. QuPath and CVAT retain native drafts. |
+| Submitted | Reviewers inspect the exact revision, structure coverage and any quality flags. |
+| Needs changes | A correction creates a new revision for review. |
+| Accepted | The reviewed scope can enter an eligible snapshot or reviewed release. |
 
-OHIF and CVAT run in the browser. Slicer and QuPath open natively for localhost access and in private server-hosted browser desktops for remote access. Submit or save drafts before ending a desktop session.
+## Agent controls
 
-See [package boundaries](implementation.md), [user workflows](workflows.md), [viewer setup](viewers.md) and [planned work](roadmap.md).
+| Agent | Output | User decision |
+| --- | --- | --- |
+| Dataset discovery | Series shortlist with exclusions by patient | Confirm the series to import |
+| Case selection | Ranked cases with reasons and prediction counts | Choose cases, assign work or generate masks |
+| Batch segmentation | Generated masks and shape checks | Inspect and edit in a viewer or send selected masks to pending review |
+| Correction assistant | Suggested changes on neighboring slices | Choose slices, inspect the update or undo it |
+| Second read | Areas of disagreement with another model | Record the review decision |
+| Learning advisor | Eligible groups, new references and evaluation results | Configure a run or inspect regressions |
+
+A preview checks eligibility and estimates model calls. Model-based rankings can score every eligible case. Remote runs require confirmation. See [selection methods and limits](agents.md#select-cases).
+
+## Learning and release
+
+```mermaid
+flowchart TB
+    accepted["Accepted references"] --> split["Group by patient, slide or procedure"]
+    split --> train["Model-specific training split"]
+    split --> held["Held-out validation groups"]
+    reserved["Independent evaluation set"] --> compare["Compare on the same references"]
+    train --> snap["Immutable training snapshot"]
+    snap --> derived["Derived checkpoint"]
+    base["Base checkpoint"] --> derived
+    held --> compare
+    derived --> compare
+    compare --> decision["Manager decides whether to change the default"]
+    accepted --> gate["Check release and exclude reserved groups"]
+    gate --> zip["Reviewed ZIP and offline verification"]
+```
+
+Each model owns a stable split. New cases from a known group follow that group. Independent evaluation sets stay out of every training run. Evaluation rejects known overlap with training. An explicit training override can allow unreviewed labels and records who authorized it.
+
+Training preserves the base model and records the parent, configuration and snapshot for each derived version. A manager compares versions before promotion. A reviewed export packages the source, accepted references, provenance, dataset card and checksums. Original files can contain identifiers. Check privacy, permissions and licensing before distribution.
+
+## Implementation references
+
+[Package boundaries](implementation.md) · [Viewer setup](viewers.md) · [Verification](testing.md) · [Current limitations](roadmap.md)

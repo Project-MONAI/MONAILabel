@@ -66,7 +66,10 @@ def launch(client, asset, **kwargs):
         ("192.168.1.3", "127.0.0.1", False),
     ],
 )
-def test_local_launch_requires_loopback_address_and_connection(hostname, client_host, expected):
+def test_local_launch_requires_loopback_address_and_connection(
+    hostname, client_host, expected, monkeypatch
+):
+    monkeypatch.setenv("DISPLAY", ":42")
     request = Request(
         {
             "type": "http",
@@ -146,6 +149,19 @@ def test_remote_launch_reuses_only_same_account_asset_and_mode(client, http, see
         },
     )
     assert launch(client, asset, mode="review") != identifier
+
+
+def test_headless_linux_launch_uses_browser_desktop_on_localhost(
+    client, http, seeded, runtime, monkeypatch
+):
+    http.headers["host"] = "localhost"
+    monkeypatch.setattr("monailabel.server.console_api.sys.platform", "linux")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    asset = seeded[1][0]
+    session = launch(client, asset)
+    assert runtime.calls[0][0:2] == (session, "slicer")
+    assert runtime.calls[0][2]["asset_id"] == asset["id"]
+    assert runtime.calls[0][2]["shared_filesystem"] is False
 
 
 def test_browser_override_on_localhost(client, http, seeded, runtime):
@@ -386,6 +402,19 @@ def test_reconnect_renews_bridge_token_without_restarting(client, http, seeded, 
     assert launch(client, seeded[1][0]) == identifier
     assert service.auth.authenticate(runtime.calls[0][2]["token"])
     assert len(runtime.calls) == 1
+
+
+def test_revoked_bridge_cannot_be_renewed_or_destroy_a_draft(client, http, seeded, runtime):
+    asset = seeded[1][0]
+    identifier = launch(client, asset)
+    service = http.app.state.services
+    token = runtime.calls[0][2]["token"]
+    service.auth.revoke(token)
+    service.desktops.renew(service.store.get(DesktopSession, identifier))
+    with pytest.raises(DomainError):
+        service.auth.authenticate(token)
+    assert launch(client, asset) != identifier
+    assert runtime.running(identifier)
 
 
 def test_session_limit_preserves_existing_drafts(client, http, seeded, runtime, monkeypatch):

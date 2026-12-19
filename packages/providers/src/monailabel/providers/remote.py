@@ -27,6 +27,7 @@ from pydantic import Field, ValidationError
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Contract, Label, ModelRecord
 from monailabel.core.ports import Image, Prediction
+from monailabel.providers.catalog.services import SERVICES
 from monailabel.providers.polygons import (
     INSTRUCTIONS,
     PolygonOutputError,
@@ -43,7 +44,7 @@ from monailabel.providers.vision import (
 
 
 class RemoteConfig(Contract):
-    url: str
+    url: str = Field(min_length=1, max_length=2000)
     token_env: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]*$")
     credential_id: str | None = None
     timeout: float = Field(default=120, ge=1, le=600)
@@ -54,18 +55,52 @@ class RemoteConfig(Contract):
     label_map: dict[str, int] = Field(default_factory=dict)
 
 
+def check_environment_key(name: str, url: str) -> None:
+    """Only the operator can bind a server environment variable to a destination."""
+    for service in SERVICES.values():
+        if name == service.token_env and url in (service.inference_url, service.responses_url):
+            return
+    try:
+        custom = json.loads(os.environ.get("MONAILABEL_MODEL_KEY_ENDPOINTS", "{}"))
+    except ValueError:
+        raise DomainError(
+            "Check the server's MONAILABEL_MODEL_KEY_ENDPOINTS configuration."
+        ) from None
+    if not isinstance(custom, dict) or custom.get(name) != url:
+        raise DomainError(
+            "This environment key is not configured for this endpoint. Use a saved project "
+            "key or have the server operator configure MONAILABEL_MODEL_KEY_ENDPOINTS.",
+            status=403,
+        )
+
+
 def parse_config(model: ModelRecord) -> RemoteConfig:
     try:
         config = RemoteConfig.model_validate(model.config)
     except ValidationError as exc:
         raise DomainError("Invalid provider configuration; see the provider contract.") from exc
-    url = urlparse(config.url)
-    if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
-        raise DomainError("Provider URL must be HTTP(S), with credentials supplied by token_env.")
+    try:
+        url = urlparse(config.url)
+        destination = httpx.URL(config.url)
+    except (ValueError, httpx.InvalidURL):
+        raise DomainError("Enter a valid HTTP(S) provider URL.") from None
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or not destination.host
+        or destination.userinfo
+        or "\\" in config.url
+        or any(c.isspace() for c in config.url)
+    ):
+        raise DomainError("Enter an HTTP(S) provider URL without credentials.")
     if url.query or url.fragment:
         raise DomainError("Provider URLs cannot contain query strings or fragments.")
     if config.credential_id and config.token_env:
         raise DomainError("Choose a saved credential or an environment reference, not both.")
+    if config.token_env:
+        # Run on registration and every prediction, including existing models.
+        check_environment_key(config.token_env, config.url)
     if model.provider == "anthropic-polygons" and config.reasoning_effort is not None:
         raise DomainError("Anthropic annotation does not accept GPT reasoning_effort settings.")
     return config
@@ -156,11 +191,10 @@ class RemoteSegmenter:
                 payload = response.json()
         except httpx.HTTPStatusError as exc:
             # Remote bodies and URLs can contain credentials; do not echo them.
-            detail = (
-                " The upstream service is temporarily unavailable. Try again shortly."
-                if exc.response.status_code == 503
-                else ""
-            )
+            detail = {
+                429: " Check the rate limit and quota before retrying, or choose a local model.",
+                503: " The upstream service is temporarily unavailable. Try again shortly.",
+            }.get(exc.response.status_code, "")
             raise DomainError(
                 f"Provider returned HTTP {exc.response.status_code}." + detail,
                 code="provider_error",

@@ -14,6 +14,7 @@ limitations under the License.
 // Workspace sections have real URLs; API and viewer routes remain separate.
 const paths = {
   overview: "/",
+  work: "/work",
   datasets: "/datasets",
   models: "/models",
   review: "/reviews",

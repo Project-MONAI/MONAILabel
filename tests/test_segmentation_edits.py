@@ -161,7 +161,9 @@ def test_volume_clear_preserves_labels_scope_and_saved_revision(
     reply = client.post(
         f"/api/projects/{project['id']}/assistant",
         {
-            "message": "Clear the requested labels",
+            "message": "Clear "
+            + ("all annotations" if all_targets else labels[0]["name"])
+            + (" on this slice" if scope == "current_slice" else " in the whole volume"),
             "context": {
                 "asset_id": asset["id"],
                 "base_revision": asset["revision"],
@@ -218,6 +220,55 @@ def test_stale_clear_and_unknown_labels_do_not_return_an_edit(http, client, seed
         assert (
             http.post(path, json={"message": "Clear labels", "context": context}).status_code == 422
         )
+
+
+@pytest.mark.parametrize(
+    "message,arguments",
+    [
+        ("Fill holes in this mask", {"targets": ["Nuclei"]}),
+        ("Clear all spatial hints", {"all_targets": True}),
+        ("Clear nuclei boxes", {"targets": ["Nuclei"]}),
+        ("Do not clear nuclei", {"targets": ["Nuclei"]}),
+        ("Remove it", {"all_targets": True}),
+        ("Clear tissue", {"targets": ["Nuclei"]}),
+        ("Clear nuclei", {"all_targets": True}),
+        ("Clear nuclei in the selected region", {"targets": ["Nuclei"]}),
+        ("Clear all annotations on this slice", {"all_targets": True}),
+    ],
+)
+def test_misrouted_clear_cannot_return_a_viewer_edit(http, image_project, message, arguments):
+    project, asset = image_project
+    queue_clear(http, **arguments)
+    response = http.post(
+        f"/api/projects/{project['id']}/assistant",
+        json={
+            "message": message,
+            "context": {"asset_id": asset["id"], "viewer_actions": ["clear_segments"]},
+        },
+    )
+    assert response.status_code == 422
+    assert "To clear annotations" in response.json()["detail"]
+
+
+def test_pending_case_cannot_be_submitted_by_mistake(http, image_project):
+    project, asset = image_project
+    http.app.state.services.assistants.provider.queue = [
+        ChatMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id="submit", name="viewer_edit", arguments={"operation": "submit"})
+            ],
+        )
+    ]
+    response = http.post(
+        f"/api/projects/{project['id']}/assistant",
+        json={
+            "message": "I will leave this case pending for another reviewer",
+            "context": {"asset_id": asset["id"], "viewer_actions": ["submit"]},
+        },
+    )
+    assert response.status_code == 422
+    assert "Submit for review" in response.json()["detail"]
 
 
 def test_reviewer_can_undo_local_edits_but_cannot_submit_annotations(http, client, seeded):

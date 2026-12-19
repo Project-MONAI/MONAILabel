@@ -20,9 +20,11 @@ from starlette.types import Message
 
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Annotation, Asset, ReviewDecision, ReviewRequest
-from monailabel.core.review_units import ReviewUnit, UnitAnnotation, UnitDecision
+from monailabel.core.review_units import FrameScope, ReviewUnit, UnitAnnotation, UnitDecision
+from monailabel.core.video import TrackDocument
 from monailabel.server.access import Principal, Service, authorize
 from monailabel.server.review_units import ReviewUnits
+from monailabel.server.review_units.video import TrackTimeline, timeline
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
@@ -35,6 +37,20 @@ def units(project_id: str, service: Service) -> list[ReviewUnit]:
 @router.get("/review-units/{unit_id}")
 def unit(unit_id: str, service: Service) -> ReviewUnit:
     return service.store.get(ReviewUnit, unit_id)
+
+
+@router.get("/review-units/{unit_id}/timeline")
+def track_timeline(
+    unit_id: str, service: Service, base_revision: int = Query(ge=1)
+) -> TrackTimeline:
+    from monailabel.server.review_units.preview import current_reference
+
+    unit = service.store.get(ReviewUnit, unit_id)
+    ref = current_reference(service.store, unit, base_revision)
+    if not isinstance(ref.scope, FrameScope):
+        raise DomainError("Only video ranges have a track timeline.")
+    document = TrackDocument.model_validate_json(service.artifacts.read(ref.mask_key))
+    return timeline(document, ref.scope)
 
 
 @router.get("/review-units/{unit_id}/preview")

@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exact README prompts and isolated workspace metadata for coordinator checks."""
+"""Exact quickstart prompts and isolated workspace metadata for coordinator checks."""
 
 import json
 import re
@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def cases():
     stories = json.loads((ROOT / "examples/prompts/quickstart.json").read_text())["stories"]
-    blocks = re.findall(r"```text\n(.*?)```", (ROOT / "README.md").read_text(), re.S)
+    blocks = re.findall(r"```text\n(.*?)```", (ROOT / "docs/prompts.md").read_text(), re.S)
     documented = [
         line for block in blocks for line in block.splitlines() if line and not line.startswith("#")
     ]
@@ -33,7 +33,7 @@ def cases():
         for step in story["steps"]
     ]
     assert documented == [case["prompt"] for case in result], (
-        "Update Quickstart prompt checks to match README.md"
+        "Update Quickstart prompt checks to match docs/prompts.md"
     )
     return result
 

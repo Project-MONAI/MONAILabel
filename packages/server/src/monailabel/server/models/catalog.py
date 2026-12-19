@@ -19,9 +19,10 @@ from pydantic import Field, JsonValue
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Contract, ModelRecord, ModelRegister, Project
 from monailabel.providers.catalog import SERVICES, ServiceId, discover
+from monailabel.providers.catalog.compatibility import gateway_model
 from monailabel.providers.catalog.discovery import CatalogModel
 from monailabel.providers.catalog.presets import (
-    HOSTED_PRESETS,
+    SUPPORTED_PRESETS,
     PresetConnection,
     PresetSpec,
     resolve_presets,
@@ -179,7 +180,7 @@ class ModelCatalogs:
 
     def preset(self, project_id: str, model_id: str) -> PresetSpec:
         model = self.models.get(project_id, model_id)
-        spec = next((s for s in HOSTED_PRESETS if s.key == model.preset), None)
+        spec = next((s for s in SUPPORTED_PRESETS if s.key == model.preset), None)
         if spec is None:
             raise DomainError("Provider switching is available for hosted presets.")
         return spec
@@ -195,15 +196,13 @@ class ModelCatalogs:
         if request.service not in {"nvidia", spec.direct_service}:
             raise DomainError("This provider does not host the selected preset.")
         catalog = self.list_models(project_id, request, latest_only=False)
-        # An existing connection can still be selected to pin an automatic preset.
+        # Manual provider changes pin the exact model version displayed on the card.
+        current = self.models.get(project_id, model_id)
+        identifier = gateway_model(str(current.config["model"]))
         choices = [
             m.model_copy(update={"existing_model_id": None})
             for m in catalog.models
-            if (
-                spec.matches_gateway(m.id)
-                if request.service == "nvidia"
-                else m.id == spec.direct_model
-            )
+            if (gateway_model(m.id) if request.service == "nvidia" else m.id) == identifier
         ]
         return ModelCatalog(
             models=choices, excluded=catalog.excluded + len(catalog.models) - len(choices)

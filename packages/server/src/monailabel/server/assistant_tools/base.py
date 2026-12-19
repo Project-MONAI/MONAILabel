@@ -11,6 +11,7 @@
 
 """Typed tool registration and request-bound access to application services."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -41,6 +42,101 @@ def require(value: str | None, name: str) -> str:
     if not value:
         raise DomainError(f"Select {name} in the request context first.")
     return value
+
+
+_CURRENT_WORK = (
+    r"(?: (?:this|it|(?:(?:this|the|my) )?(?:(?:current|saved|corrected) )?"
+    r"(?:annotations?|segmentation|mask|draft|(?:cvat )?tracks|case)))?"
+)
+
+
+def require_review(message: str, verdict: str) -> None:
+    """A model cannot turn a skip or a request for changes into an approval."""
+    command = " ".join(message.casefold().split()).rstrip(".!").removeprefix("please ")
+    patterns = {
+        "accepted": r"(?:(?:(?:(?:this |the )?(?:segmentation|mask|annotation) )?looks good\. )?"
+        rf"(?:accept|approve){_CURRENT_WORK}"
+        rf"|mark{_CURRENT_WORK} (?:as )?(?:good|accepted))",
+        "changes_requested": rf"(?:request changes|reject{_CURRENT_WORK}"
+        rf"|mark{_CURRENT_WORK} (?:as )?(?:bad|needs changes))(?:[;:] .+)?",
+        "pending": rf"reset{_CURRENT_WORK} to pending",
+    }
+    if not re.fullmatch(patterns[verdict], command):
+        raise DomainError("Say “Accept”, “Request changes” or use the review controls.")
+
+
+def require_submission(message: str) -> None:
+    """A viewer submission publishes work. Only an explicit request can authorize it."""
+    command = " ".join(message.casefold().split()).rstrip(".!")
+    if not re.fullmatch(
+        rf"(?:please )?submit{_CURRENT_WORK}(?: for review)?",
+        command,
+    ):
+        raise DomainError("To submit the current work, say “Submit for review” or use the viewer.")
+
+
+def require_clear(
+    message: str,
+    targets: list[str],
+    scope: str,
+    *,
+    selected_track: bool = False,
+    frame_count: int = 1,
+) -> None:
+    """Match the proposed edit against the current request, independent of chat history."""
+    command = " ".join(message.casefold().split()).rstrip(".!")
+    verb = re.match(r"(?:please )?(?:clear|erase|delete|remove(?: or clear)?) ", command)
+    error = "To clear annotations, say “Clear” with the exact label and scope, or use the viewer."
+    if not verb:
+        raise DomainError(error)
+    text = command[verb.end() :]
+    # Remove only the proposed scope. Any remaining qualifier invalidates the edit.
+    qualifier = {
+        "current_slice": r"(?:this|current|selected) slice",
+        "selected_region": r"(?:this|current|selected) region",
+        "full": r"(?:(?:this|current|whole|entire|full) )?(?:image|volume)",
+        "current_frame": r"(?:this|current|selected) frame",
+        "frames": rf"{frame_count} frames?",
+        "whole_video": r"(?:whole|entire|full) (?:video|clip)",
+    }[scope]
+    text, matched = re.subn(
+        rf"\b(?:(?:on|in|inside|for|across) )?(?:the )?{qualifier}\b(?: for)?", "", text, count=1
+    )
+    if not matched and scope not in {"full", "current_frame"}:
+        raise DomainError(error)
+    text = text.strip().removeprefix("the ")
+    if selected_track:
+        valid = text in {"selected track", "this track"}
+    elif not targets:
+        valid = bool(re.fullmatch(r"all(?: (?:annotations|labels|segments|masks))?|segments", text))
+    else:
+        text = re.sub(r" (?:annotations?|labels?|segments?|masks?)$", "", text)
+        names = re.split(r", (?:and )?| and ", text)
+        valid = sorted(names) == sorted(name.strip().casefold() for name in targets)
+    if not valid:
+        raise DomainError(error)
+
+
+def _mentions_model(message: str, model: ModelRecord) -> bool:
+    """Check a proposed override against the user's words, never tool or history text."""
+
+    def normalize(text: str) -> str:
+        return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+    # Accept display names with or without version numbers, e.g. GPT-6.3 Astra.
+    name = normalize(model.name)
+    family = " ".join(word for word in name.split() if not word.isdecimal())
+    aliases = {name, normalize(model.id)}
+    if family in {"gpt astra", "gpt sol", "claude fable", "claude opus"}:
+        aliases.update({family, family.split()[-1]})
+    if family.startswith(("claude ", "gemini ")):
+        aliases.update({family, family.split()[0]})
+    if name == "vista3d":
+        aliases.add("vista 3d")
+    if name == "sam 2 1":
+        aliases.update({"sam 2", "sam2", "sam2 1"})
+    text = f" {normalize(message)} "
+    return any(alias and f" {alias} " in text for alias in aliases)
 
 
 @dataclass
@@ -74,10 +170,11 @@ class ToolContext:
         targets: list[str] | None = None,
         source: Asset | VideoAsset | None = None,
     ) -> str | None:
+        project = self.project
         if name:
             matches = [
                 model
-                for model in self.service.store.list(ModelRecord, self.project.id)
+                for model in self.service.store.list(ModelRecord, project.id)
                 if not model.archived and model.name.casefold() == name.strip().casefold()
             ]
             if identifier:
@@ -97,14 +194,20 @@ class ToolContext:
                     code="invalid_model_selection",
                 )
             identifier = matches[0].id
-        chosen = identifier or self.context.model_id
-        if chosen:
-            self.service.models.get(self.project.id, chosen)
+        selected = self.context.model_id
+        chosen = identifier or selected
         if targets is not None:
+            # Tool arguments alone must not switch the model that receives viewer data.
+            if selected and identifier and identifier != selected:
+                proposed = self.service.models.get(project.id, identifier)
+                if not _mentions_model(self.message, proposed):
+                    chosen = selected
             return self.service.models.select_for_targets(
-                self.project, source or self.asset, targets, chosen
+                project, source or self.asset, targets, chosen
             )
-        return prompt_model(self.service.store, self.project, chosen)
+        if chosen:
+            self.service.models.get(project.id, chosen)
+        return prompt_model(self.service.store, project, chosen)
 
     def model(self, identifier: str | None) -> ModelRecord:
         return self.service.models.get(
@@ -188,6 +291,20 @@ class ToolRegistry:
             self.context.service.auth.require(
                 self.context.user, self.context.project_id, tool.action
             )
+        if call.name in {
+            "annotate",
+            "annotate_batch",
+            "locate_region",
+            "find_and_track_video_tool",
+        }:
+            command = " ".join(self.context.message.casefold().split())
+            if re.search(
+                r"\b(?:from now on|as (?:my |the )?default|for future annotations)\b", command
+            ):
+                raise DomainError(
+                    "Choose the annotation model first, then request inference separately. "
+                    "No images were sent."
+                )
         try:
             return tool.invoke(call)
         except ValidationError as error:

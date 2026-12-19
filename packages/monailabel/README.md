@@ -2,13 +2,13 @@
 
 Web workspace for medical image and video annotation, review and model training.
 
-Follow the [installation requirements](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/installation.md), then run:
+Follow the [installation requirements](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/installation.md), then start the server.
 
 ```bash
 pip install monailabel -U --pre
 monailabel
 ```
 
-Omit `--pre` for stable releases. Open **http://localhost:8000** and create an administrator account.
+Omit `--pre` for stable releases. Open [localhost:8000](http://localhost:8000). Sign in or create the first administrator for an empty workspace.
 
-[Quickstart](https://github.com/Project-MONAI/MONAILabel#quickstart) · [Workflows](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/workflows.md).
+[Quickstart](https://github.com/Project-MONAI/MONAILabel/blob/1.0/README.md#quickstart) · [System architecture](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/design.md) · [Project agents](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/agents.md) · [Workflows](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/workflows.md).

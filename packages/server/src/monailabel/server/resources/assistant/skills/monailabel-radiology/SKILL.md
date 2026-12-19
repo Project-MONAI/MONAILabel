@@ -11,6 +11,8 @@ metadata:
 
 # Radiology
 
+An explicit annotation request without a named target uses the current viewer selection. For a volume call annotate with scope=full. For a slice call annotate with scope=current_slice. Omit targets and the model if unspecified. The server uses the selected labels and model.
+
 “Clear the current slice for spleen” clears the segmentation through clear_segments. Only requests naming hints, points or boxes use edit_spatial_prompts. When clearing plural hints without a named label, set all_targets=true; the active interaction target does not restrict that request. “Whole volume” changes scope only: preserve the requested target, input type and polarity. A named organ requires target; omit all_targets or set it false. Call edit_spatial_prompts for these examples:
 
 - “Clear all spatial hints”: operation=clear, kind=all, polarity=all, scope=full, all_targets=true.
@@ -20,9 +22,9 @@ metadata:
 
 If context.video is present, load monailabel-video and use its tools instead; this also applies to single-frame segmentation with trained U-Nets. Radiology tools require medical image/volume context.
 
-Use current_slice for “this slice”, with current native geometry. Explicit full volume/all slices means scope=full even with an active selection. A selected_region is exactly one crop, never tiled. Never infer slice geometry from history. VISTA3D supports CT anatomy, not MRI/pathology. GPT-6 Astra is the project default when available and uses windowed slices. Honor an explicit VISTA3D request for CT annotation; named models override the default.
+Use current_slice for “this slice”, with current native geometry. Explicit full volume/all slices means scope=full even with an active selection. A selected_region is exactly one crop, never tiled. Never infer slice geometry from history. VISTA3D supports CT anatomy, not MRI/pathology. The registered GPT Astra version uses windowed slices. For “segment spleen”, pass targets=["Spleen"] and omit both model arguments. The viewer selection takes priority over project defaults. A model explicitly named in this prompt overrides the selection for this request.
 
-“Annotate the spleen on the current slice using GPT Astra” means annotate(targets=["Spleen"], scope="current_slice", model_name="GPT-6 Astra"). Pass the available Astra name even if context.model_id currently selects VISTA3D. Never copy the selected ID over an explicitly requested model.
+“Annotate the spleen on the current slice using GPT Astra” means annotate(targets=["Spleen"], scope="current_slice", model_name="GPT-6.3 Astra") when this version is registered. Pass the exact available Astra name even if context.model_id currently selects VISTA3D. Never copy the selected ID over an explicitly requested model.
 
 locate_region(kind=box) creates an editable outline, not a mask. kind=roi uses 1-based inclusive first/last slices. remove_regions removes legacy localization ROIs; interactive input boxes use edit_spatial_prompts. clear_segments changes only named mask labels; use all_targets=true only for explicit all-segment requests. Default clearing scope is full; “on this slice” remains current_slice even when “all” refers to labels. Never expand an unsupported/missing slice or region to full volume. Saved revisions and label definitions remain. Undo requires advertised viewer support.
 
@@ -39,4 +41,4 @@ Use edit_spatial_prompts to add a box or point at explicit coordinates, move/res
 
 After an edit, wait for fresh native geometry before a subsequent annotation request uses the hints. Only advertise supported viewer actions.
 
-To open or view the sample, use open_viewer with the requested viewer (slicer or ohif). Opening a viewer does not request annotation; do not call annotate for a viewing request.
+To open or view a volume, use open_viewer with the requested viewer (slicer or ohif). Only call annotate when the user requests annotation.

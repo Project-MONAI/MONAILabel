@@ -15,6 +15,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from monailabel.core.colors import normalize
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.evaluation import EvaluationReservation
 from monailabel.core.models import Asset, DecisionRequest, Project, ReviewDecision, Split, User
@@ -119,6 +120,7 @@ class Videos:
             height=metadata.height,
             frames=len(metadata.timestamps),
             duration=metadata.duration,
+            source_labels=sorted({normalize(name) for name in request.labels}),
         )
         if not asset.group_id:
             raise DomainError("Enter a patient or procedure ID for related clips.")
@@ -147,6 +149,10 @@ class Videos:
                         raise Conflict(
                             "This video already belongs to a different source group or split."
                         )
+                    combined = sorted(set(old.source_labels) | set(asset.source_labels))
+                    if combined != old.source_labels:
+                        old = old.model_copy(update={"source_labels": combined})
+                        session.update(old)
                     return old
             session.insert(asset)
             if asset.split == Split.VALIDATION and asset.group_id not in groups:

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from chat_fixture import call
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
@@ -23,12 +24,6 @@ from monailabel.providers.chat.http import HttpChat
 from monailabel.server.assistant_tools import catalog
 from monailabel.server.assistant_tools.base import ToolContext
 from monailabel.server.instructions import parse_skill, skills
-
-
-def call(tool_name, **arguments):
-    return ChatMessage(
-        role="assistant", tool_calls=[ToolCall(id=uuid4().hex, name=tool_name, arguments=arguments)]
-    )
 
 
 def test_catalog_is_valid_and_covers_only_registered_tools(http):
@@ -91,10 +86,13 @@ def test_dataset_batch_requires_project_workspace(http, surface):
     )
     session = SkillSession(registry.definitions(), **scope)
     batch_skill = "monailabel-batch-annotation"
+    agent_skill = "monailabel-project-agents"
     if surface in {"workspace", "selected"}:
+        assert agent_skill in session.catalog and "plan_agent" in registry.tools
         assert batch_skill in session.catalog
         assert "annotate_batch" in registry.tools
     else:
+        assert agent_skill not in session.catalog and "plan_agent" not in registry.tools
         assert batch_skill not in session.catalog
         assert batch_skill not in coordinator_instructions(**scope)
         with pytest.raises(DomainError, match="not available"):
@@ -135,15 +133,22 @@ def test_viewer_undo_cannot_start_a_dataset_batch(client, http, seeded):
     assert not client.get(f"/api/projects/{setup['project_id']}/jobs")
 
 
-def test_native_undo_uses_the_viewer_without_calling_a_model(client, http, seeded):
+def test_native_edits_use_the_viewer_without_calling_a_model(client, http, seeded):
     setup, assets = seeded
     planner = http.app.state.services.assistants.provider
-    for message, operation in [("Undo that.", "undo"), ("REDO!", "redo")]:
+    for message, operation in [
+        ("Undo that.", "undo"),
+        ("REDO!", "redo"),
+        ("Save my draft.", "save_draft"),
+    ]:
         request = {
             "project_id": setup["project_id"],
             "request_id": uuid4().hex,
             "message": message,
-            "context": {"asset_id": assets[0]["id"], "viewer_actions": ["undo", "redo"]},
+            "context": {
+                "asset_id": assets[0]["id"],
+                "viewer_actions": ["undo", "redo", "save_draft"],
+            },
         }
         reply = client.post("/api/assistant", request)
         assert reply["tools"] == ["viewer_edit"]
@@ -157,10 +162,32 @@ def test_native_undo_uses_the_viewer_without_calling_a_model(client, http, seede
 )
 def test_native_commands_do_not_interpret_other_undo_requests(message):
     from monailabel.core.models import AssistantContext
-    from monailabel.server.assistant_tools.workspace import native_viewer_command
+    from monailabel.server.assistant_tools.workspace import direct_command
 
     context = AssistantContext(asset_id="image", viewer_actions=["undo", "redo"])
-    assert native_viewer_command(message, context) is None
+    assert direct_command(message, context, project=True) is None
+
+
+def test_direct_setup_commands_open_forms_without_creating_records(http, client, seeded):
+    from monailabel.core.models import AssistantContext
+    from monailabel.server.assistant_tools.workspace import direct_command
+
+    setup, _ = seeded
+    before = client.get("/api/projects")
+    for message, expected in [
+        ("  CREATE a project. ", "project"),
+        ("Configure a model", "model"),
+        ("Import files", "dataset"),
+    ]:
+        project = None if expected == "project" else setup["project_id"]
+        reply = client.post("/api/assistant", {"message": message, "project_id": project})
+        assert reply["data"]["form"] == expected and reply["tools"] == ["open_form"]
+    assert not http.app.state.services.assistants.provider.calls
+    assert client.get("/api/projects") == before
+    assert direct_command("Create a project named CT", AssistantContext(), project=True) is None
+    assert direct_command("Configure a model", AssistantContext(), project=False) is None
+    viewer = AssistantContext(asset_id="a", viewer_actions=["submit"])
+    assert direct_command("Import files", viewer, project=True) is None
 
 
 def test_skill_loading_is_selective_and_scoped_to_the_current_turn(client, http, seeded):
@@ -178,6 +205,7 @@ def test_skill_loading_is_selective_and_scoped_to_the_current_turn(client, http,
         "load_skill",
         "inspect_workspace",
         "review_saved_annotations",
+        "plan_agent",
         "clarify_request",
     }
     assert any("<skill_instructions" in m.content for m in loaded[0] if m.role == "tool")
@@ -203,6 +231,42 @@ def test_unknown_skill_cannot_read_local_files_or_execute_actions(client, http):
     assert "Choose a skill" in planner.calls[-1][0][-1].content
 
 
+def test_corrected_lookup_can_continue_to_the_requested_preview(http, client, seeded):
+    setup, _ = seeded
+    planner = http.app.state.services.assistants.provider
+    planner.queue = [
+        call("load_skill", name="monailabel-project-agents"),
+        call("inspect_workspace", collection="recent_jobs"),
+        call("inspect_workspace", collection="jobs"),
+        call("plan_agent", task="learn"),
+    ]
+    prefix = f"/api/projects/{setup['project_id']}"
+    reply = client.post(prefix + "/assistant", {"message": "Check training readiness"})
+    assert reply["tools"] == ["inspect_workspace", "plan_agent"]
+    assert reply["data"]["agent"] == {"task": "learn"}
+    assert not client.get(prefix + "/jobs")
+
+
+def test_repaired_lookup_cannot_change_a_pending_action(http, client, seeded):
+    setup, _ = seeded
+    planner = http.app.state.services.assistants.provider
+    planner.queue = [
+        call("load_skill", name="monailabel-workspace"),
+        call("select_annotation_model", invalid_argument=True),
+        call("inspect_workspace", collection="recent_jobs"),
+        call("inspect_workspace", collection="jobs"),
+        call("create_project", name="Unexpected"),
+    ]
+    before = client.get("/api/projects")
+    response = http.post(
+        "/api/assistant",
+        json={"project_id": setup["project_id"], "message": "Change the selected model"},
+    )
+    assert response.status_code == 422
+    assert "Could not repair select_annotation_model" in response.text
+    assert client.get("/api/projects") == before
+
+
 def test_listing_is_complete_after_inspection_without_requiring_a_mutation(client, http, seeded):
     setup, _ = seeded
     planner = http.app.state.services.assistants.provider
@@ -222,6 +286,21 @@ def test_listing_is_complete_after_inspection_without_requiring_a_mutation(clien
     assert "review_queue" in result["data"]
     assert "accepted everything" not in result["message"]
     assert client.get(f"/api/projects/{setup['project_id']}/decisions") == []
+
+
+def test_assistant_and_model_page_list_the_same_training_recipes(client, http, seeded):
+    demo, _ = seeded
+    regular = client.post("/api/projects", {"name": "Project training"})
+    for project_id in (regular["id"], demo["project_id"]):
+        http.app.state.services.assistants.provider.queue = [
+            call("load_skill", name="monailabel-workspace", purpose="answer"),
+            call("inspect_workspace", collection="training_recipes"),
+        ]
+        reply = client.post(
+            "/api/assistant", {"project_id": project_id, "message": "List the training recipes"}
+        )
+        listed = [r["id"] for r in reply["data"]["training_recipes"]]
+        assert listed == [r["id"] for r in client.get(f"/api/projects/{project_id}/recipes")]
 
 
 def test_training_defaults_come_from_recipe_config_without_starting_work(client, http):
@@ -365,12 +444,23 @@ def test_loading_a_skill_cannot_claim_that_an_action_completed(http, client):
     assert not any(m.metadata.get("internal") for m in planner.calls[-1][0])
 
 
+@pytest.mark.parametrize("name", ["Spleen Liver VISTA3D", "CT", "  "])
+def test_unrequested_project_name_only_opens_a_form(http, client, name):
+    planner = http.app.state.services.assistants.provider
+    planner.queue = [call("create_project", name=name)]
+    reply = client.post(
+        "/api/assistant", {"message": "Create a VISTA3D model for spleen and liver in my project"}
+    )
+    assert reply["data"] == {"form": "project"}
+    assert not client.get("/api/projects")
+
+
 def test_repeated_completion_claims_without_an_action_return_an_error(http, client):
     planner = http.app.state.services.assistants.provider
     planner.queue = [call("load_skill", name="monailabel-workspace")] + [
         ChatMessage(role="assistant", content="Done") for _ in range(3)
     ]
-    response = http.post("/api/assistant", json={"message": "Create a project"})
+    response = http.post("/api/assistant", json={"message": "Set up a project for my CT scans"})
     assert response.status_code == 502
     assert "No action was completed" in response.json()["detail"]
     assert not client.get("/api/projects")
@@ -382,7 +472,7 @@ def test_action_can_ask_for_missing_details_without_claiming_completion(http, cl
         call("load_skill", name="monailabel-workspace"),
         call("clarify_request", question="What should the project be called?"),
     ]
-    result = client.post("/api/assistant", {"message": "Create a project"})
+    result = client.post("/api/assistant", {"message": "Set up a project for my CT scans"})
     assert result["tools"] == ["clarify_request"]
     assert "Before I can proceed:" in result["message"]
     assert not client.get("/api/projects")

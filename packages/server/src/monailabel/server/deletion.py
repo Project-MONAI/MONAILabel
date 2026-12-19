@@ -30,6 +30,7 @@ from monailabel.core.models import (
 )
 from monailabel.core.video import VideoAsset
 from monailabel.server.desktops.models import DesktopSession
+from monailabel.server.label_cleanup import prune_labels
 from monailabel.server.storage import Artifacts, Session, Store, referenced_assets
 
 logger = logging.getLogger(__name__)
@@ -37,8 +38,8 @@ ARTIFACT_KEY = re.compile(r"[0-9a-f]{64}\.(npy|json|bin)")
 
 
 class Deletion:
-    def __init__(self, store: Store):
-        self.store = store
+    def __init__(self, store: Store, artifacts: Artifacts):
+        self.store, self.artifacts = store, artifacts
 
     @staticmethod
     def idle(session: Session, project_id: str) -> None:
@@ -140,7 +141,7 @@ class Deletion:
     def assets(self, project_id: str, asset_ids: list[str]) -> DeletionResult:
         identifiers = set(asset_ids)
         with self.store.transaction() as session:
-            session.get(Project, project_id)
+            project = session.get(Project, project_id)
             self.idle(session, project_id)
             videos = {video.id: video for video in session.list(VideoAsset, project_id)}
             assets: list[Asset | VideoAsset] = [
@@ -180,17 +181,56 @@ class Deletion:
                     "Unselect them, or delete the entire project to remove its history."
                 )
             self.detach_unused_evaluation(session, project_id, assets, identifiers)
+            all_rows = self.rows(session, project_id)
             rows = [
                 row
-                for row in self.rows(session, project_id)
+                for row in all_rows
                 if (row[0] in {"Asset", "VideoAsset"} and row[1] in identifiers)
                 or referenced_assets(row[2]) & identifiers
             ]
+            # Receipts, decisions and logs may refer only to another removed record.
+            relation_keys = {
+                "annotation_id",
+                "annotation_ids",
+                "source_annotation_id",
+                "proposal_id",
+                "proposal_ids",
+                "job_id",
+                "conversation_id",
+                "unit_id",
+                "editor_id",
+            }
+
+            def refers(value: object, removed_ids: set[str]) -> bool:
+                if isinstance(value, dict):
+                    return any(
+                        (key in relation_keys and isinstance(item, str) and item in removed_ids)
+                        or (
+                            key in relation_keys
+                            and isinstance(item, list)
+                            and any(isinstance(v, str) and v in removed_ids for v in item)
+                        )
+                        or (isinstance(item, dict | list) and refers(item, removed_ids))
+                        for key, item in value.items()
+                    )
+                return isinstance(value, list) and any(refers(item, removed_ids) for item in value)
+
+            while True:
+                removed_ids = {row[1] for row in rows}
+                additional = [
+                    row
+                    for row in all_rows
+                    if row[1] not in removed_ids and refers(row[2], removed_ids)
+                ]
+                if not additional:
+                    break
+                rows.extend(additional)
             session.connection.executemany(
                 "INSERT INTO deleted_resources(kind,id) VALUES('Asset',?)",
                 [(identifier,) for identifier in identifiers],
             )
             self.remove(session, rows)
+            prune_labels(session, project, rows, self.rows(session, project_id), self.artifacts)
         return DeletionResult(project_id=project_id, asset_ids=sorted(identifiers))
 
     @staticmethod
@@ -206,8 +246,19 @@ class Deletion:
         remaining_images = {a.image_key for a in remaining}
         removed_groups = {a.group_id for a in assets} - remaining_groups
         removed_images = {a.image_key for a in assets if isinstance(a, Asset)}
+        retained_sets = {
+            version.evaluation_set_id for version in session.list(EvaluationSetVersion, project_id)
+        } | {learner.evaluation_set_id for learner in session.list(Learner, project_id)}
         for record in session.list(EvaluationSet, project_id):
             if removed_groups.intersection(record.cohort_groups + record.member_groups):
+                if (
+                    not (set(record.cohort_groups + record.member_groups) - removed_groups)
+                    and record.id not in retained_sets
+                ):
+                    session.connection.execute(
+                        "DELETE FROM records WHERE kind='EvaluationSet' AND id=?", (record.id,)
+                    )
+                    continue
                 session.update(
                     record.model_copy(
                         update={

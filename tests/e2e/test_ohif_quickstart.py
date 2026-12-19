@@ -62,6 +62,7 @@ def test_radiology_ohif_annotate_correct_and_submit(tmp_path, monkeypatch, hostn
                 "/api/projects",
                 {
                     "name": "Radiology",
+                    "instructions": "Check the boundary on adjacent slices.",
                     "labels": [{"id": 0, "name": "Background"}, {"id": 1, "name": "Spleen"}],
                 },
             )
@@ -130,6 +131,12 @@ def test_radiology_ohif_annotate_correct_and_submit(tmp_path, monkeypatch, hostn
                     viewer.wait_for_url("**/ohif/**", timeout=1800000)
                     send = viewer.get_by_role("button", name="Send prompt", exact=True)
                     expect(send).to_be_enabled(timeout=120000)
+                    guide = viewer.locator(".monailabel-guide")
+                    guide.locator("summary").click()
+                    expect(guide.locator("div")).to_have_text(
+                        "Check the boundary on adjacent slices."
+                    )
+                    guide.locator("summary").click()
                     microphone = viewer.get_by_role("button", name="Use microphone", exact=True)
                     prompt_box = viewer.get_by_role("textbox", name="Annotation prompt")
                     if https or hostname == "127.0.0.1":
@@ -173,17 +180,18 @@ def test_radiology_ohif_annotate_correct_and_submit(tmp_path, monkeypatch, hostn
                         viewer.get_by_role("textbox", name="Annotation prompt").fill(message)
                         send.click()
 
-                    for count, (message, scope, name) in enumerate(
+                    model_picker = viewer.get_by_role("combobox", name="Annotation model")
+                    model_picker.select_option(label="VISTA3D")
+                    # The first call proposes a different model without being asked.
+                    for count, (message, scope) in enumerate(
                         [
                             (
-                                "Segment the spleen in the whole volume using VISTA3D.",
+                                "Segment the spleen in the whole volume.",
                                 "full",
-                                "VISTA3D",
                             ),
                             (
                                 "Annotate the spleen on the current slice using GPT Astra.",
                                 "current_slice",
-                                "GPT-6 Astra",
                             ),
                         ],
                         start=1,
@@ -213,14 +221,22 @@ def test_radiology_ohif_annotate_correct_and_submit(tmp_path, monkeypatch, hostn
                         prompt(
                             message,
                             "annotate",
-                            {"targets": ["spleen"], "scope": scope, "model_name": name},
+                            {"targets": ["spleen"], "scope": scope, "model_name": "GPT-6 Astra"},
                         )
                         expect(
                             viewer.get_by_role("log").get_by_text(
                                 "Applied the editable proposal.", exact=False
                             )
                         ).to_have_count(count, timeout=60000)
+                        expect(model_picker.locator("option:checked")).to_have_text("VISTA3D")
                         assert client.get(f"/api/assets/{asset['id']}")["revision"] == 0
+                    expect(viewer.get_by_text("Private draft saved")).to_be_visible(timeout=15000)
+                    slot = f"/api/assets/{asset['id']}/mask-draft?mode=annotation"
+                    draft = client.get(slot)["draft"]
+                    assert draft["base_revision"] == 0
+                    draft_mask = http.get(
+                        f"/api/assets/{asset['id']}/drafts/{draft['id']}?mode=annotation"
+                    ).content
                     prompt(
                         "Submit this annotation for review.", "viewer_edit", {"operation": "submit"}
                     )
@@ -230,6 +246,8 @@ def test_radiology_ohif_annotate_correct_and_submit(tmp_path, monkeypatch, hostn
                     saved = client.get(f"/api/assets/{asset['id']}")
                     mask = http.get(f"/api/annotations/{saved['annotation_id']}/mask.bin").content
                     assert len(mask) == values.size and any(mask)
+                    assert mask == draft_mask
+                    assert client.get(slot)["draft"] is None
                     assert calls[0] == ("VISTA3D", (*values.shape, 1))
                     assert calls[1][0] == "GPT-6 Astra" and len(calls[1][1]) == 3
                     assert not errors

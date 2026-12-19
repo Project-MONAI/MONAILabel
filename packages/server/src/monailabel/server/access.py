@@ -13,7 +13,9 @@
 
 from typing import Annotated, cast
 
-from fastapi import Depends, Request
+from fastapi import Depends, Header, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from monailabel.core.errors import DomainError
 from monailabel.core.models import (
@@ -37,15 +39,17 @@ def services(request: Request) -> Services:
 
 
 Service = Annotated[Services, Depends(services)]
+Idempotency = Annotated[str | None, Header(alias="Idempotency-Key", max_length=200)]
 
 
 def request_token(request: Request) -> str | None:
-    authorization = request.headers.get("Authorization", "")
-    return (
-        authorization.removeprefix("Bearer ")
-        if authorization.startswith("Bearer ")
-        else request.cookies.get("monailabel_session")
-    )
+    values = request.headers.getlist("authorization")
+    if not values:
+        return request.cookies.get("monailabel_session")
+    scheme, _, token = values[0].partition(" ")
+    if len(values) != 1 or scheme.lower() != "bearer" or not token.strip():
+        raise DomainError("Provide a single bearer token.", status=401)
+    return token.strip()
 
 
 def principal(request: Request, service: Service) -> User:
@@ -55,7 +59,58 @@ def principal(request: Request, service: Service) -> User:
 Principal = Annotated[User, Depends(principal)]
 
 
+class RequestBodyGuard:
+    """Limit anonymous input before FastAPI buffers and parses JSON request bodies."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+
+        remaining = 8192
+
+        async def guarded_receive() -> Message:
+            nonlocal remaining
+            message = await receive()
+            if remaining >= 0 and message["type"] == "http.request":
+                remaining -= len(message.get("body", b""))
+                if remaining < 0:
+                    if scope["path"].startswith("/api/auth/"):
+                        raise HTTPException(413, "Account requests cannot exceed 8 KiB.")
+                    # Only authenticated calls can contain larger payloads. Route
+                    # dependencies still check the session and project after parsing.
+                    request = Request(scope)
+                    try:
+                        await run_in_threadpool(principal, request, services(request))
+                    except DomainError as exc:
+                        raise HTTPException(exc.status, str(exc)) from None
+            return message
+
+        await self.app(scope, guarded_receive, send)
+
+
+# These authenticated routes either have no project or filter by membership
+# themselves. A new resource parameter must never silently skip authorization.
+WORKSPACE_ROUTES = {
+    ("GET", "/api/health"),
+    ("GET", "/api/projects"),
+    ("POST", "/api/projects"),
+    ("POST", "/api/demo"),
+    ("POST", "/api/assistant"),
+    ("GET", "/api/assistant/status"),
+    ("GET", "/api/dicomweb/{path:path}"),
+}
+
+
 def authorize(request: Request, service: Service, user: Principal) -> None:
+    if any(
+        request.headers.get(header, user.id) != user.id
+        for header in ("x-workspace-user", "x-editor-user")
+    ):
+        raise DomainError("Account changed. Reload before submitting.", status=409)
     params = request.path_params
     project_id = params.get("project_id")
     for key, model in (
@@ -72,6 +127,13 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
     ):
         if key in params:
             record = service.store.get(model, params[key])
+            if (
+                isinstance(record, Proposal)
+                and record.editor_owner_id
+                and record.editor_owner_id != user.id
+                and record.status != "accepted"
+            ):
+                raise DomainError("This refinement preview is private.", status=403)
             if isinstance(
                 record,
                 (
@@ -89,27 +151,42 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
             ):
                 project_id = record.project_id
             break
+    # Only a literal part of the registered route may select a permission.
+    # Request path components can also be project and resource identifiers.
+    route = request.scope["route"].path
     if project_id is None:
-        return
+        if (request.method, route) in WORKSPACE_ROUTES:
+            return
+        raise DomainError("Project access is required.", status=403)
+    endpoint = route.rsplit("/", 1)[-1]
     action = "read"
     if request.method not in {"GET", "HEAD"}:
-        endpoint = request.url.path.rsplit("/", 1)[-1]
         if endpoint in {
             "review",
             "review-mask",
             "restore",
+            "start-draft",
             "annotate",
             "viewer-inference",
             "spatial-inference",
             "reject",
             "cancel",
             "mask-import",
+            "refine",
+            "readings",
             "region-submissions",
         }:
             action = "annotate"
         elif endpoint in {"decision", "review-complete", "review-decisions"}:
             action = "review"
         elif endpoint in {
+            "correction-preview",
+            "mask-draft",
+            "inspections",
+            "mask-operation",
+            "pins",
+            "resolve-pin",
+            "discard-draft",
             "label-colors",
             "cvat-submit",
             "track",
@@ -120,8 +197,21 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
             action = "edit"
         elif endpoint not in {"assistant", "viewer", "editor", "exports"}:
             action = "manage"
-    if request.url.path.endswith(("/credentials", "/members", "/model-services")):
+    if endpoint in {
+        "corrections",
+        "credentials",
+        "members",
+        "model-services",
+        "dicom-connections",
+    }:
         action = "manage"
+    if route in {
+        "/api/projects/{project_id}/agents",
+        "/api/projects/{project_id}/agents/preview",
+        "/api/projects/{project_id}/agents/run",
+    }:
+        # The handlers additionally require management for ranking and second reads.
+        action = "annotate"
     service.auth.require(user, project_id, action)
 
 

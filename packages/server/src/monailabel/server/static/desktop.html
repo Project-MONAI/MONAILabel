@@ -25,8 +25,27 @@ limitations under the License.
   </head>
   <body>
     <header hidden>
-      <a href="/datasets">MONAI Label</a>
-      <span id="status" role="status"></span>
+      <a href="/datasets" class="brand"
+        ><svg class="mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="#48dfc8" />
+          <path
+            d="M7 25V11l11 12 11-12v14"
+            stroke="#09243a"
+            stroke-width="3.4"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+          <path
+            d="m14 10 4 4 4-4"
+            stroke="#fff"
+            stroke-width="3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        MONAI Label</a
+      >
+      <a href="/datasets" class="return">← Datasets</a>
     </header>
     <p id="error" role="alert" hidden></p>
     <main id="sessions" hidden>
@@ -35,6 +54,7 @@ limitations under the License.
         Open viewers are listed here. Submit your work before closing their tabs
         or ending a session.
       </p>
+      <p id="status" role="status">Checking for running viewers…</p>
       <div id="list"></div>
     </main>
     <div id="viewport" hidden>

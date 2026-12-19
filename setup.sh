@@ -119,7 +119,7 @@ ensure_python() {
             export PATH="$HOME/.local/bin:$PATH"
         else
             say "Installing uv"
-            fetch https://astral.sh/uv/0.11.8/install.sh "$SETUP_TEMP/uv-install.sh"
+            fetch https://astral.sh/uv/0.13.17/install.sh "$SETUP_TEMP/uv-install.sh"
             UV_INSTALL_DIR="$HOME/.local/bin" sh "$SETUP_TEMP/uv-install.sh"
             export PATH="$HOME/.local/bin:$PATH"
         fi
@@ -132,21 +132,22 @@ ensure_python() {
     MONAILABEL_TOOLS_DIR="$("$SETUP_ENV/bin/python" -c \
         'import os; from monailabel.server.workspace import configure_workspace; configure_workspace(None); print(os.environ["MONAILABEL_TOOLS_DIR"])')"
     export MONAILABEL_TOOLS_DIR
-    mkdir -p "$MONAILABEL_TOOLS_DIR"
+    # This may create the workspace before the server starts.
+    (umask 077 && mkdir -p "$MONAILABEL_TOOLS_DIR")
 }
 
 node_ready() {
-    has node && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' &&
+    has node && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' &&
         has corepack && corepack --version >/dev/null 2>&1
 }
 
 ensure_node() {
     if node_ready; then say "Reusing Node.js and Corepack"; return; fi
-    # Official Node 22 LTS archive includes npm and Corepack. Keep it project-local.
-    local version=22.23.2
-    local checksum=d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307
+    # Official Node 24 LTS archive includes npm and Corepack. Keep it project-local.
+    local version=24.24.0
+    local checksum=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
     if [[ "$SETUP_NODE_ARCH" == arm64 ]]; then
-        checksum=fff4078c5def658577f92c88db7db3bc0072924bfb93fe52c1e744a54e94abb8
+        checksum=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
     fi
     local name="node-v${version}-linux-${SETUP_NODE_ARCH}" archive destination executable
     archive="$MONAILABEL_TOOLS_DIR/downloads/$name.tar.xz"
@@ -264,7 +265,7 @@ check_prerequisites() {
     probe uv has uv
     probe 'Python environment (run ./setup.sh)' "$SETUP_ENV/bin/python" -B -c \
         'import monailabel.server, monai, sam2; import sys; assert sys.version_info >= (3, 12)'
-    probe 'Node.js 22+ and Corepack' node_ready
+    probe 'Node.js 24+ and Corepack' node_ready
     probe 'NVIDIA GPU driver (nvidia-smi)' nvidia-smi -L
     probe 'Docker access for this user' docker info
     probe 'NVIDIA container runtime' docker_gpu_ready

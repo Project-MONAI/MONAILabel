@@ -11,6 +11,7 @@
 
 """Recipe factories: framework imports happen only when a neural job executes."""
 
+from functools import cached_property
 from importlib.util import find_spec
 
 from pydantic import JsonValue, ValidationError
@@ -32,7 +33,8 @@ class Recipes:
     def __init__(self, artifacts: Artifacts):
         self.artifacts = artifacts
 
-    def list(self) -> list[RecipeInfo]:
+    @cached_property
+    def catalog(self) -> dict[str, RecipeInfo]:
         available = find_spec("monailabel.monai") is not None
         vista_defaults: dict[str, JsonValue] = {}
         unet_defaults: dict[str, JsonValue] = {}
@@ -47,7 +49,7 @@ class Recipes:
             nnunet_defaults = NNUNetConfig(modality="CT").model_dump(
                 mode="json", exclude={"modality"}
             )
-        return [
+        recipes = [
             RecipeInfo(
                 id="nnunet-v2",
                 name="nnU-Net v2 · CT / MRI volumes",
@@ -98,9 +100,13 @@ class Recipes:
                 demo_only=True,
             ),
         ]
+        return {recipe.id: recipe for recipe in recipes}
+
+    def list(self, *, include_demo: bool = False) -> list[RecipeInfo]:
+        return [r for r in self.catalog.values() if include_demo or not r.demo_only]
 
     def validate(self, recipe: str, config: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        info = next((r for r in self.list() if r.id == recipe), None)
+        info = self.catalog.get(recipe)
         if info is None:
             raise DomainError(f"Unknown training recipe '{recipe}'.")
         if not info.available:

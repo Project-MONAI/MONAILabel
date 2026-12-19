@@ -13,6 +13,7 @@
 
 import ast
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -90,6 +91,52 @@ def run():
             np.testing.assert_array_equal(dock.current_mask(), expected)
             dock.editor.undo()
         print("SLICER_SCOPED_CLEAR_AND_NATIVE_UNDO_OK", flush=True)
+        dock.restore_button = SimpleNamespace(setVisible=lambda value: None)
+        dock.draft_status = SimpleNamespace(setText=lambda value: None)
+        dock.executor = ThreadPoolExecutor(max_workers=1)
+        dock.run = lambda work, done: done(work())
+        saved = {}
+
+        def request(path, body=None, headers=None, raw=False):
+            if raw:
+                return saved["content"]
+            if "discard-draft" in path:
+                saved.clear()
+            elif body is None:
+                return {"user_id": "editor", "draft": saved.get("draft")}
+            else:
+                assert headers["X-Draft-Version"] == "new"
+                saved["content"] = body
+                saved["draft"] = {"id": "v1", "base_revision": 0}
+                return saved["draft"]
+
+        dock.request = request
+        recovery = namespace["volume_drafts"].VolumeDraft(dock, original)
+        recovery.tick()
+        dock.apply_mask(expected)
+        recovery.tick()
+        assert recovery.due
+        recovery.due = 0
+        recovery.tick()
+        recovery.saving.result(timeout=5)
+        recovery.tick()
+        assert saved["content"] == expected.tobytes()
+        dock.apply_mask(original)
+        recovery = namespace["volume_drafts"].VolumeDraft(dock, original)
+        recovery.tick()
+        assert recovery.pending
+        recovery.restore()
+        np.testing.assert_array_equal(dock.current_mask(), expected)
+        dock.editor.undo()
+        np.testing.assert_array_equal(dock.current_mask(), original)
+        recovery.tick()
+        recovery.due = 0
+        recovery.tick()
+        recovery.saving.result(timeout=5)
+        recovery.tick()
+        dock.executor.shutdown()
+        assert not saved
+        print("SLICER_RECOVER_PRIVATE_DRAFT_AND_UNDO_OK", flush=True)
         hints = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode")
         for point in [(1, 2, 3), (4, 5, 6), (7, 8, 9)]:
             hints.AddControlPoint(*point)

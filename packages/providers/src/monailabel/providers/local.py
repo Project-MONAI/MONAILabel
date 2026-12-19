@@ -22,21 +22,6 @@ from monailabel.core.models import Label, ModelRecord, TrainingMode
 from monailabel.core.ports import Image, Prediction, Progress, TrainingMask
 
 
-class ThresholdSegmenter:
-    """Fixed intensity thresholds; intentionally simple, explicitly a demo baseline."""
-
-    def predict(
-        self, image: Image, labels: list[Label], prompt: str, model: ModelRecord
-    ) -> Prediction:
-        thresholds = np.asarray(model.config.get("thresholds", [0.40, 0.82]), dtype=float)
-        if thresholds.ndim != 1 or len(thresholds) != len(model.label_ids) - 1:
-            raise DomainError("Threshold count must equal the number of model labels minus one.")
-        if np.any(np.diff(thresholds) <= 0):
-            raise DomainError("Thresholds must be strictly increasing.")
-        indices = np.digitize(image.mean(axis=-1), thresholds)
-        return Prediction(np.asarray(model.label_ids, dtype=np.uint8)[indices])
-
-
 class GaussianTrainer:
     """Fit class-conditional diagonal Gaussians from reviewed pixel/voxel features.
 

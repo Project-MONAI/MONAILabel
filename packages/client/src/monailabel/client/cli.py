@@ -21,6 +21,7 @@ import httpx
 
 from monailabel.client.client import Client
 from monailabel.client.demo import run_demo
+from monailabel.client.verify import verify_export
 from monailabel.core import __version__
 from monailabel.core.errors import DomainError
 from monailabel.viewers.manager import ViewerManager
@@ -58,10 +59,23 @@ def main() -> None:
     request.add_argument("--json", type=Path, help="Read a request body from a JSON file")
     wait = commands.add_parser("wait")
     wait.add_argument("job_id")
-    viewer = commands.add_parser("viewer")
-    viewer.add_argument("name", default="slicer", nargs="?")
-    viewer.add_argument("--no-download", action="store_true")
+    viewer = commands.add_parser("viewer", help="Prepare a viewer without opening a sample")
+    viewer.add_argument(
+        "name", default="slicer", nargs="?", help="slicer (default), qupath, ohif or cvat"
+    )
+    viewer.add_argument(
+        "--no-download", action="store_true", help="Check local desktop or CVAT installations only"
+    )
+    verify = commands.add_parser("verify-export", help="Check a downloaded dataset ZIP offline")
+    verify.add_argument("archive", type=Path)
+    verify.add_argument("--sha256", help="Expected SHA-256 from the completed export job")
     args = parser.parse_args()
+    if args.command == "verify-export":
+        report = verify_export(args.archive, args.sha256)
+        print(json.dumps(report, indent=2))
+        if not report["valid"]:
+            parser.exit(1)
+        return
     try:
         with Client(args.url) as client:
             if args.command == "login":
@@ -129,7 +143,7 @@ def main() -> None:
                     and result["data"]["viewer"] == "ohif"
                 ):
                     if not args.asset_id:
-                        raise DomainError("Select a DICOM sample with --asset-id.")
+                        raise DomainError("Select a volume with --asset-id.")
                     job = client.post(f"/api/assets/{args.asset_id}/viewer?name=ohif")
                     launch = client.wait(job["id"], timeout=1800)
                     result["url"] = args.url.rstrip("/") + launch["url"]

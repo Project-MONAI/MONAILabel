@@ -39,6 +39,8 @@ LOGGED_JOBS = {
     "evaluate": "Evaluation",
     "training_report": "Evaluation",
     "batch_annotate": "Batch segmentation",
+    "select": "Case selection",
+    "second_read": "Second reader",
 }
 
 

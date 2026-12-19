@@ -31,6 +31,14 @@ class ModelSplit(Record):
     validation_image_keys: list[str] = Field(default_factory=list)
 
 
+class EvaluationReadiness(Contract):
+    source: Literal["model", "project", "set"] | None = None
+    label_ids: list[int] = Field(default_factory=list)
+    sample_count: int = 0
+    blocker: str | None = None
+    missing_references: bool = False
+
+
 class EvaluationSetCreate(Contract):
     name: str = Field(min_length=1, max_length=120)
     percentage: int = Field(default=20, ge=1, le=100)

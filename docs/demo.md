@@ -1,6 +1,6 @@
 # Demo credits
 
-[Watch the MONAI Label 1.0 demo](https://github.com/user-attachments/assets/9cd51524-68a5-4d12-a79d-11fd49ed3cb9) (10:05).
+[Watch the MONAI Label 1.0 demo](https://github.com/user-attachments/assets/9cd51524-68a5-4d12-a79d-11fd49ed3cb9) (10:05). The recording predates the current dashboard. See [current screenshots](assets/README.md) for the latest controls.
 
 The video shows real application recordings and model inference on public samples. Narration is synthetic, using Microsoft Edge's en-US-GuyNeural voice. Loading intervals are trimmed and the Spark result inspection is slowed for narration. Segmentation overlays, windowing and navigation are adaptations.
 

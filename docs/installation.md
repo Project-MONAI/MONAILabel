@@ -38,13 +38,13 @@ pip install monailabel -U --pre
 monailabel
 ```
 
-Open **http://localhost:8000** and create the administrator. Data is saved in `./workspace/`. See [assistant setup](coordinator.md#setup) for chat configuration.
+Open [localhost:8000](http://localhost:8000). Create an administrator for an empty workspace or sign in to the existing one. Data is saved in `./workspace/`. See [assistant setup](coordinator.md#setup) for chat configuration.
 
 Use the same install command to upgrade. `--pre` includes release candidates; for stable releases, use `pip install monailabel -U`. Dependencies are installed automatically on Linux x86_64 and ARM64. In a new terminal, activate your environment before running `monailabel`.
 
 ## From source
 
-Follow the [README Quickstart](../README.md#quickstart), then start with `uv run monailabel`. See [build and release](releasing.md) for local wheels and installation checks.
+Use the [source quickstart](../README.md#quickstart). See [build and release](releasing.md) for local wheels and installation checks.
 
 ## Accounts and project roles
 

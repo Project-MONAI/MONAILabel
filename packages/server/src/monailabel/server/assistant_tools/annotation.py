@@ -31,7 +31,7 @@ from monailabel.core.tiling import image_tiles
 from monailabel.providers.spatial import capabilities
 from monailabel.server.labels import resolve_labels, update_colors
 
-from .base import ToolContext, ToolRegistry
+from .base import ToolContext, ToolRegistry, require_clear
 from .spatial import prompt_for
 
 
@@ -497,6 +497,7 @@ def clear(ctx: ToolContext, args: ClearArgs) -> AssistantReply:
         or slice_scope.index >= asset.spatial_shape[slice_scope.axis]
     ):
         raise DomainError("Select a valid source-volume slice before clearing labels on it.")
+    require_clear(ctx.message, args.targets, args.scope)
     label_names = ", ".join(label.name for label in labels)
     scope = (
         "on the requested slice"

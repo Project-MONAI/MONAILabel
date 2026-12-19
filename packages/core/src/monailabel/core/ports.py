@@ -60,6 +60,15 @@ class Prediction:
     mask: Mask
 
 
+@runtime_checkable
+class EntropyProvider(Protocol):
+    """Peak regional entropy and optional source K plane per class. Zero is the global score."""
+
+    def regional_entropy(
+        self, image: Image, affine: list[list[float]] | None, model: ModelRecord
+    ) -> dict[int, tuple[float, int | None]]: ...
+
+
 class Segmenter(Protocol):
     def predict(
         self, image: Image, labels: list[Label], prompt: str, model: ModelRecord

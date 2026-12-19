@@ -442,6 +442,7 @@ class DatasetTemplates:
             project_id,
             ImageMetadata(name=filename, group_id=group, split=request.split, shared=True),
             content,
+            source_labels=list(label_names.values()),
         )
         if mask is None or asset.annotation_id:
             return asset, None, None  # Never overwrite an existing annotation on retry.

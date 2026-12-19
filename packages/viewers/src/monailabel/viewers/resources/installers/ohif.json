@@ -1,8 +1,8 @@
 {
-  "version": "3.12.17",
-  "commit": "2322744c2adaa7816447d8cd7d44d587b0a6cc31",
+  "version": "3.14.0",
+  "commit": "3d8d09ec78f62426782da4d8f1f7d3e9595dcdb4",
   "repository": "https://github.com/OHIF/Viewers.git",
-  "node_major": 22,
+  "node_major": 24,
   "public_url": "/ohif/",
   "app_config": "config/monailabel.js"
 }

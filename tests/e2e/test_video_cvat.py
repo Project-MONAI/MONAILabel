@@ -200,7 +200,8 @@ def save_cvat(page):
 def submit(page, video_id, editor_id, expected_status=201, *, check_refresh=False):
     if "/reviews" in page.url:
         page.goto(page.url.replace("/reviews", "/datasets"))
-    page.get_by_role("button", name="Submit saved tracks", exact=True).click()
+    page.get_by_role("button", name=re.compile("Actions for ")).click()
+    page.get_by_role("button", name="Submit saved CVAT tracks", exact=True).click()
     page.locator("#action-form select[name=editor]").select_option(editor_id)
     pending = []
     pattern = re.compile(r"/api/projects/[^/]+/videos$")
@@ -338,7 +339,8 @@ def test_video_annotation_review_and_draft_protection(
     page.locator("#review-filter").select_option("changes_requested")
     page.goto(f"{stack.url}/datasets?project={project_id}")
     # Keep a stale submission dialog open while another task publishes a revision.
-    page.get_by_role("button", name="Submit saved tracks", exact=True).click()
+    page.get_by_role("button", name=re.compile("Actions for ")).click()
+    page.get_by_role("button", name="Submit saved CVAT tracks", exact=True).click()
     page.locator("#action-form select[name=editor]").select_option(review["editor_id"])
     other = context.new_page()
     other.goto(f"{stack.url}/datasets?project={project_id}")
@@ -445,6 +447,7 @@ def test_video_evaluation_reservation_and_browser_roles(
     video = import_video(
         page, stack, pid, synthetic_clip, group="held-out-procedure", split="validation"
     )
+    expect(page.locator("#dataset-filter")).to_have_value("validation")
     expect(page.locator("#content table")).to_contain_text("Evaluation only")
     image = io.BytesIO()
     Image.new("RGB", (320, 240)).save(image, format="PNG")
@@ -480,10 +483,16 @@ def test_video_evaluation_reservation_and_browser_roles(
     page.locator("#login-button").click()
     expect(page.locator("#workspace")).to_be_visible()
     page.goto(f"{stack.url}/datasets?project={pid}")
+    expect(page.locator("#dataset-filter")).to_have_value("shared")
+    expect(page.locator("#content table")).to_have_count(0)
+    page.locator("#dataset-filter").select_option("validation")
     expect(page.locator("#content table")).to_contain_text(synthetic_clip.name)
     expect(page.get_by_role("button", name="CVAT", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="Import video", exact=True)).to_have_count(0)
-    expect(page.locator("[data-file-selection]")).to_have_count(0)
+    page.locator(f'[data-file-selection="{video["id"]}"]').check()
+    expect(page.get_by_role("button", name="Export selected")).to_be_visible()
+    expect(page.get_by_role("button", name="Delete selected files")).to_have_count(0)
+    expect(page.get_by_role("button", name="Assign work")).to_have_count(0)
     assert page.request.get(f"{stack.url}/api/videos/{video['id']}/source").status == 200
     assert page.request.get(f"{stack.url}/api/projects/{unrelated}/videos").status == 403
     assert (

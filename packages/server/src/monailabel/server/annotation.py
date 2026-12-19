@@ -16,7 +16,13 @@ from collections.abc import Callable
 import numpy as np
 
 from monailabel.core.errors import Conflict, DomainError
-from monailabel.core.geometry import orient_plane, region_pixels, region_slice, restore_plane
+from monailabel.core.geometry import (
+    orient_plane,
+    region_pixels,
+    region_slice,
+    restore_plane,
+)
+from monailabel.core.inspection import Inspection
 from monailabel.core.models import (
     AnnotateRequest,
     Annotation,
@@ -33,7 +39,9 @@ from monailabel.core.ports import Mask
 from monailabel.core.tiling import image_tiles
 from monailabel.server import spatial_annotation
 from monailabel.server.data import validate_mask
+from monailabel.server.demo import imported_coverage
 from monailabel.server.image_annotation import annotate_tiles
+from monailabel.server.inspection import check_submission, save_effort
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.model_splits import refresh_percentage_sets
 from monailabel.server.models import Models
@@ -44,7 +52,12 @@ from monailabel.server.storage import Artifacts, Store
 
 class Annotations:
     def __init__(self, store: Store, artifacts: Artifacts, models: Models, jobs: Jobs):
-        self.store, self.artifacts, self.models, self.jobs = store, artifacts, models, jobs
+        self.store, self.artifacts, self.models, self.jobs = (
+            store,
+            artifacts,
+            models,
+            jobs,
+        )
 
     def annotate(self, asset_id: str, request: AnnotateRequest, key: str | None = None) -> Job:
         work = self.prepare(asset_id, request)
@@ -264,6 +277,7 @@ class Annotations:
         request: ReviewRequest,
         imported_mask: Mask | None = None,
         decision: DecisionRequest | None = None,
+        inspection: Inspection | None = None,
     ) -> Annotation:
         with self.store.transaction() as session:
             asset = session.get(Asset, asset_id)
@@ -279,6 +293,8 @@ class Annotations:
             proposal = None
             if request.proposal_id:
                 proposal = session.get(Proposal, request.proposal_id)
+                if proposal.editor_owner_id and proposal.editor_owner_id != request.reviewer:
+                    raise DomainError("This refinement preview is private.", status=403)
                 if proposal.asset_id != asset.id or proposal.status != "pending":
                     raise Conflict("Proposal is not pending for this asset.")
                 if proposal.base_revision != asset.revision:
@@ -308,24 +324,38 @@ class Annotations:
                     else np.zeros(asset.spatial_shape, dtype=np.uint8)
                 )
                 mask = np.where(covered, mask, saved).astype(np.uint8)
+            pair = check_submission(session, asset, inspection, ids, mask)
+            coverage = request.covered_labels
+            all_labels = set(coverage) == ids
+            if (
+                project.is_demo
+                and not asset.fixture_key
+                and imported_mask is not None
+                and inspection is None
+                and all_labels
+            ):
+                coverage = imported_coverage(project, asset, coverage, mask, proposal)
             previous = None
             if decision is not None:
                 if decision.verdict != "accepted" or not asset.annotation_id:
                     raise DomainError(
                         "Complete review requires a submitted annotation and a Good decision."
                     )
-                if set(request.covered_labels) != ids:
+                if not inspection and not all_labels:
                     raise DomainError(
                         "Good review must cover the complete image and all project labels."
                     )
-                previous = session.get(Annotation, asset.annotation_id)
+                previous = session.get(Annotation, asset.annotation_id).for_project(project)
                 if previous.regions is not None or request.regions is not None:
                     raise DomainError(
                         "Review each submitted region separately in the review queue."
                     )
             unchanged = (
                 previous is not None
-                and set(previous.covered_labels) == ids
+                and not proposal
+                and set(previous.covered_labels) == set(coverage)
+                and set(previous.uncertain_labels)
+                == set(inspection.uncertain if inspection else [])
                 and np.array_equal(mask, self.artifacts.array(previous.mask_key))
             )
             if unchanged and previous is not None:
@@ -336,12 +366,26 @@ class Annotations:
                     asset_id=asset.id,
                     revision=asset.revision + 1,
                     mask_key=self.artifacts.put_array(mask),
-                    covered_labels=request.covered_labels,
+                    covered_labels=coverage,
+                    uncertain_labels=inspection.uncertain if inspection else [],
+                    consensus_id=pair.id if pair else None,
                     reviewer=request.reviewer,
                     proposal_id=request.proposal_id,
                     regions=request.regions,
                 )
                 session.insert(annotation)
+                if pair:
+                    session.update(pair.model_copy(update={"annotation_id": annotation.id}))
+                if not request.regions and (inspection or proposal or previous):
+                    save_effort(
+                        session,
+                        self.artifacts,
+                        annotation,
+                        inspection or Inspection(base_revision=asset.revision),
+                        proposal,
+                        mask,
+                        previous,
+                    )
                 if request.regions:
                     ReviewUnits(self.store, self.artifacts).submit_regions(
                         session, asset, annotation, request.regions
@@ -381,12 +425,14 @@ class Annotations:
             old = session.get(Annotation, request.annotation_id)
             if old.asset_id != asset_id or request.base_revision != asset.revision:
                 raise Conflict("Restore requires a revision from this asset and the current base.")
+            old = old.for_project(session.get(Project, asset.project_id))
             restored = Annotation(
                 project_id=asset.project_id,
                 asset_id=asset.id,
                 revision=asset.revision + 1,
                 mask_key=old.mask_key,
                 covered_labels=old.covered_labels,
+                uncertain_labels=old.uncertain_labels,
                 reviewer=request.reviewer,
                 restored_from=old.id,
                 regions=old.regions,

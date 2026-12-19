@@ -12,18 +12,23 @@
 import hashlib
 import io
 import json
+import subprocess
 import tarfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import httpx
 import numpy as np
 import pytest
 
+from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
 from monailabel.viewers.manager import SLICER_LINUX, Installation, ViewerManager
 from monailabel.viewers.provisioning.desktop import DesktopProvisioner
+from monailabel.viewers.resources import volume_drafts
 from monailabel.viewers.resources.geometry import (
     clear_labels,
     merge_proposal,
@@ -239,10 +244,33 @@ def test_slice_mapping_and_preservation_of_unsaved_edits():
         source_slice(np.eye(4), oblique, shape, [0, 1])
 
 
+@pytest.mark.parametrize("viewer", ["slicer", "ohif"])
+def test_assistant_routes_volume_to_requested_viewer(client, http, seeded, viewer):
+    project, assets = seeded
+    http.app.state.services.assistants.provider.queue.append(
+        ChatMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="open", name="open_viewer", arguments={"viewer": viewer})],
+        )
+    )
+    reply = client.post(
+        f"/api/projects/{project['project_id']}/assistant",
+        {"message": f"Open this volume in {viewer}", "context": {"asset_id": assets[0]["id"]}},
+    )
+    assert reply["data"]["client_action"] == "use_viewer"
+    assert reply["data"]["viewer"] == viewer
+    assert reply["data"]["asset_id"] == assets[0]["id"]
+    assert reply["job_id"] is None
+
+
 @pytest.mark.parametrize("mode", ["annotation", "review"])
 def test_browser_launch_uses_current_user_and_sample(
     client, http, seeded, monkeypatch, tmp_path, mode
 ):
+    monkeypatch.setenv("DISPLAY", ":42")
+    monkeypatch.setenv(
+        "MONAILABEL_MODEL_KEY_ENDPOINTS", '{"CUSTOM_AUTH": "https://provider.example/predict"}'
+    )
     setup, assets = seeded
     if mode == "review":
         client.post(
@@ -297,6 +325,89 @@ def test_browser_launch_uses_current_user_and_sample(
     assert "token" not in json.dumps(result)
 
 
+def test_slicer_autosave_keeps_toolbar_available_and_orders_submission(monkeypatch):
+    """A user may press Update or submit while the preceding mask is still saving."""
+    monkeypatch.setattr(volume_drafts, "modification_key", lambda node: ())
+    saving, resume = Event(), Event()
+    main_thread = get_ident()
+    calls = []
+    mask = np.ones((2, 3, 4), dtype=np.uint8)
+
+    def request(path, body, headers=None):
+        assert get_ident() != main_thread
+        calls.append(path)
+        if headers:
+            assert headers == {"X-Draft-Owner": "reader", "X-Draft-Version": "new"}
+            assert body == mask.tobytes()
+            saving.set()
+            assert resume.wait(5)
+            return {"id": "saved-version", "base_revision": 1}
+
+    def update_widget(value):
+        assert get_ident() == main_thread
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        dock = SimpleNamespace(
+            review_mode=False,
+            asset={"id": "source", "revision": 1},
+            segmentation=SimpleNamespace(GetScene=lambda: True),
+            current_mask=lambda: mask.copy(),
+            draft_status=SimpleNamespace(setText=update_widget),
+            restore_button=SimpleNamespace(setVisible=update_widget),
+            request=request,
+            run=lambda *args: pytest.fail("Autosave disabled the toolbar"),
+            executor=worker,
+        )
+        recovery = volume_drafts.VolumeDraft(dock, None)
+        recovery.connected = True
+        recovery.connect({"user_id": "reader", "draft": None})
+        recovery.due = 0
+        try:
+            recovery.tick()
+            assert saving.wait(5)
+            recovery.tick()
+            submitted = worker.submit(recovery.submitted, mask.tobytes())
+            assert not submitted.done()
+        finally:
+            resume.set()
+        submitted.result(timeout=5)
+        recovery.tick()
+        assert calls == [
+            "/api/assets/source/mask-draft?mode=annotation&base_revision=1",
+            "/api/assets/source/drafts/saved-version/discard-draft?mode=annotation",
+        ]
+        assert recovery.draft is None and recovery.saving is None
+
+
+def test_native_startup_failure_revokes_session_and_removes_config(
+    http, client, seeded, monkeypatch, tmp_path
+):
+    _, assets = seeded
+    monkeypatch.setenv("DISPLAY", ":42")
+    monkeypatch.setenv("MONAILABEL_TOOLS_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        ViewerManager,
+        "ensure",
+        lambda *a, **kw: Installation("slicer", "/opt/Slicer", "system", "existing"),
+    )
+    issued = []
+
+    def start(command, **kwargs):
+        config = Path(kwargs["env"]["MONAILABEL_VIEWER_SESSION"])
+        issued.append(json.loads(config.read_text())["token"])
+        return SimpleNamespace(pid=123, wait=lambda timeout: 1)
+
+    monkeypatch.setattr("monailabel.viewers.manager.subprocess.Popen", start)
+    http.headers["host"] = "localhost"
+    job = client.post(f"/api/assets/{assets[0]['id']}/viewer")
+    with pytest.raises(RuntimeError, match="3D Slicer exited"):
+        client.wait(job["id"])
+    assert not list((tmp_path / "sessions").glob("*.json"))
+    assert len(issued) == 1
+    with pytest.raises(DomainError, match="Session expired"):
+        http.app.state.services.auth.authenticate(issued[0])
+
+
 def test_viewer_receives_session_without_provider_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("NV_INFERENCE_API_KEY", "provider-secret")
     monkeypatch.setenv("CUSTOM_AUTH", "custom-provider-secret")
@@ -304,9 +415,12 @@ def test_viewer_receives_session_without_provider_environment(tmp_path, monkeypa
     monkeypatch.setenv("DISPLAY", ":42")
     launches = []
 
+    def wait(timeout):
+        raise subprocess.TimeoutExpired("Slicer", timeout)
+
     def start(command, **kwargs):
         launches.append((command, kwargs["env"]))
-        return SimpleNamespace(pid=123)
+        return SimpleNamespace(pid=123, wait=wait)
 
     monkeypatch.setattr("monailabel.viewers.manager.subprocess.Popen", start)
     result = ViewerManager(root=tmp_path).launch(
@@ -366,7 +480,7 @@ def test_qupath_uses_its_own_installation_and_cache(tmp_path, monkeypatch):
     from monailabel.viewers.manager import QUPATH_LINUX
 
     content = archive("QuPath/bin/QuPath")
-    spec = replace(QUPATH_LINUX, checksum=hashlib.sha512(content).hexdigest())
+    spec = replace(QUPATH_LINUX, checksum=hashlib.new(QUPATH_LINUX.algorithm, content).hexdigest())
     monkeypatch.setattr("monailabel.viewers.provisioning.desktop.release", lambda name: spec)
     monkeypatch.setattr(DesktopProvisioner, "discover", lambda self, viewer: None)
     monkeypatch.setattr("platform.system", lambda: "Linux")

@@ -20,9 +20,13 @@ from monailabel.providers.catalog import SERVICES, discover
 from monailabel.providers.catalog.presets import (
     DEFAULT_HOSTED_PRESET,
     HOSTED_PRESETS,
+    LEGACY_OPUS,
+    SUPPORTED_PRESETS,
     PresetConnection,
+    PresetSpec,
     resolve_presets,
 )
+from monailabel.providers.remote import parse_config
 from monailabel.providers.spatial import MODELS as SPATIAL_MODELS
 from monailabel.server.deletion import Deletion
 from monailabel.server.storage import Session, Store
@@ -34,28 +38,43 @@ class Presets:
         self.store = store
         self.credentials = credentials
         self.enabled = os.environ.get("MONAILABEL_PRELOAD_MODELS", "1") != "0"
-        self.hosted = resolve_presets() if self.enabled else {}
+        specs: tuple[PresetSpec, ...] = HOSTED_PRESETS
+        if self.enabled and any(m.preset == LEGACY_OPUS.key for m in store.list(ModelRecord)):
+            specs = SUPPORTED_PRESETS
+        self.hosted = resolve_presets(specs) if self.enabled else {}
         self.manual_availability: dict[str, bool] = {}
 
     def ensure(self, project_id: str) -> None:
-        if not self.enabled:
+        if not self.enabled and not self.store.get(Project, project_id).is_demo:
             return
-        latest = {m.preset: m for m in self.store.list(ModelRecord, project_id) if m.preset}
+        records = self.store.list(ModelRecord, project_id) if self.enabled else []
+        latest = {m.preset: m for m in records if m.preset}
         # Resolve credentials and network metadata before entering a store transaction.
         for model in latest.values():
             if (
-                model.preset in {spec.key for spec in HOSTED_PRESETS}
+                model.preset in {spec.key for spec in SUPPORTED_PRESETS}
                 and model.connection_mode == "manual"
                 and model.id not in self.manual_availability
             ):
                 self.manual_availability[model.id] = self.manual_available(model)
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
-            if project.is_demo:
-                return
             models = session.list(ModelRecord, project_id)
+            if project.is_demo:
+                # Old demos stored a rule as a foreground model. Retain its record
+                # for historical proposals and detach only its own defaults.
+                for model in models:
+                    if model.provider == "threshold" and not model.archived:
+                        self.retire(session, model, None)
+                project = session.get(Project, project_id)
+            if not self.enabled:
+                return
             base = next((m for m in models if m.preset == "vista3d"), None)
-            initialize_defaults = base is None and project.annotation_model_id is None
+            initialize_defaults = (
+                (base is None or project.is_demo)
+                and project.annotation_model_id is None
+                and not project.defaults
+            )
             if base is None:
                 base = ModelRecord(
                     project_id=project_id,
@@ -92,7 +111,9 @@ class Presets:
                             read_only=True,
                         )
                     )
-            for spec in HOSTED_PRESETS:
+            for spec in SUPPORTED_PRESETS:
+                if spec == LEGACY_OPUS and spec.key not in latest:
+                    continue
                 active = [m for m in models if m.preset == spec.key and not m.archived]
                 current = active[-1] if active else None
                 previous_choice = latest.get(spec.key)
@@ -114,7 +135,7 @@ class Presets:
                 if selected and current and self.matches(current, selected):
                     changes: dict[str, object] = {}
                     if current.name == spec.legacy_name:
-                        changes["name"] = spec.name
+                        changes["name"] = selected.name
                     if current.connection_mode is None:
                         changes["connection_mode"] = "automatic"
                     if changes:
@@ -124,7 +145,7 @@ class Presets:
                 if selected:
                     replacement = ModelRecord(
                         project_id=project_id,
-                        name=spec.name,
+                        name=selected.name,
                         provider=selected.provider,
                         label_ids=[0],
                         preset=spec.key,
@@ -147,7 +168,7 @@ class Presets:
                     self.retire(session, previous, standard)
             project = session.get(Project, project_id)
             if project.annotation_model_id is None and initialize_defaults:
-                default = standard or base
+                default = base if project.is_demo else standard or base
                 session.update(
                     project.model_copy(
                         update={
@@ -176,11 +197,13 @@ class Presets:
         if service is None:
             return False
         try:
-            credential = model.config.get("credential_id")
+            config = parse_config(model)
+            if config.token_env and config.token_env != service.token_env:
+                return False
             key = (
-                self.credentials(str(model.project_id), str(credential))
-                if credential
-                else os.environ.get(str(model.config.get("token_env", "")), "")
+                self.credentials(str(model.project_id), config.credential_id)
+                if config.credential_id
+                else os.environ.get(config.token_env or "", "")
             )
             return bool(key.strip()) and model.config.get("model") in {
                 m.id for m in discover(service, key.strip()).models
@@ -229,7 +252,7 @@ class Presets:
                 raise DomainError("Model belongs to another project.", status=403)
             if previous.archived or previous.version != base_version:
                 raise Conflict("The model connection changed. Refresh and try again.")
-            if previous.preset not in {spec.key for spec in HOSTED_PRESETS}:
+            if previous.preset not in {spec.key for spec in SUPPORTED_PRESETS}:
                 raise DomainError("Provider switching is available for hosted presets.")
             Deletion.idle(session, project_id)
             mode = "automatic" if automatic else "manual"
@@ -241,7 +264,7 @@ class Presets:
                 return previous
             replacement = ModelRecord(
                 project_id=project_id,
-                name=previous.name,
+                name=selected.name if automatic else previous.name,
                 provider=selected.provider,
                 label_ids=previous.label_ids,
                 preset=previous.preset,

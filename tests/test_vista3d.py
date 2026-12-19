@@ -55,9 +55,9 @@ def test_presets_default_to_astra_when_available_without_overriding_user_choices
         m for m in first if m["preset"] == ("nvidia-astra" if hosted_key else "sam2")
     )
     if hosted_key:
-        claude = next(m for m in first if m["preset"] == "nvidia-claude-opus-5")
-        assert claude["name"] == "Claude Opus 5"
-        assert claude["config"]["model"] == "gateway/provider/claude-opus-5"
+        claude = next(m for m in first if m["preset"] == "claude-fable")
+        assert claude["name"] == "Claude Fable 5.2"
+        assert claude["config"]["model"] == "gateway/provider/claude-fable-5-2"
         assert claude["config"]["token_env"] == "NV_INFERENCE_API_KEY"
         assert "reasoning_effort" not in claude["config"]
     assert project["annotation_model_id"] == (selected_model["id"] if hosted_key else base["id"])
@@ -89,7 +89,7 @@ def test_preset_title_update_preserves_configuration_and_custom_names(client, ht
         "TotalSegmentator CT",
         "TotalSegmentator MRI",
         "GPT-6 Astra",
-        "Claude Opus 5",
+        "Claude Fable 5.2",
         "Gemini 3.8 Flash",
         "SAM 2.1",
         "MedSAM2",

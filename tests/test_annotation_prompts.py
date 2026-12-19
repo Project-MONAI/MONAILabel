@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 from monailabel.core.chat import ChatMessage, ToolCall
-from monailabel.core.models import Proposal
+from monailabel.core.models import ModelRecord, Proposal
 from monailabel.core.ports import Prediction
 
 
@@ -179,6 +179,7 @@ def test_binary_review_checks_size_labels_and_revision(client, http, annotation_
     params = {"base_revision": 0, "covered_labels": [0, 1, 2]}
     assert http.post(path, params=params, content=b"x").status_code == 422
     mask = np.zeros(asset["spatial_shape"], dtype=np.uint8)
+    assert http.post(path, params=params, content=mask.tobytes() + b"x").status_code == 413
     mask[1, 2, 1] = 9
     assert http.post(path, params=params, content=mask.tobytes()).status_code == 422
     mask[1, 2, 1] = 1
@@ -188,6 +189,64 @@ def test_binary_review_checks_size_labels_and_revision(client, http, annotation_
     assert http.get(f"/api/annotations/{saved['id']}/mask.bin").content == mask.tobytes()
     assert http.post(path, params=params, content=mask.tobytes()).status_code == 409
     assert http.post(f"/api/projects/{project['id']}/snapshots").status_code == 422
+
+
+@pytest.mark.parametrize("selector", ["model_name", "model_id"])
+def test_unnamed_prompt_keeps_viewer_selection_despite_hosted_tool_argument(
+    client, http, annotation_project, monkeypatch, selector
+):
+    project, asset = annotation_project
+    service = http.app.state.services
+    selected = ModelRecord(
+        project_id=project["id"], name="VISTA3D", provider="vista3d", label_ids=[0, 1]
+    )
+    hosted = ModelRecord(
+        project_id=project["id"],
+        name="GPT-6.3 Astra",
+        provider="openai-chat-polygons",
+        label_ids=[0, 1],
+        config={"url": "https://unused.test", "model": "fixture"},
+    )
+    with service.store.transaction() as session:
+        session.insert(selected)
+        session.insert(hosted)
+    calls = []
+
+    def predict(project, model, image, prompt, affine=None):
+        calls.append(model.id)
+        return np.zeros(image.shape[:-1], dtype=np.uint8)
+
+    monkeypatch.setattr(service.models, "predict", predict)
+    service.assistants.provider.queue = [
+        ChatMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(
+                    id="unsolicited",
+                    name="annotate",
+                    arguments={
+                        "targets": ["spleen"],
+                        "scope": "current_slice",
+                        selector: hosted.name if selector == "model_name" else hosted.id,
+                    },
+                )
+            ],
+        )
+    ]
+    reply = client.post(
+        f"/api/projects/{project['id']}/assistant",
+        {
+            "message": "segment spleen",
+            "context": {
+                "asset_id": asset["id"],
+                "model_id": selected.id,
+                "slice": {"axis": 2, "index": 1, "window": [0, 2]},
+            },
+        },
+    )
+    client.wait(reply["job_id"])
+    assert selected.name in reply["message"] and hosted.name not in reply["message"]
+    assert calls == [selected.id]
 
 
 @pytest.mark.parametrize("selected", [None, "sol"])
@@ -287,8 +346,6 @@ def test_prompt_named_model_overrides_selection_and_default_through_provider_htt
 def test_native_3d_model_runs_once_and_preserves_the_requested_edit_scope(
     client, http, annotation_project, all_slices, monkeypatch
 ):
-    from monailabel.core.models import ModelRecord
-
     project, asset = annotation_project
     service = http.app.state.services
     model = ModelRecord(

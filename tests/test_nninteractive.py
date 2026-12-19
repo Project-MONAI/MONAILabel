@@ -146,3 +146,69 @@ def test_corrupt_cached_weights_are_rejected_before_loading(tmp_path, monkeypatc
     path.write_bytes(b"x" * len(content))
     with pytest.raises(DomainError, match="checksum"):
         weights.weights(lambda _: None)
+
+
+def test_persistent_worker_scopes_reuse_and_box_changes(tmp_path, monkeypatch):
+    from monailabel.core.inspection import Refinement
+    from monailabel.nninteractive import refinement
+
+    workers = []
+    stopped = []
+
+    class Process:
+        def __init__(self, root):
+            self.root = root
+
+        def poll(self):
+            task = self.root / "pending.json"
+            if task.exists():
+                self.last = json.loads(task.read_text())
+                task.unlink()
+                seed, _ = np.load(self.root / "input.npy")
+                np.save(self.root / "mask.npy", 1 - seed)
+
+    def start(root, *, persistent):
+        assert persistent
+        workers.append(Process(root))
+        return workers[-1]
+
+    monkeypatch.setattr(refinement, "weights", lambda progress: tmp_path)
+    monkeypatch.setattr(refinement, "start_worker", start)
+    monkeypatch.setattr(refinement, "stop_worker", stopped.append)
+    monkeypatch.setattr(refinement.time, "sleep", lambda _: None)
+    worker = refinement.InteractiveWorker()
+    request = Refinement(
+        model_id="local",
+        base_revision=0,
+        session_id="a" * 32,
+        label_id=1,
+        box=[[1, 2, 1], [3, 6, 3]],
+        box_axis=1,
+    )
+    image = np.zeros((5, 8, 5, 1), dtype=np.float32)
+    channels = np.zeros((2, 5, 8, 5), dtype=np.uint8)
+    channels[0, 0, 0, 0] = 1
+
+    def run(key="user", progress=lambda p: None):
+        return worker.predict((key,), image, request, channels, progress)
+
+    try:
+        result = run()
+        assert workers[0].last["box"] == [[1, 4, 1], [3, 4, 3]]
+        assert result.sum() == 46 and result[0, 0, 0] == 1
+        channels[0, 1, 3, 2] = 1
+        assert run()[1, 3, 2] == 0 and len(workers) == 1
+        run("other")
+        assert len(workers) == 2 and stopped == workers[:1]
+        assert not workers[0].root.exists()
+
+        def cancel(p):
+            if p > 0.1:
+                raise InterruptedError
+
+        with pytest.raises(InterruptedError):
+            run("other", cancel)
+        assert stopped == workers
+        assert not workers[-1].root.exists()
+    finally:
+        worker.close()

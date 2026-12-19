@@ -406,3 +406,37 @@ def test_percentage_growth_uses_only_accepted_matching_labels(client, http):
     assert len(after.validation_groups) == 3
     assert set(before.validation_groups) <= set(after.validation_groups)
     assert not set(after.validation_groups) & set(before.training_groups)
+
+
+def test_preview_uses_real_split_and_never_publishes_or_trains(client, http):
+    prefix = setup(client)
+    pid = prefix.rsplit("/", 1)[1]
+    learner = client.post(
+        prefix + "/learners",
+        {"name": "Preview", "recipe": "pixel-gaussian", "label_ids": [0, 1, 2]},
+    )
+    path = prefix + "/learners/" + learner["id"]
+    store = http.app.state.services.store
+    request = {"validation_percentage": 25}
+    empty = client.post(path + "/readiness", request)
+    assert not empty["ready"] and empty["blocker"]
+    add_cases(client, http, prefix, 0, 4)
+    add_cases(client, http, prefix, 4, 5, accepted=False)
+    add_cases(client, http, prefix, 5, 6, labels=(0, 1))
+    before = store.change_version(pid)
+    results = client.post(path + "/readiness", request)
+    assert store.change_version(pid) == before
+    assert (
+        results["ready"] and results["training_groups"] == 3 and results["validation_groups"] == 1
+    )
+    assert {c["reason"] for c in results["cases"] if c["use"] == "excluded"} == {
+        "Awaiting review",
+        "Missing coverage for Liver",
+    }
+    assert store.list(ModelSplit, pid) == store.list(Snapshot, pid) == []
+    assert not client.get(prefix + "/jobs")
+    _, run = train(client, prefix, learner, 25)
+    snapshot = store.get(Snapshot, run["snapshot_id"])
+    assert {s.asset_id: s.split for s in snapshot.samples} == {
+        c["asset_id"]: c["use"] for c in results["cases"] if c["use"] != "excluded"
+    }

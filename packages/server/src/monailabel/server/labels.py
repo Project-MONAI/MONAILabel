@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Append-only project labels resolved from explicit annotation targets."""
+"""Project labels with stable, never-reused identities for explicit targets."""
 
 from monailabel.core.colors import default_color, normalize
 from monailabel.core.errors import Conflict, DomainError
@@ -31,7 +31,7 @@ def imported_labels(project: Project, names: dict[int, str]) -> tuple[Project, d
         if clean in by_name and by_name[clean] == 0:
             raise DomainError("Foreground structures cannot use the background label.")
         if clean not in by_name:
-            identifier = max(label.id for label in labels) + 1
+            identifier = max(project.label_id_high_watermark, max(label.id for label in labels)) + 1
             if len(labels) >= 32 or identifier > 255:
                 raise DomainError(
                     "This import would exceed the project's 31 foreground label limit."
@@ -40,7 +40,15 @@ def imported_labels(project: Project, names: dict[int, str]) -> tuple[Project, d
             by_name[clean] = identifier
         mapping[original] = by_name[clean]
     if labels != project.labels:
-        project = project.model_copy(update={"labels": labels, "version": project.version + 1})
+        project = project.model_copy(
+            update={
+                "labels": labels,
+                "version": project.version + 1,
+                "label_id_high_watermark": max(
+                    project.label_id_high_watermark, max(label.id for label in labels)
+                ),
+            }
+        )
     return project, mapping
 
 
@@ -98,7 +106,9 @@ def resolve_labels(
             labels = list(project.labels)
             defaults = dict(project.defaults)
             for name in missing:
-                identifier = max(label.id for label in labels) + 1
+                identifier = (
+                    max(project.label_id_high_watermark, max(label.id for label in labels)) + 1
+                )
                 if identifier > 255:
                     raise DomainError("No uint8 label IDs remain in this project.")
                 label = Label(
@@ -110,7 +120,14 @@ def resolve_labels(
                 if set_defaults:
                     defaults[identifier] = model_id
             project = project.model_copy(
-                update={"labels": labels, "defaults": defaults, "version": project.version + 1}
+                update={
+                    "labels": labels,
+                    "defaults": defaults,
+                    "version": project.version + 1,
+                    "label_id_high_watermark": max(
+                        project.label_id_high_watermark, max(label.id for label in labels)
+                    ),
+                }
             )
             session.update(project)
         return project, [existing[name.casefold()].id for name in names]

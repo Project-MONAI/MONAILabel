@@ -30,9 +30,9 @@ from platformdirs import user_cache_path
 
 from monailabel.core.errors import DomainError
 
-VERSION = "2.76.0"
+VERSION = "2.86.0"
 RESOURCES = Path(str(files("monailabel.viewers").joinpath("resources/cvat")))
-SOURCE_REVISION = "b78c39f7a5de6450567e77c9e1ffc8f0c428cea7"
+SOURCE_REVISION = "ee5330af56ee8441f7067577688112250239a0a9"
 
 
 def image_environment() -> dict[str, str]:

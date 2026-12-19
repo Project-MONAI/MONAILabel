@@ -90,6 +90,7 @@ def test_server_listen_default_and_override(tmp_path, monkeypatch, args, host, p
     main.main()
     assert calls[0]["host"] == host
     assert calls[0]["port"] == port
+    assert calls[0]["access_log"] is False
 
 
 def test_network_host_access_still_requires_login(http, monkeypatch):

@@ -42,6 +42,8 @@ KNOWN_MODELS = {
             "gpt-5.6-terra",
             "gpt-5.6-luna",
             "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "o1",
             "o3",
             "o4-mini",
@@ -58,6 +60,9 @@ KNOWN_MODELS = {
             "claude-opus-4-7",
             "claude-opus-4-8",
             "claude-opus-5",
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
         }
     ),
     "gemini": frozenset(
@@ -74,21 +79,28 @@ KNOWN_MODELS = {
             "gemini-3.6-flash",
             "gemini-3.7-flash",
             "gemini-3.8-flash",
+            "gemini-4-neon",
+            "gemini-4-carbon",
         }
     ),
 }
 
 
+def gateway_model(identifier: str) -> str:
+    """Strip the hosting route without broadening direct-provider ID matching."""
+    return identifier.rsplit("/", 1)[-1].removeprefix("bedrock-").removesuffix("-v1")
+
+
+def base_model(model: str) -> str:
+    return re.sub(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$", "", model)
+
+
 def known_compatible(service: ServiceId, identifier: str) -> bool:
-    model = identifier
-    if service == "nvidia":
-        # Gateway route prefixes belong to NVIDIA. Only the underlying model
-        # identity is matched here; cloud/region/vendor routes are never enumerated.
-        model = identifier.rsplit("/", 1)[-1].removeprefix("bedrock-").removesuffix("-v1")
+    model = gateway_model(identifier) if service == "nvidia" else identifier
     # This first GPT-4o snapshot predates JSON-schema structured output.
     if model == "gpt-4o-2024-05-13":
         return False
-    model = re.sub(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$", "", model)
+    model = base_model(model)
     if service == "nvidia":
         return any(model in models for models in KNOWN_MODELS.values())
     return model in KNOWN_MODELS.get(service, ())

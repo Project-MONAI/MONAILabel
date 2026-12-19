@@ -11,14 +11,14 @@
 # limitations under the License.
 
 FROM python:3.12-slim-bookworm AS builder
-COPY --from=ghcr.io/astral-sh/uv:0.11.8 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.17 /uv /usr/local/bin/uv
 WORKDIR /build
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY packages ./packages
 COPY scripts/build_package.py ./scripts/build_package.py
 RUN python scripts/build_package.py --out-dir /dist
 
-FROM node:22-bookworm-slim AS node
+FROM node:24-bookworm-slim AS node
 FROM python:3.12-slim-bookworm AS runtime
 ARG MONAILABEL_VERSION=1.0.0rc1
 LABEL org.opencontainers.image.title="MONAI Label" \

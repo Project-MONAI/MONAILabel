@@ -36,6 +36,11 @@ def test_project_chat_and_import_on_http(tmp_path, monkeypatch, catalog_http):
     }
     for _, _, env in choices.values():
         monkeypatch.setenv(env, "disposable-environment-key")
+    monkeypatch.setenv(
+        "MONAILABEL_MODEL_KEY_ENDPOINTS",
+        '{"MODEL_API_KEY":"https://vision.example/v1/chat/completions"}',
+    )
+    monkeypatch.setenv("MODEL_API_KEY", "disposable-custom-key")
     delay_nvidia = threading.Event()
     nvidia_started = threading.Event()
     release_nvidia = threading.Event()
@@ -218,7 +223,7 @@ def test_project_chat_and_import_on_http(tmp_path, monkeypatch, catalog_http):
         stack.stop_workspace()
 
 
-def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_http):
+def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_http, preset_ids):
     from playwright.sync_api import expect, sync_playwright
 
     monkeypatch.setenv("MONAILABEL_PRELOAD_MODELS", "1")
@@ -232,9 +237,9 @@ def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_ht
             json={
                 "data": [
                     {
-                        "id": ("gateway/provider/" + spec.direct_model)
+                        "id": ("gateway/provider/" + preset_ids[spec.key])
                         if request.url.host == "inference-api.nvidia.com"
-                        else spec.direct_model
+                        else preset_ids[spec.key]
                     }
                     for spec in HOSTED_PRESETS
                 ]
@@ -302,6 +307,11 @@ def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_ht
                 expect(card).to_contain_text("Provider: OpenAI")
                 expect(card).to_contain_text("Selected for this project")
                 expect(card.get_by_role("heading")).to_have_text("GPT-6 Astra")
+                card.locator("summary").click()
+                expect(card.locator(".model-endpoint")).to_have_text(
+                    SERVICES["openai"].inference_url
+                )
+                card.locator("summary").click()
                 card.get_by_role("button", name="Change provider", exact=True).click()
                 page.get_by_label("Model service", exact=True).select_option("automatic")
                 with page.expect_response("**/provider") as restored:
@@ -318,6 +328,9 @@ def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_ht
                     "button", name="Change provider", exact=True
                 ).click()
                 page.get_by_label("Model service", exact=True).select_option("nvidia")
+                hub = page.get_by_role("link", name="Open NVIDIA Inference Hub")
+                expect(hub).to_have_attribute("href", "https://inference.nvidia.com/")
+                expect(hub).to_have_attribute("rel", "noopener noreferrer")
                 expect(page.locator('#dialog select[name="model"] option')).to_have_count(3)
                 expect(
                     page.locator('#dialog select[name="model"] option[value="gpt-6-astra"]')

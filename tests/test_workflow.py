@@ -10,19 +10,35 @@
 # limitations under the License.
 
 import base64
+import io
 
 import nibabel as nib
 import numpy as np
+from chat_fixture import request_tool
+from PIL import Image as PILImage
 
 from monailabel.client.demo import run_demo
 from monailabel.core.models import Asset, ModelRecord, Snapshot
 
 
-def test_full_learning_and_handoff(client, http):
+def test_full_learning_and_handoff(client, http, hosted_presets):
     result = run_demo(client, report=lambda _: None)
     evaluation = client.get(f"/api/evaluations/{result['evaluation_id']}")
     assert evaluation["candidate"]["mean_dice"] > 0.98
     assert evaluation["baseline"]["mean_dice"] < 0.6
+    cases = evaluation["cases"]
+    assert {row["asset_id"] for row in cases} == set(evaluation["validation_assets"])
+    scores = [row["candidate_dice"] for row in cases]
+    assert scores == sorted(scores)
+    assert cases[0]["candidate_dice"] > cases[0]["baseline_dice"]
+    prefix = f"/api/evaluations/{evaluation['id']}/cases"
+    preview = http.get(prefix + "/0/preview.png")
+    assert preview.headers["content-type"] == "image/png"
+    with PILImage.open(io.BytesIO(preview.content)) as pair:
+        assert pair.format == "PNG" and pair.width % 2 == 0
+        middle = pair.width // 2
+        assert np.all(np.asarray(pair)[:, middle - 1 : middle + 1] == 255)
+    assert http.get(prefix + "/-1/preview.png").is_error
     assert result["second_training_samples"] == 1
     assert evaluation["eligible_labels"] == [1, 2]
     snapshot = http.app.state.services.store.get(Snapshot, result["snapshot_id"])
@@ -35,6 +51,16 @@ def test_full_learning_and_handoff(client, http):
     assert set(candidate.training_groups) == train_groups
     project = client.post(f"/api/promotions/{result['promotion_id']}/rollback")
     assert set(project["defaults"].values()) == {result["baseline_id"]}
+    promoted = request_tool(
+        http,
+        project["id"],
+        "Promote candidate",
+        "promote_candidate",
+        evaluation_id=evaluation["id"],
+    )
+    assert promoted.json()["data"]["promotion_id"] != result["promotion_id"], promoted.text
+    defaults = client.get(f"/api/projects/{project['id']}")["defaults"]
+    assert set(defaults.values()) == {result["model_id"]}
 
 
 def test_revisions_decisions_and_snapshot_eligibility(client, http, seeded):

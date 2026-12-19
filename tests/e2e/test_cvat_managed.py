@@ -609,7 +609,8 @@ def test_chat_clear_frames_preserves_tracks_and_supports_undo(
     expect(native.locator(".cvat_canvas_shape:visible")).to_have_count(1)
     assert len(stack.app.state.services.assistants.provider.calls) == model_calls
     assert not stack.app.state.services.assistants.provider.queue
-    send_action(page, stack, "Save my draft.", "viewer_edit", {"operation": "save_draft"})
+    saved = send_action(page, stack, "Save my draft.")
+    assert saved["data"]["operation"] == "save_draft"
     expect(page.locator("#status")).to_have_text("CVAT draft saved.")
     saved = video_http.get(task_path).json()
     assert len(saved["tracks"]) == 2
@@ -738,7 +739,6 @@ def test_mixed_dataset_list(video_stack, browser_session, video_http, synthetic_
     selection = page.locator("#content .selection-bar")
     video_checkbox = page.locator(f'[data-file-selection="{video["id"]}"]')
     expect(page.locator("#content table")).to_have_count(1)
-    expect(page.locator("#content .video-list")).to_have_count(0)
     expect(pagination).to_contain_text("1–10 of 12")
     expect(rows).to_have_count(10)
     expect(
@@ -1211,6 +1211,16 @@ def test_sam_interactive_toolbar(
     page = context.new_page()
     login_workspace(page, stack)
     pid = create_project(page, "Interactive video", labels=("Grasper", "Scissors"))
+    prefix = f"/api/projects/{pid}"
+    current = video_http.get(prefix).json()
+    video_http.patch(
+        prefix,
+        json={
+            "name": current["name"],
+            "base_version": current["version"],
+            "structure_guide": {"1": "Track only the visible instrument."},
+        },
+    ).raise_for_status()
     model = ModelRecord(
         project_id=pid, name="SAM 2.1", provider="sam2", label_ids=[0], preset="sam2"
     )
@@ -1224,10 +1234,10 @@ def test_sam_interactive_toolbar(
             ModelRecord(
                 project_id=pid,
                 name="My instrument model",
-                provider="threshold",
+                provider="monai-unet",
                 mode="from_scratch",
+                config={"spatial_dims": 2},
                 label_ids=[0, 1],
-                config={"thresholds": [0.5]},
             )
         )
         session.insert(
@@ -1240,6 +1250,10 @@ def test_sam_interactive_toolbar(
     native = page.frame_locator("#editor")
     expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
     page.wait_for_function("document.querySelector('#editor').contentWindow.monaiVideo?.ready()")
+    expect(native.locator(".cvat-spinner")).to_have_count(0)
+    guide = page.locator(".annotation-guide")
+    guide.locator("summary").click()
+    expect(guide).to_contain_text("Track only the visible instrument.")
     page.locator("#detection-model").select_option(model.id)
     page.locator("#target-label").fill("Grasper")
     toolbar = page.get_by_role("toolbar", name="Interaction toolbar")
@@ -1269,6 +1283,19 @@ def test_sam_interactive_toolbar(
     selector.select_option(model.id)
     expect(native.locator(".monailabel-prompts circle")).to_have_count(2)
     page.screenshot(path=stack.artifacts / "sam-toolbar-inputs.png")
+    reply = send_action(
+        page,
+        stack,
+        "Clear negative points on this frame.",
+        "clear_video_inputs",
+        {"kind": "point", "polarity": "negative", "scope": "current_frame"},
+    )
+    assert reply["data"]["client_action"] == "video_interaction"
+    assert reply["data"]["all_objects"] is False
+    expect(native.locator(".monailabel-prompts circle")).to_have_count(1)
+    toolbar.get_by_role("button", name="− Point", exact=True).click()
+    page.mouse.click(bounds["x"] + bounds["width"] * 0.7, bounds["y"] + bounds["height"] * 0.4)
+    expect(native.locator(".monailabel-prompts circle")).to_have_count(2)
     calls = []
 
     def predict(image, label, model, spatial, plane, full, progress):

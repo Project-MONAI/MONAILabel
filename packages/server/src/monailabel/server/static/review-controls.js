@@ -11,7 +11,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { escapeHTML as esc } from "./ui.js";
 import { reviewItems } from "./review-items.js";
+
+export const mayReview = (state) =>
+  state.roles.includes("manager") || state.roles.includes("reviewer");
 
 const decisions = {
   accepted: "Good",
@@ -28,24 +32,33 @@ export function reviewDecisionControl() {
 }
 
 // Decisions apply to saved immutable annotations and observed decision revisions.
-export async function reviewAction(verdict, ui) {
+export async function reviewAction(verdict, ui, preview = null) {
   const { state, latestDecision, api, refresh, notice, modal } = ui;
   if (!Object.hasOwn(decisions, verdict))
     throw new Error("Choose a review decision.");
-  if (!state.roles.includes("reviewer"))
-    throw new Error("Reviewer access is required.");
-  const assets = reviewItems(state).filter(
-    (a) => a.annotation_id && state.selectedReviews.has(a.annotation_id),
-  );
+  if (!mayReview(state)) throw new Error("Reviewer access is required.");
+  const projectId = state.project.id;
+  const targets = preview
+    ? new Map(preview.items.map((i) => [i.annotation_id, i.decision_id]))
+    : state.selectedReviews;
+  const assets = reviewItems(state).filter((a) => targets.has(a.annotation_id));
   if (!assets.length) throw new Error("Select saved annotations to review.");
   const items = assets.map((a) => ({
     annotation_id: a.annotation_id,
     decision_id: latestDecision(a)?.id || null,
   }));
+  if (
+    preview &&
+    (items.length !== preview.items.length ||
+      items.some((i) => targets.get(i.annotation_id) !== i.decision_id))
+  )
+    throw new Error("The reviews changed. Ask for a new preview.");
   const label = decisions[verdict];
   const apply = async (comment) => {
+    if (state.project?.id !== projectId || !mayReview(state))
+      throw new Error("Reopen the project and review the selection again.");
     const result = await api(
-      `/projects/${state.project.id}/review-decisions`,
+      `/projects/${projectId}/review-decisions`,
       "POST",
       { items, verdict, comment },
     );
@@ -55,12 +68,18 @@ export async function reviewAction(verdict, ui) {
       `${result.length} review${result.length === 1 ? "" : "s"} marked ${label}.`,
     );
   };
-  if (verdict === "changes_requested")
+  if (preview || verdict === "changes_requested") {
+    const summary = preview
+      ? `<p>Check each saved revision before applying this decision. Close to leave all reviews unchanged.</p>
+        <ul class="review-targets">${assets.map((a) => `<li>${esc(a.name)} · Revision ${a.revision} · ${decisions[latestDecision(a)?.verdict || "pending"]}</li>`).join("")}</ul>`
+      : "";
     return modal(
-      `Mark ${assets.length} review${assets.length === 1 ? "" : "s"} as Needs changes`,
-      '<label>Review comment (optional)<textarea name="comment" maxlength="4000" rows="3"></textarea></label>',
+      `Mark ${assets.length} review${assets.length === 1 ? "" : "s"} as ${label}`,
+      summary +
+        `<label>Review comment (optional)<textarea name="comment" maxlength="4000" rows="3">${esc(preview?.comment || "")}</textarea></label>`,
       (form) => apply(form.get("comment") || ""),
-      "Mark needs changes",
+      preview ? `Confirm ${label}` : "Mark needs changes",
     );
+  }
   await apply("");
 }

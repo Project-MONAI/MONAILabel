@@ -39,6 +39,7 @@ from monailabel.server.models import Models
 from monailabel.server.models.catalog import ModelCatalogs
 from monailabel.server.models.presets import Presets
 from monailabel.server.reference_imports import ReferenceImports
+from monailabel.server.refinement import RefinementService
 from monailabel.server.regions import Regions
 from monailabel.server.review_units.service import ReviewUnits
 from monailabel.server.reviews import Reviews
@@ -60,7 +61,7 @@ class Services:
         chat_provider: ChatProvider | None = None,
         coordinator: CoordinatorConfig | None = None,
     ):
-        data_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.lock = FileLock(str(data_dir / "server.lock"), timeout=0)
         with ExitStack() as cleanup:
             self.lock.acquire()
@@ -74,12 +75,14 @@ class Services:
             self.artifacts = Artifacts(data_dir / "artifacts")
             cleanup_storage(self.store, self.artifacts)
             ReviewUnits(self.store, self.artifacts).migrate_videos()
-            self.deletion = Deletion(self.store)
+            self.deletion = Deletion(self.store, self.artifacts)
             # Registered before workers so their clients close after jobs have finished.
             editor_cleanup = cleanup.enter_context(ExitStack())
             self.jobs = Jobs(self.store)
             cleanup.callback(self.jobs.close)
             self.models = Models(self.store, self.artifacts, self.secrets.resolve)
+            self.refinement = RefinementService(self.store, self.artifacts, self.jobs, self.models)
+            editor_cleanup.callback(self.refinement.close)
             self.presets = Presets(self.store, self.secrets.resolve)
             self.model_catalogs = ModelCatalogs(self.models, self.secrets.resolve, self.presets)
             from monailabel.core.models import Project

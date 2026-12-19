@@ -11,8 +11,62 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc } from "./ui.js";
+import { annotationGuide, escapeHTML as esc } from "./ui.js";
+import { mayReview } from "./review-controls.js";
 import { reviewItems } from "./review-items.js";
+
+function frameControls(range) {
+  return `<div class="frame-controls">
+    <div class="frame-position">
+      <label for="review-frame">Source frame <output data-frame-number>${range.start}</output></label>
+      <button class="secondary" data-step="-1" type="button" aria-label="Previous frame">Previous</button>
+      <button class="secondary" data-step="1" type="button" aria-label="Next frame">Next</button>
+    </div>
+    <input id="review-frame" type="range" data-review-frame min="${range.start}" max="${range.stop - 1}" value="${range.start}" step="1">
+    <p data-track-summary class="muted" role="status">Reading tracks…</p>
+    <select data-track-events hidden aria-label="Jump to a track event"></select>
+  </div>`;
+}
+
+async function showTimeline(host, item, project, api, move) {
+  const summary = host.querySelector("[data-track-summary]");
+  const select = host.querySelector("[data-track-events]");
+  const names = new Map(project.labels.map((l) => [l.id, l.name]));
+  const events = {
+    appears: "appears",
+    occluded: "occluded",
+    clear: "visible again",
+    last_visible: "last visible frame",
+  };
+  try {
+    const data = await api(
+      `/review-units/${item.id}/timeline?base_revision=${item.revision}`,
+    );
+    if (!host.isConnected) return;
+    const counts = Object.entries(data.tracks).map(
+      ([id, count]) => `${names.get(Number(id))} × ${count}`,
+    );
+    summary.textContent = counts.length
+      ? "Tracks in range · " + counts.join(" · ")
+      : "No visible tracks in this range.";
+    if (!data.events.length) return;
+    if (data.omitted)
+      summary.textContent += ` · Showing the first ${data.events.length} of ${data.events.length + data.omitted} events`;
+    select.add(new Option("Jump to a track event…", ""));
+    for (const event of data.events) {
+      const text = `Frame ${event.frame} · ${names.get(event.label_id)} #${event.track} · ${events[event.kind]}`;
+      select.add(new Option(text, String(event.frame)));
+    }
+    select.hidden = false;
+    select.onchange = () => {
+      if (select.value !== "") move(Number(select.value));
+      select.value = "";
+    };
+  } catch {
+    summary.textContent =
+      "Track events unavailable. Reopen the review to check for changes.";
+  }
+}
 
 export function inspectReview(
   id,
@@ -20,8 +74,9 @@ export function inspectReview(
 ) {
   const item = reviewItems(state).find((u) => u.unit_id === id);
   if (!item) throw new Error("This review item is no longer available.");
-  const canReview = state.roles.includes("reviewer");
-  const canAnnotate = state.roles.includes("annotator");
+  const canReview = mayReview(state);
+  const canAnnotate =
+    state.roles.includes("manager") || state.roles.includes("annotator");
   const prior = latestDecision(item);
   const frames = item.scope.kind === "frames";
   const range = item.scope;
@@ -30,7 +85,17 @@ export function inspectReview(
     : `Region at ${range.region.x}, ${range.region.y} · ${range.region.width} × ${range.region.height} pixels`;
   modal(
     item.name,
-    `<section data-review-inspection><p>${esc(description)} · Revision ${item.revision}</p><img class="review-preview" alt="Submitted annotation over its source image"><p data-preview-status role="status"></p><label class="checkbox-row"><input type="checkbox" data-review-overlay checked>Show segmentation</label>${frames ? `<label>Source frame<input type="range" data-review-frame min="${range.start}" max="${range.stop - 1}" value="${range.start}" step="1"><output data-frame-number>${range.start}</output></label>` : ""}<button type="button" data-review-edit>Open ${frames ? "CVAT" : "QuPath"} to correct</button>${canReview ? `<label for="review-verdict">Decision</label><select id="review-verdict" name="verdict"><option value="pending">Pending review</option><option value="accepted">Good</option><option value="changes_requested">Needs changes</option></select><label>Comment (optional)<textarea name="comment" maxlength="4000">${esc(prior?.comment || "")}</textarea></label>` : ""}</section>`,
+    `<section data-review-inspection>
+       <p>${esc(description)} · Revision ${item.revision}</p>
+       ${annotationGuide(state.project)}
+       <img class="review-preview" alt="Submitted annotation over its source image">
+       <p data-preview-status role="status"></p>
+       ${frames ? frameControls(range) : ""}
+       <div class="toolbar">
+         <label class="checkbox-row"><input type="checkbox" data-review-overlay checked>Show segmentation</label>
+         <button type="button" class="secondary" data-review-edit>Open ${frames ? "CVAT" : "QuPath"} to correct</button>
+       </div>
+       ${canReview ? `<label for="review-verdict">Decision</label><select id="review-verdict" name="verdict"><option value="pending">Pending review</option><option value="accepted">Good</option><option value="changes_requested">Needs changes</option></select><label>Comment (optional)<textarea name="comment" maxlength="4000">${esc(prior?.comment || "")}</textarea></label>` : ""}</section>`,
     async (form) => {
       if (canReview) {
         await api(`/review-units/${id}/decision`, "POST", {
@@ -59,6 +124,10 @@ export function inspectReview(
     if (slider) {
       params.set("frame", slider.value);
       host.querySelector("[data-frame-number]").textContent = slider.value;
+      for (const button of host.querySelectorAll("[data-step]")) {
+        const next = Number(slider.value) + Number(button.dataset.step);
+        button.disabled = next < range.start || next >= range.stop;
+      }
     }
     status.textContent = "Loading source pixels…";
     picture.onload = () => {
@@ -71,7 +140,18 @@ export function inspectReview(
     picture.src = `/api/review-units/${id}/preview?${params}`;
   };
   overlay.onchange = load;
-  if (slider) slider.onchange = load;
+  if (slider) {
+    slider.onchange = load;
+    const move = (frame) => {
+      slider.value = frame;
+      load();
+    };
+    for (const button of host.querySelectorAll("[data-step]")) {
+      button.onclick = () =>
+        move(Number(slider.value) + Number(button.dataset.step));
+    }
+    showTimeline(host, item, state.project, api, move);
+  }
   const edit = host.querySelector("[data-review-edit]");
   edit.hidden = !canAnnotate;
   edit.onclick = () => {

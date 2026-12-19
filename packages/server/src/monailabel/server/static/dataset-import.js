@@ -19,7 +19,7 @@ const stem = (name) =>
 const labelStem = (name) =>
   stem(name).replace(/[_-](mask|labels?|seg|segmentation)$/, "");
 
-export function pairReferenceFiles(images, labels) {
+function pairReferenceFiles(images, labels) {
   if (!images.length || !labels.length)
     throw new Error("Choose images and their reference label files.");
   if (images.length === 1 && labels.length === 1)
@@ -80,7 +80,14 @@ export function upload(path, form, progress) {
   });
 }
 
-export function importFiles(ui, defaultUse = "pool") {
+export function showDatasets(state, filter, page = 1) {
+  state.page = "datasets";
+  state.datasetFilter = filter;
+  state.searches.datasets = "";
+  state.pages.datasets = page;
+}
+
+export function importFiles(ui, defaultUse = "pool", setId = "") {
   const { state, api, modal, field, selectField, message } = ui;
   const projectId = state.project.id;
   const sets = state.evaluationSets.filter((s) => !s.archived);
@@ -259,15 +266,21 @@ export function importFiles(ui, defaultUse = "pool") {
         }
         if (evaluation) {
           status.textContent = "Saving fixed evaluation references…";
-          await api(
+          const version = await api(
             `/projects/${projectId}/evaluation-sets/${currentSet.id}/versions`,
             "POST",
             { base_version: currentSet.version, label_ids: covered },
           );
+          if (state.page === "models" && state.modelsTab === "evaluation") {
+            state.context.evaluation_set_id = currentSet.id;
+            state.context.evaluation_version_id = version.id;
+            delete state.context.snapshot_id;
+          } else {
+            showDatasets(state, `set:${currentSet.id}`, "last");
+          }
+        } else {
+          showDatasets(state, "all", "last");
         }
-        state.page = "datasets";
-        state.datasetFilter = evaluation ? `set:${currentSet.id}` : "all";
-        state.pages.datasets = 1;
         message(
           `Imported ${pairs.length} ${withLabels ? "image/label pairs" : "images"}${evaluation ? ` into ${currentSet.name}. Fixed references are ready for model comparison and excluded from training.` : "."}`,
         );
@@ -279,6 +292,8 @@ export function importFiles(ui, defaultUse = "pool") {
   );
   const form = document.querySelector("#action-form");
   form.elements.split.value = defaultUse;
+  if (sets.some((s) => s.id === setId))
+    form.elements.evaluation_set.value = setId;
   const sync = () => {
     const evaluation = form.elements.split.value === "validation";
     if (evaluation) form.elements.content.value = "labels";

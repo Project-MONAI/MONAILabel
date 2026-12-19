@@ -88,17 +88,24 @@ def test_remote_error_does_not_expose_provider_body(monkeypatch):
     assert "401" in str(error.value)
 
 
-def test_unavailable_provider_suggests_retry_without_exposing_body_or_retrying(monkeypatch):
+@pytest.mark.parametrize(
+    "status,guidance",
+    [
+        (429, "rate limit and quota.*local model"),
+        (503, "temporarily unavailable.*Try again shortly"),
+    ],
+)
+def test_provider_limit_or_outage_is_reported_without_exposing_body_or_retrying(
+    monkeypatch, status, guidance
+):
     calls = []
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(503, text="secret-body-api-key")
+        return httpx.Response(status, text="secret-body-api-key")
 
     mock_endpoint(monkeypatch, handler)
-    with pytest.raises(
-        DomainError, match="503.*temporarily unavailable.*Try again shortly"
-    ) as error:
+    with pytest.raises(DomainError, match=rf"{status}.*{guidance}") as error:
         RemoteSegmenter("openai-polygons").predict(
             np.zeros((2, 2, 1), dtype=np.float32),
             LABELS,
@@ -227,6 +234,7 @@ def test_chat_polygon_adapter_uses_exact_model_and_environment_key(
         "liver boundary",
         model(
             "openai-chat-polygons",
+            url="https://inference-api.nvidia.com/v1/chat/completions",
             model=provider_model,
             token_env="NV_INFERENCE_API_KEY",
             max_output_tokens=2048,

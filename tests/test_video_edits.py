@@ -13,17 +13,45 @@
 
 import pytest
 import test_videos
+from chat_fixture import request_tool
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.server.video.models import VideoEditor
 
 clip = test_videos.clip
+cvat = test_videos.cvat
 isolated_cvat = test_videos.isolated_cvat
 managed_editor = test_videos.managed_editor
 video = test_videos.video
 
 
-def edit(http, video, editor, arguments, *, context=None, tool="clear_video_annotations"):
+def test_workspace_submits_saved_cvat_tracks_and_reviews_only_the_current_revision(
+    http, client, video, cvat
+):
+    path = f"/api/videos/{video['id']}"
+    pid = video["project_id"]
+    opened = client.wait(client.post(path + "/editor", {"base_revision": 0})["id"])
+    args = {"video_id": video["id"], "editor_id": opened["editor_id"]}
+    skipped = request_tool(http, pid, "Leave this pending", "submit_video_tracks", **args)
+    assert skipped.status_code == 422
+    assert client.get(path + "/tracks")["base_revision"] == 0
+    submitted = request_tool(http, pid, "Submit saved CVAT tracks", "submit_video_tracks", **args)
+    assert submitted.json()["data"]["revision"] == 1, submitted.text
+    decision = {"video_id": video["id"], "base_revision": 1, "verdict": "accepted"}
+    reject = request_tool(http, pid, "Request changes", "review_video_tracks", **decision)
+    assert reject.status_code == 422
+    stale = request_tool(
+        http, pid, "Accept", "review_video_tracks", **(decision | {"base_revision": 0})
+    )
+    assert stale.status_code == 409
+    approved = request_tool(http, pid, "Accept", "review_video_tracks", **decision)
+    assert approved.json()["data"]["revision"] == 1, approved.text
+    assert client.get(f"/api/projects/{pid}/decisions")[-1]["verdict"] == "accepted"
+
+
+def edit(
+    http, video, editor, arguments, *, context=None, tool="clear_video_annotations", message=None
+):
     http.app.state.services.assistants.provider.queue.append(
         ChatMessage(
             role="assistant",
@@ -33,9 +61,12 @@ def edit(http, video, editor, arguments, *, context=None, tool="clear_video_anno
     return http.post(
         f"/api/projects/{video['project_id']}/assistant",
         json={
-            "message": "Clear the requested frames"
-            if tool == "clear_video_annotations"
-            else "Undo",
+            "message": message
+            or (
+                "Clear all annotations on this frame"
+                if tool == "clear_video_annotations"
+                else "Undo"
+            ),
             "context": {
                 "base_revision": 0,
                 "video": {
@@ -66,7 +97,16 @@ def test_clearing_plans_preserve_requested_scope_without_saving(
 ):
     editor, calls = managed_editor
     response = edit(
-        http, video, editor, {"targets": ["grasper"], "scope": scope, "frame_count": count}
+        http,
+        video,
+        editor,
+        {"targets": ["grasper"], "scope": scope, "frame_count": count},
+        message="Clear the grasper annotations "
+        + {
+            "current_frame": "on this frame",
+            "frames": "for 3 frames",
+            "whole_video": "in the whole video",
+        }[scope],
     )
     assert response.status_code == 200, response.text
     reply = response.json()
@@ -97,9 +137,25 @@ def test_invalid_clear_never_broadens_scope(http, video, managed_editor, args):
     assert not calls
 
 
+@pytest.mark.parametrize(
+    "message",
+    ["Clear all input points", "Clear all annotations on this frame", "Clear the selected track"],
+)
+def test_clear_cannot_expand_to_the_whole_video(http, video, managed_editor, message):
+    editor, calls = managed_editor
+    response = edit(
+        http, video, editor, {"all_targets": True, "scope": "whole_video"}, message=message
+    )
+    assert response.status_code == 422
+    assert "To clear annotations" in response.json()["detail"]
+    assert not calls
+
+
 def test_selected_track_and_stale_session(http, video, managed_editor):
     editor, calls = managed_editor
-    response = edit(http, video, editor, {"selected_track": True})
+    response = edit(
+        http, video, editor, {"selected_track": True}, message="Clear the selected track"
+    )
     assert response.status_code == 200, response.text
     assert response.json()["data"]["client_id"] == 10
     assert (

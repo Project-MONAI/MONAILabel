@@ -24,7 +24,7 @@ assert spec is not None and spec.loader is not None
 check_dependencies = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_dependencies)
 
-WARNING = "nvidia-cusparselt-cu13 0.8.0 is not supported on this platform"
+WARNING = "nvidia-cusparselt-cu13 0.8.1 is not supported on this platform"
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def vendor_wheel(tmp_path, monkeypatch):
     library = tmp_path / "libcusparseLt.so.0"
     library.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
     package = SimpleNamespace(
-        version="0.8.0",
+        version="0.8.1",
         read_text=lambda _: "Wheel-Version: 1.0\nTag: py3-none-manylinux2014_sbsa\n",
         locate_file=lambda _: library,
     )
@@ -51,7 +51,7 @@ def test_accepts_only_the_verified_arm64_vendor_tag(vendor_wheel):
 
 @pytest.mark.parametrize(
     "output",
-    [WARNING + "\ntorch requires a missing dependency", WARNING.replace("0.8.0", "0.8.1")],
+    [WARNING + "\ntorch requires a missing dependency", WARNING.replace("0.8.1", "0.8.2")],
 )
 def test_other_dependency_errors_are_not_exempted(vendor_wheel, output):
     assert not check_dependencies.known_sbsa_tag_warning(output)

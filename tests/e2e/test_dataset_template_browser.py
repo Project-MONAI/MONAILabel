@@ -144,8 +144,8 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
         "nvidia-astra": PresetConnection(
             "openai-polygons", {"url": "https://unused.test", "model": "gpt-6-astra"}
         ),
-        "nvidia-claude-opus-5": PresetConnection(
-            "anthropic-polygons", {"url": "https://unused.test", "model": "claude-opus-5"}
+        "claude-fable": PresetConnection(
+            "anthropic-polygons", {"url": "https://unused.test", "model": "claude-fable-5-2"}
         ),
         "gemini-flash": PresetConnection(
             "openai-chat-polygons", {"url": "https://unused.test", "model": "gemini-3.8-flash"}
@@ -170,12 +170,12 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                 page.reload()
                 page.locator("#project-select").select_option(project["id"])
                 page.locator('#workspace nav [data-page="models"]').click()
-                for group, count in [("radiology", 3), ("interactive", 2), ("vision", 3)]:
+                for group, count in [("radiology", 3), ("interactive", 3), ("vision", 3)]:
                     expect(
                         page.locator(f'.model-group[aria-labelledby="model-group-{group}"] article')
                     ).to_have_count(count)
                 cards = page.locator("article[data-model-id]")
-                expect(cards.locator(".model-symbol svg")).to_have_count(7)
+                expect(cards.locator(".model-symbol svg")).to_have_count(8)
                 logo = cards.locator(".model-symbol img")
                 expect(logo).to_have_count(1)
                 assert logo.evaluate(
@@ -185,7 +185,10 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                 for width in (1600, 1100, 390):
                     page.set_viewport_size({"width": width, "height": 1100})
                     if width == 390:
-                        page.locator("#close-assistant").click()
+                        expect(page.locator("#toggle-assistant")).to_have_attribute(
+                            "aria-expanded", "false"
+                        )
+                        assert not page.locator("#workspace main").evaluate("main=>main.inert")
                     sizes = cards.evaluate_all(
                         "cards => cards.map(card => ({w: card.offsetWidth, h: card.offsetHeight}))"
                     )

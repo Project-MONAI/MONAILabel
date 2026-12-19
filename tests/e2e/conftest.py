@@ -102,7 +102,7 @@ class VideoStack:
                 try:
                     response = http.get("/api/server/about")
                     if response.status_code == 200:
-                        assert response.json()["version"] == "2.76.0"
+                        assert response.json()["version"] == "2.86.0"
                         break
                 except httpx.TransportError:
                     pass

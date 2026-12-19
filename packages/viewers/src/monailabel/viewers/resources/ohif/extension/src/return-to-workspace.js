@@ -16,10 +16,12 @@ import { randomId } from "./random-id.js";
 // Reuse the launching workspace without granting the viewer access to window.opener.
 // A copied link, closed workspace or blocked tab close falls back to this tab.
 export async function returnToWorkspace(projectId, page) {
+  const params = new URLSearchParams(location.search);
+  if (params.get("returnTo") === "work") page = "work";
   const destination = new URL("/", location.origin);
   destination.searchParams.set("project", projectId);
   destination.searchParams.set("page", page);
-  const workspace = new URLSearchParams(location.search).get("workspace");
+  const workspace = params.get("workspace");
   let returned = false;
   if (workspace && "BroadcastChannel" in window) {
     let channel;

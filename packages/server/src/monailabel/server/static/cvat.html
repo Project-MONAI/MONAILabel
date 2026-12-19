@@ -23,14 +23,18 @@ limitations under the License.
   <body>
     <header>
       <a id="back" href="/datasets">← Workspace</a>
-      <strong id="title">Preparing CVAT…</strong><span id="revision"></span>
+      <h1 id="title">Preparing CVAT…</h1>
+      <span id="revision"></span>
     </header>
     <main>
       <iframe id="editor" title="CVAT annotation editor"></iframe>
       <aside aria-label="MONAI Label Assistant">
         <h2>MONAI Label Assistant</h2>
         <label for="detection-model" class="control-label">Model</label>
-        <select id="detection-model" aria-label="Annotation model"></select>
+        <select id="detection-model" aria-label="Annotation model">
+          <option value="">Use chat default</option>
+        </select>
+        <label for="target-label" class="control-label">Target label</label>
         <input
           id="target-label"
           aria-label="Target label"
@@ -39,6 +43,9 @@ limitations under the License.
           maxlength="80"
         />
         <datalist id="target-labels"></datalist>
+        <label for="target-object" class="control-label" hidden
+          >Object instance</label
+        >
         <select id="target-object" aria-label="Object instance">
           <option value="new">New object</option>
         </select>

@@ -25,7 +25,16 @@ from monailabel.core.errors import DomainError
 from monailabel.core.models import DicomSeries
 from monailabel.dicom.nifti_view import viewing_series
 from monailabel.dicom.series import derived_ct_series
-from monailabel.dicom.web import DicomwebClient, query
+from monailabel.dicom.web import DicomwebClient, endpoint, query
+
+
+@pytest.mark.parametrize(
+    "url", ["http://[", "http://pacs:abc", "https://user:private@pacs", "https://my pacs"]
+)
+def test_invalid_archive_address_is_rejected_without_echoing_input(url):
+    with pytest.raises(DomainError, match="DICOMweb URL") as exc:
+        endpoint(url)
+    assert url not in str(exc.value)
 
 
 def archive():
@@ -72,6 +81,16 @@ def remote(monkeypatch):
 
     monkeypatch.setattr(DicomwebClient, "get", get)
     return contents, ref, calls
+
+
+def test_private_orthanc_credentials_are_never_suggested_in_the_browser(http, client, monkeypatch):
+    project = client.post("/api/projects", {"name": "Archive"})
+    path = f"/api/projects/{project['id']}/dicom-connections"
+    dicom = http.app.state.services.dicom
+    monkeypatch.setattr(dicom, "url", "https://pacs.example")
+    assert client.get(path)["suggested_url"] == "https://pacs.example/dicom-web"
+    monkeypatch.setattr(dicom, "url", "https://user:private@pacs.example")
+    assert client.get(path) == {"connections": [], "can_add": True, "suggested_url": ""}
 
 
 def test_filter_mapping_and_invalid_dates():
@@ -184,6 +203,7 @@ def test_connection_permissions_and_cross_project_ids(client, http, remote):
         {"user_id": user["id"], "roles": ["annotator"]},
     )
     http.post("/api/auth/login", json={"username": "annotator", "password": "annotator-password"})
+    assert http.get(f"/api/projects/{first['id']}/dicom-connections").status_code == 403
     assert (
         http.post(
             f"/api/projects/{first['id']}/dicom-connections",
@@ -191,6 +211,60 @@ def test_connection_permissions_and_cross_project_ids(client, http, remote):
         ).status_code
         == 403
     )
+
+
+def test_archive_credentials_are_isolated_from_model_keys(client, http, remote):
+    project = client.post("/api/projects", {"name": "Archive"})
+    prefix = f"/api/projects/{project['id']}"
+    archive = client.post(
+        prefix + "/dicom-connections",
+        {
+            "name": "Archive",
+            "url": "https://archive.example/dicom-web",
+            "authentication": "bearer",
+            "token": "test-only-archive-token",
+        },
+    )
+    identifier = archive["credential_id"]
+    assert identifier and client.get(prefix + "/credentials") == []
+    model_key = client.post(prefix + "/credentials", {"name": "DICOM · Archive", "api_key": "test"})
+    assert client.get(prefix + "/credentials") == [model_key]
+    for route, body in [
+        ("/credentials", {"name": "Replacement", "api_key": "other", "credential_id": identifier}),
+        ("/model-catalog", {"service": "openai", "credential_id": identifier}),
+        (
+            "/models",
+            {
+                "name": "Vision",
+                "provider": "openai-polygons",
+                "config": {"url": "https://example.test", "credential_id": identifier},
+            },
+        ),
+    ]:
+        assert http.post(prefix + route, json=body).status_code == 403
+    client.post(f"{prefix}/dicom-connections/{archive['id']}/connect")
+    assert remote[2][-1][2]["Authorization"] == "Bearer test-only-archive-token"
+
+
+def test_manager_can_use_saved_archive_but_cannot_choose_server(client, http, remote):
+    project = client.post("/api/projects", {"name": "Archive"})
+    prefix = f"/api/projects/{project['id']}"
+    server = {"name": "Archive", "url": "https://archive.example/dicom-web"}
+    archive = client.post(prefix + "/dicom-connections", server)
+    account = {"username": "manager", "password": "test-password-1234"}
+    user = client.post("/api/auth/users", account)
+    client.request("PUT", prefix + "/members", {"user_id": user["id"], "roles": ["manager"]})
+    client.post("/api/auth/login", account)
+    assert client.get(prefix + "/dicom-connections") == {
+        "connections": [archive],
+        "can_add": False,
+        "suggested_url": "",
+    }
+    assert http.post(prefix + "/dicom-connections", json=server).status_code == 403
+    assert http.post(prefix + "/dicom-series", json={"series_uid": "1.2.3"}).status_code == 403
+    assert len(remote[2]) == 1
+    client.post(f"{prefix}/dicom-connections/{archive['id']}/connect")
+    assert len(remote[2]) == 2
 
 
 def test_dicomweb_handles_multipart_auth_errors_and_size_bounds():
@@ -380,3 +454,51 @@ def test_dicom_duplicate_image_respects_existing_group_and_learning_split(
     else:
         imported = client.get("/api/assets/" + result["asset_ids"][0])
         assert imported["group_id"] == "known-patient"
+
+
+@pytest.mark.parametrize("method", ["MANUAL", "SEMIAUTOMATIC"])
+def test_reviewed_seg_export_roundtrips_source_instances(http, client, remote, method):
+    import highdicom as hd
+
+    _, ref, _ = remote
+    project = client.post(
+        "/api/projects",
+        {
+            "name": "SEG",
+            "labels": [
+                {"id": 0, "name": "Background"},
+                {"id": 3, "name": "First"},
+                {"id": 7, "name": "Second"},
+            ],
+        },
+    )
+    path = f"/api/projects/{project['id']}/dicom-connections"
+    connection = client.post(path, {"name": "Test", "url": "https://archive.example/dicom-web"})
+    job = client.post(path + "/" + connection["id"] + "/imports", {"series": [ref.model_dump()]})
+    asset = "/api/assets/" + client.wait(job["id"])["asset_ids"][0]
+    source = client.get(asset + "/dicom")
+    mask = np.zeros((5, 4, 3), np.uint8)
+    mask[0, 2, 0] = 3
+    mask[2:4, 1:3, 2] = 7
+    ann = client.post(
+        asset + "/review", {"base_revision": 0, "mask": mask.tolist(), "covered_labels": [0, 3, 7]}
+    )
+    params = {"annotation_id": ann["id"], "method": method}
+    url = asset + "/segmentation.dcm"
+    assert http.get(url, params=params).status_code == 409
+    client.post("/api/annotations/" + ann["id"] + "/decision", {"verdict": "accepted"})
+    response = http.get(url, params=params)
+    assert response.status_code == 200, response.text[:180]
+    assert response.headers["content-type"] == "application/dicom"
+    seg = hd.seg.segread(io.BytesIO(response.content))
+    assert seg.FrameOfReferenceUID == source["frame_of_reference_uid"]
+    assert seg.StudyInstanceUID == source["study_uid"]
+    assert seg.SeriesInstanceUID != source["series_uid"]
+    assert [s.SegmentLabel for s in seg.SegmentSequence] == ["First", "Second"]
+    frames = seg.get_pixels_by_source_instance(source["instance_uids"])
+    for index, label in enumerate((3, 7)):
+        assert np.array_equal(frames[..., index].transpose(2, 1, 0), mask == label)
+    client.post(
+        asset + "/review", {"base_revision": 1, "mask": mask.tolist(), "covered_labels": [0, 3, 7]}
+    )
+    assert http.get(url, params=params).status_code == 409

@@ -13,7 +13,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from pathlib import Path
-from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -27,20 +26,27 @@ from monailabel.core import __version__
 from monailabel.core.chat import ChatProvider
 from monailabel.core.errors import DomainError
 from monailabel.providers.chat.config import CoordinatorConfig
+from monailabel.server.access import RequestBodyGuard
 from monailabel.server.accounts_api import router as accounts_router
+from monailabel.server.agent_api import router as agent_router
 from monailabel.server.api import router
+from monailabel.server.collaboration import router as collaboration_router
 from monailabel.server.console_api import router as console_router
+from monailabel.server.correction_preview import router as correction_router
 from monailabel.server.desktops.api import router as desktop_router
 from monailabel.server.dicom.api import router as dicom_router
-from monailabel.server.evaluation_api import router as evaluation_router
+from monailabel.server.drafts import router as drafts_router
+from monailabel.server.inspection_api import router as inspection_router
+from monailabel.server.learning_api import router as learning_router
 from monailabel.server.models.api import router as model_router
-from monailabel.server.network import allowed_hosts
+from monailabel.server.network import allowed_hosts, same_origin
 from monailabel.server.reference_api import router as reference_router
 from monailabel.server.review_units.api import router as review_unit_router
 from monailabel.server.service import Services
 from monailabel.server.video.api import router as video_router
 from monailabel.server.video.cvat import router as cvat_router
 from monailabel.server.viewer_site import router as viewer_router
+from monailabel.server.work import router as work_router
 from monailabel.server.workspace import workspace_dir
 
 
@@ -63,6 +69,7 @@ def create_app(
             app.state.services.close()
 
     app = FastAPI(title="MONAI Label", version=__version__, lifespan=lifespan)
+    app.add_middleware(RequestBodyGuard)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=allowed_hosts(),
@@ -70,13 +77,13 @@ def create_app(
 
     @app.middleware("http")
     async def browser_boundary(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        origin = request.headers.get("origin")
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin:
-            parsed = urlparse(origin)
-            if parsed.netloc != request.headers.get("host") or parsed.scheme != request.url.scheme:
-                return JSONResponse(
-                    status_code=403, content={"detail": "Cross-origin writes are disabled."}
-                )
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+            ("origin" in request.headers and not same_origin(request))
+            or request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            return JSONResponse(
+                status_code=403, content={"detail": "Cross-origin writes are disabled."}
+            )
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
@@ -120,7 +127,11 @@ def create_app(
 
     @app.exception_handler(DomainError)
     async def domain_error(request: Request, exc: DomainError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status, content={"code": exc.code, "detail": str(exc)})
+        return JSONResponse(
+            status_code=exc.status,
+            content={"code": exc.code, "detail": str(exc)},
+            headers={"Retry-After": "60"} if exc.code == "login_throttled" else None,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -139,7 +150,7 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(Path(__file__).parent / "static" / "index.html")
 
-    for page in ("datasets", "models", "reviews", "activity", "team"):
+    for page in ("work", "datasets", "models", "reviews", "activity", "team"):
         app.add_api_route(f"/{page}", index, methods=["GET"], include_in_schema=False)
 
     @app.get("/static/speech.js", include_in_schema=False)
@@ -148,10 +159,16 @@ def create_app(
         return Response(source.read_text(), media_type="text/javascript")
 
     app.include_router(accounts_router)
+    app.include_router(agent_router)
+    app.include_router(inspection_router)
+    app.include_router(collaboration_router)
+    app.include_router(work_router)
+    app.include_router(drafts_router)
+    app.include_router(correction_router)
     app.include_router(router)
     app.include_router(console_router)
     app.include_router(dicom_router)
-    app.include_router(evaluation_router)
+    app.include_router(learning_router)
     app.include_router(model_router)
     app.include_router(reference_router)
     app.include_router(viewer_router)
@@ -159,5 +176,9 @@ def create_app(
     app.include_router(review_unit_router)
     app.include_router(cvat_router)
     app.include_router(desktop_router)
-    app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+    app.mount(
+        "/static",
+        StaticFiles(directory=Path(__file__).parent / "static"),
+        name="static",
+    )
     return app

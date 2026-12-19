@@ -21,6 +21,41 @@ export const escapeHTML = (value) =>
       ],
   );
 
+// The catalog returns a learner's checkpoints in creation order. The record
+// version tracks edits to its settings and is unrelated to training order.
+export function modelTitle(models, id) {
+  const model = models.find((m) => m.id === id);
+  if (!model)
+    return id ? `Archived model · ${String(id).slice(0, 8)}` : "Unavailable";
+  const versions = model.learner_id
+    ? models.filter((m) => m.learner_id === model.learner_id)
+    : [];
+  const title =
+    versions.length > 1
+      ? `${model.name} · v${versions.indexOf(model) + 1}`
+      : model.name;
+  return models.some(
+    (m) =>
+      m.id !== id &&
+      m.name === model.name &&
+      (!model.learner_id || m.learner_id !== model.learner_id),
+  )
+    ? `${title} · ${id.slice(0, 8)}`
+    : title;
+}
+
+export function annotationGuide(project) {
+  const instructions = project?.instructions?.trim();
+  const notes = (project?.labels || []).flatMap(({ id, name }) => {
+    const note = project.structure_guide?.[id];
+    return note
+      ? [`<dt>${escapeHTML(name)}</dt><dd>${escapeHTML(note)}</dd>`]
+      : [];
+  });
+  if (!instructions && !notes.length) return "";
+  return `<details class="annotation-guide"><summary>Annotation guide</summary><div>${instructions ? `<p>${escapeHTML(instructions)}</p>` : ""}${notes.length ? `<dl>${notes.join("")}</dl>` : ""}</div></details>`;
+}
+
 const statusLabels = {
   unannotated: "Not submitted",
   pending: "Pending review",
@@ -61,10 +96,24 @@ export const jobName = (kind) =>
     classification: "Cell classification",
     classify: "Cell classification",
     select: "Case selection",
+    second_read: "Second read",
     selection: "Case selection",
   })[kind] || kind.replaceAll("_", " ");
 export const jobFinished = (job) =>
   ["succeeded", "failed", "cancelled", "interrupted"].includes(job.status);
+
+export function agentOutcome(job) {
+  if (!jobFinished(job)) return job.progress_message || "In progress";
+  const result = job.result || {};
+  if (job.kind === "batch_annotate") {
+    const count = result.proposal_ids?.length || 0;
+    const sent = result.annotation_ids?.length || 0;
+    const failed = result.failed?.length || 0;
+    return `${count} ${count === 1 ? "mask" : "masks"} generated · ${sent} sent to Reviews by this run${failed ? ` · ${failed} failed` : ""}`;
+  }
+  const n = result.items?.length || 0;
+  return `${n} ${n === 1 ? "case" : "cases"} ${job.kind === "select" ? "ranked" : "compared"}`;
+}
 
 export const badge = (value) =>
   `<span class="badge ${escapeHTML(value)}">${escapeHTML(statusLabels[value] || value.replaceAll("_", " "))}</span>`;

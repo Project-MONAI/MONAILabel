@@ -27,7 +27,7 @@ from monailabel.core.ports import Image, Prediction, Progress
 from monailabel.nninteractive.weights import cache_root, weights
 
 
-def run_worker(root: Path, progress: Progress) -> None:
+def start_worker(root: Path, *, persistent: bool = False) -> subprocess.Popen[bytes]:
     environment = os.environ | {
         "UV_CACHE_DIR": str(cache_root() / "runtime"),
         "UV_LINK_MODE": "copy",
@@ -38,8 +38,8 @@ def run_worker(root: Path, progress: Progress) -> None:
         "TORCHINDUCTOR_CACHE_DIR": str(cache_root() / "torch"),
     }
     environment.pop("PYTHONPATH", None)
-    with (root / "worker.log").open("w+") as log:
-        process = subprocess.Popen(
+    with (root / "worker.log").open("w") as log:
+        return subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -53,12 +53,30 @@ def run_worker(root: Path, progress: Progress) -> None:
                 "--script",
                 str(Path(__file__).with_name("worker.py")),
                 str(root),
+                *(["--persistent"] if persistent else []),
             ],
             env=environment,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+
+
+def stop_worker(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        except ProcessLookupError:
+            process.wait()
+
+
+def run_worker(root: Path, progress: Progress) -> None:
+    process = start_worker(root)
+    with (root / "worker.log").open() as log:
         try:
             while True:
                 status = root / "progress"
@@ -72,13 +90,7 @@ def run_worker(root: Path, progress: Progress) -> None:
                 log.seek(0)
                 raise DomainError(f"nnInteractive worker failed: {log.read()[-4000:]}")
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+            stop_worker(process)
 
 
 class NNInteractiveSegmenter:

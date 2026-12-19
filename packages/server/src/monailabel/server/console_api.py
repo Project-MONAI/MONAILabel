@@ -12,6 +12,7 @@
 """Web workspace actions, sharing the same services as desktop clients."""
 
 import os
+import sys
 from ipaddress import ip_address
 from typing import Literal
 
@@ -36,7 +37,8 @@ from monailabel.core.models import (
     Role,
     User,
 )
-from monailabel.server.access import Principal, Service, authorize
+from monailabel.server.access import Principal, Service, authorize, request_token
+from monailabel.server.auth import ANNOTATION_JOBS
 from monailabel.server.jobs import JobContext, Outcome
 from monailabel.server.labels import update_colors
 from monailabel.viewers.manager import ViewerManager
@@ -46,6 +48,11 @@ router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
 def local_desktop(request: Request) -> bool:
     if os.environ.get("MONAILABEL_NATIVE_VIEWERS") == "0":
+        return False
+
+    # A loopback browser can reach a headless service (for example over SSH).
+    # Native Linux Slicer needs an X display, including XWayland on Wayland.
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY", "").strip():
         return False
 
     def loopback(host: str) -> bool:
@@ -95,7 +102,7 @@ class CredentialInput(Contract):
 
 @router.get("/projects/{project_id}/credentials")
 def credentials(project_id: str, service: Service) -> list[Credential]:
-    return service.store.list(Credential, project_id)
+    return service.secrets.model_keys(project_id)
 
 
 @router.post("/projects/{project_id}/credentials", status_code=201)
@@ -115,6 +122,7 @@ class MemberInput(Contract):
 class MemberView(Membership):
     username: str
     active: bool
+    is_admin: bool
 
 
 @router.get("/projects/{project_id}/members")
@@ -124,7 +132,12 @@ def members(project_id: str, service: Service) -> list[MemberView]:
         for member in session.list(Membership, project_id):
             user = session.get(User, member.user_id)
             result.append(
-                MemberView(**member.model_dump(), username=user.username, active=user.active)
+                MemberView(
+                    **member.model_dump(),
+                    username=user.username,
+                    active=user.active,
+                    is_admin=user.is_admin,
+                )
             )
         return result
 
@@ -147,9 +160,20 @@ def membership(project_id: str, body: MemberInput, service: Service) -> Membersh
     return service.auth.add_member(project_id, user_id, body.roles)
 
 
+@router.delete("/projects/{project_id}/members/{membership_id}")
+def remove_member(
+    project_id: str, membership_id: str, user: Principal, service: Service
+) -> Membership:
+    return service.auth.remove_member(project_id, membership_id, user)
+
+
 @router.get("/projects/{project_id}/permissions")
 def permissions(project_id: str, user: Principal, service: Service) -> dict[str, list[str]]:
-    return {"roles": sorted(service.auth.roles(user, project_id))}
+    roles = service.auth.roles(user, project_id)
+    return {
+        "roles": sorted(roles),
+        "cancellable_annotation_jobs": sorted(ANNOTATION_JOBS) if Role.ANNOTATOR in roles else [],
+    }
 
 
 @router.get("/projects/{project_id}/decisions")
@@ -245,27 +269,28 @@ def viewer(
                 current, asset.project_id, "review" if mode == "review" else "read"
             )
             service.store.get(Asset, asset.id)
-            token = service.auth.issue(current)
             secret_env = {
                 name
                 for model in service.store.list(ModelRecord)
                 if isinstance(name := model.config.get("token_env"), str)
             }
-            return Outcome(
-                dict(
-                    manager.launch(
-                        installation,
-                        str(request.base_url).rstrip("/"),
-                        asset.project_id,
-                        asset_id=asset.id,
-                        token=token,
-                        secret_env=secret_env,
-                        mode=mode,
-                        shared_filesystem=selected == "slicer",
-                        ca_certificate=getattr(request.app.state, "local_ca_certificate", None),
-                    )
+            token = service.auth.issue(current)
+            try:
+                result = manager.launch(
+                    installation,
+                    str(request.base_url).rstrip("/"),
+                    asset.project_id,
+                    asset_id=asset.id,
+                    token=token,
+                    secret_env=secret_env,
+                    mode=mode,
+                    shared_filesystem=selected == "slicer",
+                    ca_certificate=getattr(request.app.state, "local_ca_certificate", None),
                 )
-            )
+            except Exception:
+                service.auth.revoke(token)
+                raise
+            return Outcome(dict(result))
 
         return service.jobs.submit(
             "viewer",
@@ -297,11 +322,11 @@ class WorkspacePrompt(AssistantRequest):
 
 
 @router.post("/assistant")
-def workspace_chat(body: WorkspacePrompt, user: Principal, service: Service) -> AssistantReply:
+def workspace_chat(body: WorkspacePrompt, request: Request, service: Service) -> AssistantReply:
     return service.assistants.run(
         body.project_id,
         AssistantRequest.model_validate(body.model_dump(exclude={"project_id"})),
-        user,
+        request_token(request),
     )
 
 

@@ -18,39 +18,98 @@ limitations under the License.
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>MONAI Label · Annotation workspace</title>
     <link rel="stylesheet" href="/static/style.css" />
+    <link rel="stylesheet" href="/static/overview.css" />
     <link rel="stylesheet" href="/static/chat-content.css" />
     <script src="/static/app.js" type="module"></script>
   </head>
   <body>
-    <section id="auth" class="auth hidden">
+    <section id="connection" role="status">
+      <p>Connecting to MONAI Label…</p>
+      <a href="">Reload workspace</a>
+    </section>
+    <main id="auth" class="auth hidden">
       <form id="login-form" class="auth-card">
-        <div class="brand"><span class="mark">M</span> MONAI Label</div>
-        <p class="eyebrow">ANNOTATION WORKSPACE</p>
-        <h1 id="auth-title">Welcome back.</h1>
-        <p id="auth-note">Sign in to your annotation workspace.</p>
-        <label
-          >Username<input
-            name="username"
-            autocomplete="username"
-            required /></label
-        ><label
-          >Password<input
+        <div class="brand">
+          <svg class="mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect width="36" height="36" rx="10" fill="#48dfc8" />
+            <path
+              d="M7 25V11l11 12 11-12v14"
+              stroke="#09243a"
+              stroke-width="3.4"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+            />
+            <path
+              d="m14 10 4 4 4-4"
+              stroke="#fff"
+              stroke-width="3"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          MONAI Label
+        </div>
+        <h1 id="auth-title">Sign in</h1>
+        <p id="auth-note"></p>
+        <label for="username">Username</label>
+        <input
+          id="username"
+          name="username"
+          autocomplete="username"
+          autocapitalize="none"
+          spellcheck="false"
+          required
+        />
+        <label for="password">Password</label>
+        <div class="password-field">
+          <input
+            id="password"
             name="password"
             type="password"
             autocomplete="current-password"
-            minlength="12"
-            required /></label
-        ><button class="primary" type="submit" id="login-button">
-          Sign in
-        </button>
+            aria-describedby="password-hint"
+            required
+          />
+          <button
+            type="button"
+            id="reveal-password"
+            aria-label="Show password"
+            title="Show password"
+          ></button>
+        </div>
+        <small id="password-hint" class="hidden"
+          >Use at least 12 characters.</small
+        >
+        <button class="primary" type="submit" id="login-button">Sign in</button>
         <p id="auth-error" role="alert"></p>
       </form>
-    </section>
+    </main>
     <div id="workspace" class="shell hidden">
+      <a href="#page-title" class="skip-link">Skip to content</a>
       <aside class="sidebar">
         <div class="sidebar-brand">
           <a class="brand" href="/"
-            ><span class="mark">M</span
+            ><svg
+              class="mark"
+              viewBox="0 0 36 36"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect width="36" height="36" rx="10" fill="#48dfc8" />
+              <path
+                d="M7 25V11l11 12 11-12v14"
+                stroke="#09243a"
+                stroke-width="3.4"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              />
+              <path
+                d="m14 10 4 4 4-4"
+                stroke="#fff"
+                stroke-width="3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              /></svg
             ><span>MONAI Label<small>Annotation workspace</small></span></a
           >
           <button
@@ -112,6 +171,21 @@ limitations under the License.
                 <rect x="3" y="14" width="7" height="7" rx="1" />
                 <rect x="14" y="14" width="7" height="7" rx="1" /></svg
               ><span>Overview</span></button
+            ><button data-page="work">
+              <svg
+                class="nav-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="4" y="4" width="16" height="17" rx="3" />
+                <rect x="9" y="2" width="6" height="4" rx="1" fill="white" />
+                <path d="m8 13 3 3 5-6" /></svg
+              ><span>My Work</span></button
             ><button data-page="datasets">
               <svg
                 class="nav-icon"
@@ -142,7 +216,7 @@ limitations under the License.
                   d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"
                 /></svg
               ><span>Models</span></button
-            ><button data-page="review">
+            ><button data-page="review" data-review-filter="pending">
               <svg
                 class="nav-icon"
                 viewBox="0 0 24 24"
@@ -192,6 +266,7 @@ limitations under the License.
               >Browser desktops</a
             >
             <div class="account-details">
+              <span id="account-initial" aria-hidden="true"></span>
               <strong id="identity"></strong>
               <small id="account-role" class="hidden"></small>
             </div>
@@ -203,7 +278,7 @@ limitations under the License.
         <header>
           <div>
             <p class="eyebrow" id="breadcrumb">YOUR WORKSPACE</p>
-            <h1 id="page-title">Overview</h1>
+            <h1 id="page-title" tabindex="-1">Overview</h1>
           </div>
           <div class="header-actions">
             <button
@@ -256,6 +331,7 @@ limitations under the License.
         <div id="notice" role="status" class="hidden"></div>
         <section id="content"></section>
       </main>
+      <div class="assistant-backdrop" aria-hidden="true"></div>
       <aside
         id="assistant-panel"
         class="assistant"
@@ -271,11 +347,26 @@ limitations under the License.
           title="Drag to resize; use left and right arrow keys when focused"
         ></div>
         <div class="assistant-heading">
-          <span class="assistant-symbol" aria-hidden="true">M</span>
-          <div>
-            <strong>Workspace assistant</strong
-            ><small>Help with this project</small>
-          </div>
+          <svg
+            class="assistant-symbol"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M10 3c1 7 2 8 9 9-7 1-8 2-9 9-1-7-2-8-9-9 7-1 8-2 9-9Zm9-2v6m-3-3h6m-3 12v5m-2.5-2.5h5"
+            />
+          </svg>
+          <strong>Workspace assistant</strong>
+          <button
+            id="new-conversation"
+            class="icon-button"
+            title="New conversation"
+            aria-label="New conversation"
+          ></button>
           <button
             id="close-assistant"
             class="icon-button"
@@ -284,21 +375,16 @@ limitations under the License.
             ×
           </button>
         </div>
-        <button id="new-conversation" class="subtle">New conversation</button>
         <div class="context-bar" id="chat-context">No project selected</div>
         <div id="messages" class="messages" aria-live="polite">
-          <div class="message assistant-message">
-            <span class="eyebrow">ASSISTANT</span>
-            <p>
-              Set up your workspace, connect a model, or open a sample in your
-              viewer. What would you like to do?
-            </p>
-            <div class="suggestions">
-              <button data-prompt="create a project">Create a project</button
-              ><button data-prompt="bring a dataset">Import files</button
-              ><button data-prompt="configure a model">Add a model</button>
-            </div>
+          <div class="message assistant-message welcome-message">
+            <h2>How can I help?</h2>
+            <p>Ask about a sample or choose a starting point.</p>
+            <div class="suggestions"></div>
           </div>
+        </div>
+        <div id="assistant-working" role="status" class="hidden">
+          Waiting for a reply…
         </div>
         <form id="chat-form">
           <label class="sr-only" for="chat-input"
@@ -375,7 +461,7 @@ limitations under the License.
         <p class="chat-footnote" role="status">Checking assistant status…</p>
       </aside>
     </div>
-    <dialog id="dialog">
+    <dialog id="dialog" aria-labelledby="dialog-title">
       <div class="dialog-heading">
         <h2 id="dialog-title"></h2>
         <button id="close-dialog" aria-label="Close dialog">×</button>

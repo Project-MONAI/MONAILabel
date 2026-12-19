@@ -822,7 +822,7 @@ def test_unused_evaluation_imports_can_be_deleted_then_reimported(client, http, 
     )
     assert http.delete("/api/assets/" + assets[1]["id"]).status_code == 200
     assert client.get(prefix + "/assets") == []
-    assert client.get(prefix + "/evaluation-sets")[0]["member_groups"] == []
+    assert client.get(prefix + "/evaluation-sets") == []
     assert not http.app.state.services.store.list(EvaluationReservation, assets[0]["project_id"])
     retry = imported(client, prefix, evaluation_percentage=20, limit=None)
     assert not retry["failed"]

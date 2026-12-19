@@ -281,6 +281,24 @@ def test_cvat_readiness_does_not_retry_denied_access_or_task_writes(monkeypatch,
     assert calls == (["GET", "POST"] if failure == "write" else ["GET"])
 
 
+def test_video_frame_preview_and_pin(http, video):
+    from io import BytesIO
+
+    from PIL import Image
+
+    path = "/api/videos/" + video["id"]
+    frame = http.get(path + "/frames/2/preview")
+    assert frame.status_code == 200
+    assert Image.open(BytesIO(frame.content)).size == (video["width"], video["height"])
+    assert http.get(path + f"/frames/{video['frames']}/preview").status_code == 422
+    note = {"base_revision": 0, "position": [5, 3, 2], "message": "Check the tip here."}
+    assert http.post(path + "/pins", json=note).json()["position"] == note["position"]
+    assert (
+        http.post(path + "/pins", json=note | {"position": [5, 3, video["frames"]]}).status_code
+        == 422
+    )
+
+
 def test_video_import_timestamps_and_geometry_are_original(http, video, clip):
     prefix = f"/api/videos/{video['id']}"
     meta = http.get(prefix + "/metadata").json()
@@ -738,6 +756,15 @@ def managed_editor(http, video):
     with service.store.transaction() as session:
         session.insert(editor)
     return editor, calls
+
+
+def test_managed_cvat_caps_declared_and_streamed_annotations(http, managed_editor, monkeypatch):
+    monkeypatch.setattr("monailabel.server.video.cvat.MAX_ANNOTATION_BYTES", 4)
+    path = "/cvat-api/jobs/21/annotations?action=update"
+    for content in (b"12345", iter([b"12", b"345"])):
+        assert http.patch(path, content=content).status_code == 413
+    assert not managed_editor[1]
+    assert http.patch(path, content=b"1234").is_success
 
 
 def test_managed_cvat_proxy_scopes_every_task_and_keeps_service_auth_private(

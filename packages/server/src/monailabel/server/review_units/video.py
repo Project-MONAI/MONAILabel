@@ -11,10 +11,14 @@
 
 """Detect affected time intervals, including changes to interpolated tracks."""
 
-from bisect import bisect_right
+from bisect import bisect_right, insort
+from collections import Counter
+from typing import Literal
 
 import numpy as np
 
+from monailabel.core.models import Contract
+from monailabel.core.review_units import FrameScope
 from monailabel.core.video import ObjectTrack, TrackDocument
 
 
@@ -50,3 +54,62 @@ def changed_frames(before: TrackDocument, after: TrackDocument, count: int) -> s
             ):
                 changed[start + 1 : stop] = True
     return set(np.flatnonzero(changed).tolist())
+
+
+EventKind = Literal["appears", "occluded", "clear", "last_visible"]
+
+
+class TrackEvent(Contract):
+    frame: int
+    label_id: int
+    track: int
+    kind: EventKind
+
+
+class TrackTimeline(Contract):
+    tracks: dict[int, int]
+    events: list[TrackEvent]
+    omitted: int
+
+
+def timeline(document: TrackDocument, scope: FrameScope) -> TrackTimeline:
+    """Index visibility transitions on the frozen revision, never expanding interpolated frames."""
+    counts: Counter[int] = Counter()
+    events: list[TrackEvent] = []
+    omitted = 0
+
+    def record(frame: int, label: int, track: int, kind: EventKind) -> None:
+        nonlocal omitted
+        event = TrackEvent(frame=frame, label_id=label, track=track, kind=kind)
+        insort(events, event, key=lambda e: (e.frame, e.track))
+        if len(events) > 100:
+            events.pop()
+            omitted += 1
+
+    for number, track in enumerate(document.tracks, 1):
+        seen = False
+        keys = track.keyframes
+        for index, key in enumerate(keys):
+            if key.frame >= scope.stop:
+                break
+            following = keys[index + 1] if index + 1 < len(keys) else None
+            if key.outside or (following and following.frame <= scope.start):
+                continue
+            if not seen:
+                counts[track.label_id] += 1
+                seen = True
+            prior = keys[index - 1] if index else None
+            kind: EventKind | None
+            if key.frame < scope.start:
+                kind = "occluded" if key.occluded else None
+            elif not prior or prior.outside:
+                kind = "occluded" if key.occluded else "appears"
+            elif key.occluded != prior.occluded:
+                kind = "occluded" if key.occluded else "clear"
+            else:
+                kind = None
+            if kind:
+                record(max(scope.start, key.frame), track.label_id, number, kind)
+            if following and following.outside and following.frame <= scope.stop:
+                record(following.frame - 1, track.label_id, number, "last_visible")
+    return TrackTimeline(tracks=dict(counts), events=events, omitted=omitted)

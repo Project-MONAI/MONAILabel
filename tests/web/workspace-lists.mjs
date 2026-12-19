@@ -13,7 +13,24 @@ limitations under the License.
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { datasets } from "../../packages/server/src/monailabel/server/static/workspace-lists.js";
+import { generatedMasks } from "../../packages/server/src/monailabel/server/static/agents.js";
+import { modelTitle } from "../../packages/server/src/monailabel/server/static/ui.js";
+import {
+  activity,
+  datasets,
+  pageSlice,
+  reviewQueue,
+  visibleAssets,
+} from "../../packages/server/src/monailabel/server/static/workspace-lists.js";
+import {
+  pendingReviews,
+  reviewIndex,
+  reviewItems,
+  reviewStatus,
+  reviewSummary,
+} from "../../packages/server/src/monailabel/server/static/review-items.js";
+import { showDatasets } from "../../packages/server/src/monailabel/server/static/dataset-import.js";
+import { evaluationSetAction } from "../../packages/server/src/monailabel/server/static/evaluation-sets.js";
 
 test("dataset filters render evaluation names as text", () => {
   const html = datasets(
@@ -33,12 +50,6 @@ test("dataset filters render evaluation names as text", () => {
   assert.ok(!html.includes("<img"));
   assert.ok(html.includes("&lt;/option&gt;&lt;img"));
 });
-
-import {
-  pageSlice,
-  visibleAssets,
-} from "../../packages/server/src/monailabel/server/static/workspace-lists.js";
-import { evaluationSetAction } from "../../packages/server/src/monailabel/server/static/evaluation-sets.js";
 
 function mixedState() {
   const images = Array.from({ length: 11 }, (_, i) => ({
@@ -65,18 +76,55 @@ function mixedState() {
     created_at: "05",
   };
   return {
+    ...reviewIndex(),
     assets: images,
     videos: [video],
     evaluationSets: [],
-    searches: { datasets: "" },
+    searches: { datasets: "", review: "" },
+    reviewFilter: "pending",
     datasetFilter: "all",
-    pages: { datasets: 1 },
+    pages: { datasets: 1, review: 1 },
     selectedFiles: new Set([video.id]),
     context: {},
     roles: ["manager"],
     videoCapabilities: { cvat: true },
   };
 }
+
+test("review and cancellation controls match the current project permissions", () => {
+  const state = mixedState();
+  state.assets[0].annotation_id = "revision";
+  state.selectedReviews = new Set(["revision"]);
+  state.searches.activity = "";
+  state.pages.activity = 1;
+  state.activityFilter = "all";
+  state.jobs = ["annotate", "train"].map((kind) => ({
+    id: kind,
+    kind,
+    status: "running",
+    progress: 0,
+    created_at: "2025-01-01",
+  }));
+  for (const [role, canReview, cancelCount] of [
+    ["manager", true, 2],
+    ["reviewer", true, 0],
+    ["annotator", false, 1],
+  ]) {
+    state.roles = [role];
+    state.cancellableAnnotationJobs = role === "annotator" ? ["annotate"] : [];
+    const queue = reviewQueue(
+      state,
+      () => "pending",
+      () => null,
+    );
+    assert.equal(queue.includes("data-review-selection"), canReview);
+    assert.equal(queue.includes("data-review-decision"), canReview);
+    assert.equal(
+      (activity(state).match(/data-action="cancel"/g) || []).length,
+      cancelCount,
+    );
+  }
+});
 
 test("mixed samples share one paginated dataset table and selection", () => {
   const state = mixedState();
@@ -107,6 +155,155 @@ test("mixed samples share one paginated dataset table and selection", () => {
   assert.ok(datasets(state, true, () => "unannotated").includes("11–12 of 12"));
 });
 
+test("Datasets and Reviews offer the same two viewers for a volume", () => {
+  const state = mixedState();
+  state.assets[0].annotation_id = "annotation";
+  for (const html of [
+    datasets(state, true, () => "pending"),
+    reviewQueue(
+      state,
+      () => "pending",
+      () => null,
+    ),
+  ]) {
+    const actions = html.match(
+      /<div class="row-actions viewer-actions">(.*?)<\/div>/s,
+    )?.[1];
+    assert.ok(actions);
+    assert.deepEqual(
+      [...actions.matchAll(/data-action="([^"]+)"/g)].map((m) => m[1]),
+      ["viewer", "ohif"],
+    );
+  }
+});
+
+test("imports reveal the latest samples even after a filtered search on a large dataset", () => {
+  const state = mixedState();
+  state.searches.datasets = "stale search";
+  showDatasets(state, "shared", "last");
+  const html = datasets(state, true, () => "unannotated");
+  assert.ok(html.includes("11–12 of 12") && html.includes("Image 10"));
+  assert.equal(state.pages.datasets, 2);
+  assert.equal(state.searches.datasets, "");
+});
+
+test("the review queue shows only submitted clips and respects permissions, search and CVAT availability", () => {
+  const state = mixedState();
+  const queue = (status = "pending") =>
+    reviewQueue(
+      state,
+      () => status,
+      () => null,
+    );
+  state.roles = ["reviewer"];
+  assert.ok(!queue().includes("video-inspect"));
+  state.videos[0].annotation_id = "revision";
+  state.searches.review = "  PROCEDURE-A  ";
+  const html = queue();
+  assert.ok(html.includes('data-action="video-inspect"'));
+  assert.ok(html.includes('data-review-selection="revision"'));
+  assert.ok(html.includes("&lt;img") && !html.includes("<img"));
+  assert.ok(!html.includes('data-action="video-open"'));
+  assert.ok(!queue("accepted").includes("video-inspect"));
+  state.roles = ["annotator"];
+  assert.ok(!queue().includes("video-inspect"));
+  state.roles = ["manager"];
+  state.videoCapabilities = {};
+  assert.ok(queue().includes("CVAT unavailable"));
+  assert.ok(
+    !datasets(state, true, () => "pending").includes(
+      'data-action="video-open"',
+    ),
+  );
+});
+
+test("a stale running job cannot expose a partial batch as ready for submission", () => {
+  const state = mixedState();
+  const checks = state.assets.slice(0, 2).map((asset) => ({
+    asset_id: asset.id,
+    revision: asset.revision,
+    proposal_id: "mask-" + asset.id,
+  }));
+  state.agents = { generated: checks.map((check) => check.proposal_id) };
+  state.drafts = [];
+  const job = {
+    kind: "batch_annotate",
+    request: { plan: {} },
+    status: "running",
+    result: { checks: checks.slice(0, 1) },
+  };
+  state.jobs = [job];
+  assert.deepEqual(generatedMasks(state), []);
+  job.status = "succeeded";
+  job.result.checks = checks;
+  assert.deepEqual(
+    generatedMasks(state).map((row) => row.check),
+    checks,
+  );
+});
+
+test("submitted units replace the full source and use the latest decision for each revision", () => {
+  const state = mixedState();
+  const asset = state.assets[0];
+  asset.annotation_id = "whole";
+  const units = [
+    { id: "a", asset_id: asset.id, annotation_id: "first", name: "A" },
+    { id: "b", asset_id: asset.id, annotation_id: "second", name: "B" },
+    { id: "c", asset_id: asset.id, name: "C" },
+  ];
+  Object.assign(
+    state,
+    reviewIndex(units, [
+      { annotation_id: "first", verdict: "changes_requested" },
+      { annotation_id: "first", verdict: "accepted" },
+    ]),
+  );
+  const latest = (a) => state.decisionsByAnnotation.get(a.annotation_id);
+  const rows = reviewItems(state);
+  assert.deepEqual(
+    rows.map((a) => a.annotation_id),
+    ["first", "second"],
+  );
+  assert.equal(reviewStatus(state, rows[0], latest), "accepted");
+  assert.equal(reviewStatus(state, asset, latest), "pending");
+  assert.equal(
+    reviewSummary(state, asset, latest),
+    "1 accepted · 1 pending · 1 not submitted",
+  );
+  assert.deepEqual(
+    pendingReviews(state, (a) => reviewStatus(state, a, latest)),
+    [rows[1]],
+  );
+});
+
+test("pending reviews count submitted ranges separately, regardless of assignments or filters", () => {
+  const state = mixedState();
+  const video = state.videos[0];
+  video.annotation_id = "whole";
+  state.assets[0].annotation_id = "volume";
+  state.reviewFilter = "accepted";
+  state.searches.review = "other case";
+  Object.assign(
+    state,
+    reviewIndex(
+      ["one", "two", "three"].map((id) => ({
+        id,
+        asset_id: video.id,
+        annotation_id: id,
+        name: id,
+      })),
+      [{ annotation_id: "three", verdict: "changes_requested" }],
+    ),
+  );
+  const latest = (a) => state.decisionsByAnnotation.get(a.annotation_id);
+  const statusOf = (a) => reviewStatus(state, a, latest);
+  assert.equal(statusOf(video), "changes_requested");
+  assert.deepEqual(
+    pendingReviews(state, statusOf).map((a) => a.annotation_id),
+    ["volume", "one", "two"],
+  );
+});
+
 test("video-only filters, grouping, empty results and viewer permissions use the shared list", () => {
   const state = mixedState();
   state.searches.datasets = "  PROCEDURE-A  ";
@@ -130,7 +327,9 @@ test("video-only filters, grouping, empty results and viewer permissions use the
   );
   state.datasetFilter = "all";
   state.assets = [];
-  assert.ok(datasets(state, true, () => "unannotated").includes("1–1 of 1"));
+  const video = datasets(state, true, () => "unannotated");
+  assert.ok(video.includes("1–1 of 1"));
+  assert.ok(!video.includes('data-action="video-submit"'));
   state.searches.datasets = "missing";
   const empty = datasets(state, true, () => "unannotated");
   assert.ok(empty.includes("No samples match") && empty.includes("0 results"));
@@ -160,4 +359,16 @@ test("video selections cannot be sent to fixed image evaluation endpoints", asyn
     /video tracking evaluation is not available/,
   );
   assert.equal(called, false);
+});
+
+test("training versions keep distinct labels across comparisons and agent choices", () => {
+  const models = [
+    { id: "alpha", name: "Spleen", learner_id: "ct", version: 17 },
+    { id: "base", name: "VISTA3D" },
+    { id: "beta", name: "Spleen", learner_id: "ct", version: 0 },
+  ];
+  assert.equal(modelTitle(models, "alpha"), "Spleen · v1");
+  assert.equal(modelTitle(models, "beta"), "Spleen · v2");
+  assert.equal(modelTitle(models, "base"), "VISTA3D");
+  assert.notEqual(modelTitle(models, "archived1"), modelTitle(models, "older"));
 });

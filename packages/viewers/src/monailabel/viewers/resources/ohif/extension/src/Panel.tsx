@@ -64,6 +64,7 @@ export default function Panel({ servicesManager }) {
   const [selected, setSelected] = usePanelState(session, "selected", "");
   const [busy, setBusy] = usePanelState(session, "busy", false);
   const [jobStatus, setJobStatus] = usePanelState(session, "jobStatus", "");
+  const [draft] = usePanelState(session, "draft", null);
   const [ready] = usePanelState(session, "ready", false);
   const [loadError] = usePanelState(session, "loadError", "");
   const [loadingText] = usePanelState(session, "loadingText", "Opening image…");
@@ -139,6 +140,16 @@ export default function Panel({ servicesManager }) {
     messagesEnd.current?.scrollIntoView({ block: "nearest" });
   }, [messages]);
   const state = session.state;
+  const project = state.current?.project;
+  const guidance = [
+    project?.instructions,
+    ...(project?.labels || []).map(({ id, name }) => {
+      const note = project.structure_guide?.[id];
+      return note && `${name}\n${note}`;
+    }),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   const log = (text) => {
     setMessages((items) => [...items, text]);
     if (spokenReplies.current && !text.startsWith("You: "))
@@ -508,6 +519,7 @@ export default function Panel({ servicesManager }) {
       annotation_id: annotation.id,
     };
     s.proposal = null;
+    await s.recovery?.submitted(annotation, mask);
     log(
       "Revision " +
         annotation.revision +
@@ -552,6 +564,7 @@ export default function Panel({ servicesManager }) {
         annotation_id: annotation.id,
       };
       s.proposal = null;
+      await s.recovery?.submitted(annotation, mask);
       hasLocalEdits = s.transfer
         .read()
         .some((value, index) => value !== mask[index]);
@@ -594,6 +607,12 @@ export default function Panel({ servicesManager }) {
           Workspace ↗
         </a>
       </div>
+      {guidance && (
+        <details className="monailabel-guide">
+          <summary>Annotation guide</summary>
+          <div>{guidance}</div>
+        </details>
+      )}
       <select
         aria-label="Annotation model"
         value={selected}
@@ -818,6 +837,20 @@ export default function Panel({ servicesManager }) {
             </div>
           </div>
         </section>
+      )}
+      {draft?.message && (
+        <div role="status" className="monailabel-loading">
+          {draft.message}
+          {draft.recoverable && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => state.current.recovery.restore()}
+            >
+              Restore draft
+            </button>
+          )}
+        </div>
       )}
       {!ready && (
         <div

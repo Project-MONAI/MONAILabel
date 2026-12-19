@@ -2,7 +2,17 @@
 
 The coordinator interprets prompts and calls typed workspace tools. Configure annotation models separately under **Models**.
 
+[Project agent prompts](agents.md#open-a-preview-from-chat) open a preview in the workspace. For saved review decisions the assistant returns a proposal. Check the exact revisions and confirm in **Reviews** to apply it.
+
 Assistant replies display Markdown tables, lists and code. Drag the assistant's left edge to resize it; the browser remembers the width. A focused divider also accepts arrow keys. Ask for a model's default training parameters to inspect its recipe settings.
+
+Exact setup commands such as **Create a project**, **Import files** and **Configure a model** open the corresponding forms without a model call. You can edit the details before saving. Chat creates a project directly only when the proposed name appears in the current request.
+
+In a viewer, **Undo**, **Redo** and **Save my draft** use native actions when available. For submissions use **Submit for review**. To clear a mask, name the target and scope, such as **Clear spleen on this slice** or **Clear all annotations in the selected region**. For a single review, say **Accept** or **Request changes**. The server checks these English commands against the current message. Use viewer controls for other languages or complex edits.
+
+Choose a default model separately from the request to annotate. Use **Models** to change a project default.
+
+To remove an unused evaluation set, say **Delete evaluation set** followed by its exact name. Sets with published references can be archived. Existing cases remain reserved for evaluation.
 
 ## Setup
 
@@ -13,6 +23,8 @@ uv run monailabel --assistant local --assistant-variant lightning
 ```
 
 Use `--assistant-variant 4b` or `9b` for experimental smaller models. The workspace footer reports readiness and enables chat after a small tool-calling check succeeds; first startup can take several minutes. The check does not execute workspace actions. Weights are cached under `workspace/.cache/coordinator/`.
+
+Nano 4B selects the initial workflow without reasoning by default, reserving its output budget for the required tool response. Subsequent action steps retain reasoning. An explicit thinking setting overrides this default; `--no-assistant-thinking` disables reasoning throughout the conversation.
 
 | Setting | Use |
 | --- | --- |
@@ -43,7 +55,7 @@ Built-in key variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GEMINI_API
 
 With only `OPENAI_API_KEY`, GPT Astra runs the assistant and the predefined Astra annotation model connects directly to OpenAI. No NVIDIA API key or local Nemotron service is needed. OpenAI assistants use the [Responses API](https://developers.openai.com/api/docs/guides/function-calling). Hosted assistants must pass a tool-calling check before chat becomes ready; account credit, quota or authentication errors keep chat disabled and show the cause.
 
-For GPT Astra through the NVIDIA gateway, use `NV_INFERENCE_API_KEY` and its Responses endpoint:
+For GPT Astra through the NVIDIA gateway, use the key from [NVIDIA Inference Hub](https://inference.nvidia.com/) in `NV_INFERENCE_API_KEY` and select the Responses endpoint.
 
 ```bash
 uv run monailabel --assistant openai \
@@ -63,7 +75,7 @@ The key must have access to that gateway model. This uses NVIDIA gateway billing
 | `server/assistant_tools/` | Typed actions |
 | `server/assistants.py` | Conversations, history and execution |
 
-Services enforce permissions, geometry and revisions. Request receipts prevent duplicate execution. Jobs remain pending until completion; output-limit responses execute no tool. Logs omit prompt content and credentials.
+Services enforce permissions, geometry and revisions. Request receipts prevent duplicate execution. Jobs remain pending until completion. Output-limit responses execute no tool. Logs omit prompt content and credentials.
 
 Workflow [skills](../packages/server/src/monailabel/server/resources/assistant/skills) are bundled with the server. To add one, copy an existing `SKILL.md`, use a `monailabel-` name, declare registered `allowed-tools`, and set `metadata.monailabel-context` to `workspace`, `project`, `project-workspace` or `viewer`. Use `project-workspace` for actions that must stay in the main web workspace, such as annotation batches. Optional `metadata.monailabel-collections` exposes read-only collections. Restart and run [checks](testing.md) after editing.
 

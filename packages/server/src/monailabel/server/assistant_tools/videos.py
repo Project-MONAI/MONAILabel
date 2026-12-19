@@ -38,7 +38,14 @@ from monailabel.core.video import (
 from monailabel.server.labels import resolve_labels
 from monailabel.server.video.models import VideoEditor
 
-from .base import Empty, ToolContext, ToolRegistry
+from .base import (
+    Empty,
+    ToolContext,
+    ToolRegistry,
+    require_clear,
+    require_review,
+    require_submission,
+)
 
 
 class TrackVideo(Contract):
@@ -151,7 +158,7 @@ def register(registry: ToolRegistry) -> None:
     registry.add(
         "find_and_track_video_tool",
         "Locate one tool on the current CVAT source frame with the explicitly named or selected "
-        "annotation model, or automatic default (GPT-6 Astra), then track with SAM 2.1. "
+        "annotation model, or automatic default (GPT Astra), then track with SAM 2.1. "
         "Use output=box for locate/bounding box, "
         "output=polygon for segment/outline. scope=current_frame annotates just the current frame; "
         "scope=frames uses frame_count including the current frame; scope=whole_video starts at "
@@ -252,6 +259,13 @@ def clear(ctx: ToolContext, args: ClearVideo) -> AssistantReply:
     )
     if stop > video.frames:
         raise DomainError("Choose a frame range within the clip.")
+    require_clear(
+        ctx.message,
+        args.targets,
+        args.scope,
+        selected_track=args.selected_track,
+        frame_count=args.frame_count,
+    )
     return AssistantReply(
         assistant="viewer",
         message="Clearing the requested annotations in your CVAT draft.",
@@ -288,6 +302,7 @@ def submit(ctx: ToolContext, args: SubmitVideo) -> AssistantReply:
     ctx.service.auth.require(
         ctx.user, video.project_id, "review" if editor.mode == "review" else "annotate"
     )
+    require_submission(ctx.message)
     annotation = ctx.service.video_editors.submit(video.id, args.editor_id, ctx.user)
     return AssistantReply(
         assistant="annotation",
@@ -298,6 +313,7 @@ def submit(ctx: ToolContext, args: SubmitVideo) -> AssistantReply:
 
 def decide(ctx: ToolContext, args: DecideVideo) -> AssistantReply:
     video = asset(ctx, args.video_id)
+    require_review(ctx.message, args.verdict)
     decision = ctx.service.videos.decide(
         video.id,
         args.base_revision,

@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-/* Native CVAT adapter, pinned and browser-tested with CVAT 2.76. */
+/* Native CVAT adapter for the managed viewer. */
 (() => {
   Object.defineProperty(window, "cvat", {
     configurable: true,
@@ -79,12 +79,18 @@ limitations under the License.
               true,
             ),
           );
-        let hints;
+        let hints, loadingHints;
         window.monaiVideo = {
           async configureHints(options, onChange, onStop) {
             if (!hints) {
-              const { createHints } = await import("/static/cvat-hints.js");
-              hints = createHints(() => state().canvas.instance);
+              loadingHints ??= import("/static/cvat-hints.js").then(
+                ({ createHints }) => createHints(() => state().canvas.instance),
+              );
+              try {
+                hints = await loadingHints;
+              } finally {
+                loadingHints = null;
+              }
             }
             hints.configure(options, onChange, onStop);
           },

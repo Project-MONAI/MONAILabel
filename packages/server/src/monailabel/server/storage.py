@@ -116,7 +116,9 @@ class Session:
 class Store:
     def __init__(self, path: Path):
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not path.exists():
+            path.touch(mode=0o600, exist_ok=False)
         with self.transaction() as session:
             session.connection.executescript(
                 "CREATE TABLE IF NOT EXISTS records ("
@@ -127,6 +129,9 @@ class Store:
                 "kind TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(kind,id));"
                 "CREATE TABLE IF NOT EXISTS project_changes ("
                 "project_id TEXT PRIMARY KEY,version INTEGER NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS draft_content (id TEXT PRIMARY KEY,mask BLOB NOT NULL);"
+                "CREATE TRIGGER IF NOT EXISTS remove_draft_content AFTER DELETE ON records "
+                "WHEN OLD.kind='MaskDraft' BEGIN DELETE FROM draft_content WHERE id=OLD.id; END;"
                 "PRAGMA user_version=3;"
             )
             # Track committed writes from every service, including bulk deletion SQL.

@@ -24,6 +24,12 @@ from monailabel.server.learning_data.arrays import SampleArrays
 from monailabel.server.storage import Artifacts, Store
 
 
+def current_reference(store: Store, unit: ReviewUnit, revision: int) -> UnitAnnotation:
+    if unit.revision != revision or not unit.annotation_id:
+        raise Conflict("This review item changed. Reopen its current revision.")
+    return store.get(UnitAnnotation, unit.annotation_id)
+
+
 def render(
     store: Store,
     artifacts: Artifacts,
@@ -32,9 +38,7 @@ def render(
     frame: int | None,
     overlay: bool,
 ) -> bytes:
-    if unit.revision != revision or not unit.annotation_id:
-        raise Conflict("This review item changed. Reopen its current revision.")
-    annotation = store.get(UnitAnnotation, unit.annotation_id)
+    annotation = current_reference(store, unit, revision)
     project = store.get(Project, unit.project_id)
     video_frame = None
     region = None

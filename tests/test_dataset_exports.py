@@ -22,13 +22,17 @@ import test_image_regions
 import test_videos
 from PIL import Image
 
+from monailabel.client.verify import verify_export
+
 region_setup = test_image_regions.region_setup
 clip = test_videos.clip
 video = test_videos.video
 
 
 @pytest.mark.parametrize("mode, revisions", [("latest", [2]), ("all", [1, 2])])
-def test_dataset_export_preserves_geometry_versions_and_manifest(http, client, mode, revisions):
+def test_dataset_export_preserves_geometry_versions_and_manifest(
+    http, client, mode, revisions, tmp_path
+):
     project = client.post(
         "/api/projects",
         {
@@ -77,6 +81,10 @@ def test_dataset_export_preserves_geometry_versions_and_manifest(http, client, m
     )
     download = http.get(f"/api/jobs/{job['id']}/export")
     assert download.status_code == 200 and download.headers["content-type"] == "application/zip"
+    path = tmp_path / "export.zip"
+    path.write_bytes(download.content)
+    assert verify_export(path, result["sha256"])["valid"]
+    assert verify_export(path, "0" * 64)["issues"] == {"archive_checksum_mismatch": 1}
     with ZipFile(io.BytesIO(download.content)) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert manifest["classes"] == project["labels"]
@@ -114,7 +122,7 @@ def exported(http, client, project_id, asset_id, mode="latest"):
     return archive, json.loads(archive.read("manifest.json"))
 
 
-def test_export_region_retains_review_coverage(http, client, region_setup):
+def test_export_region_retains_review_coverage(http, client, region_setup, tmp_path):
     project, asset, _, _ = region_setup
     region = {"x": 1, "y": 2, "width": 4, "height": 3}
     draft = np.ones((12, 16), dtype=np.uint8)
@@ -127,6 +135,21 @@ def test_export_region_retains_review_coverage(http, client, region_setup):
         f"/api/review-units/{unit['id']}/decision",
         {"base_revision": unit["revision"], "verdict": "accepted"},
     )
+    prefix = f"/api/projects/{project['id']}"
+    preview = client.get(prefix + "/release")
+    assert preview["scoped_samples"] == 1
+    job = client.post(
+        prefix + "/exports",
+        {"asset_ids": [asset["id"]], "release_fingerprint": preview["fingerprint"]},
+    )
+    result = client.wait(job["id"])
+    path = tmp_path / "regions.zip"
+    path.write_bytes(http.get(f"/api/jobs/{job['id']}/export").content)
+    report = verify_export(path, result["sha256"])
+    assert report["valid"] and report["reviewed_release"]
+    with ZipFile(path) as reviewed:
+        selected = json.loads(reviewed.read("manifest.json"))["assets"][0]
+        assert not selected["annotations"] and len(selected["review_units"]) == 1
     archive, manifest = exported(http, client, project["id"], asset["id"])
     with archive:
         sample = manifest["assets"][0]
@@ -143,7 +166,9 @@ def test_export_region_retains_review_coverage(http, client, region_setup):
         assert np.all(submitted[2:5, 1:5] == 1)
 
 
-def test_export_video_retains_source_frames_tracks_and_versions(http, client, video, clip):
+def test_export_video_retains_source_frames_tracks_and_versions(
+    http, client, video, clip, tmp_path
+):
     documents = []
     for revision in range(2):
         document = {
@@ -167,6 +192,9 @@ def test_export_video_retains_source_frames_tracks_and_versions(http, client, vi
         archive, manifest = exported(http, client, video["project_id"], video["id"], mode)
         with archive:
             sample = manifest["assets"][0]
+            path = tmp_path / "video.zip"
+            path.write_bytes(archive.fp.getvalue())
+            assert verify_export(path)["valid"]
             assert archive.read(sample["image"]) == clip
             assert sample["group_id"] == "procedure-1"
             assert sample["video_metadata"]
@@ -180,3 +208,26 @@ def test_export_video_retains_source_frames_tracks_and_versions(http, client, vi
             for reference in sample["review_units"]:
                 assert reference["scope"] == {"kind": "frames", "start": 1, "stop": 3}
                 assert json.loads(archive.read(reference["file"]))["tracks"]
+
+
+def test_verifier_reports_damaged_data_without_disclosing_identifiers(
+    http, client, seeded, tmp_path
+):
+    info, assets = seeded
+    archive, manifest = exported(http, client, info["project_id"], assets[0]["id"])
+    output = tmp_path / "damaged.zip"
+    with archive:
+        source = manifest["assets"][0]["image"]
+        with ZipFile(output, "w") as destination:
+            for name in archive.namelist():
+                data = archive.read(name)
+                if name == source:
+                    data = bytes([data[0] ^ 1]) + data[1:]
+                destination.writestr(name, data)
+    report = verify_export(output)
+    assert report["issues"] == {"checksum_mismatch": 1}
+    assert assets[0]["name"] not in json.dumps(report)
+    with ZipFile(output, "a") as destination:
+        destination.writestr("../unexpected.txt", b"extra")
+    assert verify_export(output)["issues"] == {"file_inventory_mismatch": 1}
+    assert not (tmp_path.parent / "unexpected.txt").exists()

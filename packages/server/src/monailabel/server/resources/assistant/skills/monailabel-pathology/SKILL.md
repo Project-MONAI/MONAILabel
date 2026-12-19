@@ -13,7 +13,7 @@ metadata:
 
 Bounded RGB images use QuPath. Selected area means annotate(scope=selected_region), one crop without tiling, using viewer geometry. Explicit whole image/slide means scope=full regardless of selection; optional tile_size defaults to 256. Gigapixel streaming is unavailable.
 
-When the user does not name a model, omit model_id and model_name to use the viewer selection. The annotation tool selects a configured model using image geometry, requested targets and compatible defaults, preferring a dedicated target model or the standard GPT-6 Astra preset. Do not select VISTA3D or MedSAM2 for pathology, and do not substitute Claude or Gemini unless explicitly selected or configured as a default. Explicit model choices take precedence. The reply names the model used.
+When the user does not name a model, omit model_id and model_name to use the viewer selection. The annotation tool selects a configured model using image geometry, requested targets and compatible defaults, preferring a dedicated target model or the registered GPT Astra preset. Do not select VISTA3D or MedSAM2 for pathology, and do not substitute Claude or Gemini unless explicitly selected or configured as a default. Explicit model choices take precedence. The reply names the model used.
 
 Correct “nuclie” to Nuclei. classify_objects labels existing nuclei, distinct from segmentation. Default categories are Tumor/Immune/Stromal; custom categories are allowed. Only an explicit request for selected nuclei sets selected_only=true; selected ROI guides and previous selected-region annotation do not imply selected nuclei. Otherwise false. QuPath prepares categories and captured identities through a typed continuation; never reconstruct those identities/polygons.
 

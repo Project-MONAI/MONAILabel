@@ -13,8 +13,10 @@ import httpx
 import pytest
 from chat_fixture import ScriptedChat
 from fastapi.testclient import TestClient
+from model_fixture import gaussian_checkpoint
 
 from monailabel.client.client import Client
+from monailabel.core.models import ModelRecord, Project
 from monailabel.providers.catalog import discovery
 from monailabel.providers.catalog.presets import HOSTED_PRESETS, resolve_presets
 from monailabel.server.app import create_app
@@ -34,13 +36,22 @@ def catalog_http(monkeypatch):
 
 
 @pytest.fixture
-def hosted_presets(http, catalog_http, monkeypatch):
+def preset_ids():
+    return {
+        "nvidia-astra": "gpt-6-astra",
+        "claude-fable": "claude-fable-5-2",
+        "gemini-flash": "gemini-3.8-flash",
+    }
+
+
+@pytest.fixture
+def hosted_presets(http, catalog_http, monkeypatch, preset_ids):
     monkeypatch.setenv("NV_INFERENCE_API_KEY", "test-key-never-sent")
     catalog_http(
         lambda request: httpx.Response(
             200,
             json={
-                "data": [{"id": ("gateway/provider/" + s.direct_model)} for s in HOSTED_PRESETS],
+                "data": [{"id": ("gateway/provider/" + preset_ids[s.key])} for s in HOSTED_PRESETS],
             },
         )
     )
@@ -104,7 +115,29 @@ def client(http):
 
 
 @pytest.fixture
-def seeded(client):
+def install_test_model():
+    """Supply a deterministic CPU checkpoint only in disposable test projects."""
+
+    def install(service, project_id, *, channels=1):
+        model = ModelRecord(
+            project_id=project_id,
+            name="Test segmenter",
+            provider="pixel-gaussian",
+            label_ids=[0, 1, 2],
+            state_key=gaussian_checkpoint(service, (0.1, 0.5, 0.9), channels=channels),
+        )
+        with service.store.transaction() as session:
+            session.insert(model)
+            project = session.get(Project, project_id)
+            session.update(project.model_copy(update={"defaults": {1: model.id, 2: model.id}}))
+        return model.id
+
+    return install
+
+
+@pytest.fixture
+def seeded(client, http, install_test_model):
     setup = client.post("/api/demo")
+    setup["baseline_id"] = install_test_model(http.app.state.services, setup["project_id"])
     assets = client.get(f"/api/projects/{setup['project_id']}/assets")
     return setup, assets

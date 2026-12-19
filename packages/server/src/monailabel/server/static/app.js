@@ -16,7 +16,7 @@ import {
   bindTrainingSamples,
   trainingSampleRequest,
 } from "./training-samples.js";
-import { importFiles } from "./dataset-import.js";
+import { importFiles, showDatasets } from "./dataset-import.js";
 import { randomId } from "./random-id.js";
 import { videoAction } from "./videos.js";
 import {
@@ -29,7 +29,7 @@ import { trainingResults } from "./training-results.js";
 import { chatContent } from "./chat-content.js";
 import { bindAssistantResize } from "./assistant-resize.js";
 ("use strict");
-import { actionLabel, submitLabel, staticIcons } from "./icons.js";
+import { icon, actionLabel, submitLabel, staticIcons } from "./icons.js";
 import { evaluationSetAction } from "./evaluation-sets.js";
 import {
   trainingEvaluation,
@@ -37,9 +37,14 @@ import {
   showModelSplit,
 } from "./training-evaluation.js";
 import { reviewAction } from "./review-controls.js";
-import { reviewItems, reviewStatus } from "./review-items.js";
+import {
+  pendingReviews,
+  reviewIndex,
+  reviewItems,
+  reviewStatus,
+} from "./review-items.js";
 import { inspectReview } from "./review-inspection.js";
-import { learningAction } from "./learning-controls.js";
+import { bindEvaluation, learningAction } from "./learning-controls.js";
 import { voiceInput } from "./voice-input.js";
 import {
   trainingSettings,
@@ -50,8 +55,19 @@ import { modelAction } from "./model-actions.js";
 import { setupModel } from "./model-setup.js";
 import { importHostedModel } from "./model-import.js";
 import { deleteProject, deleteFiles } from "./deletion.js";
-import { escapeHTML, badge, button, jobName } from "./ui.js";
-import { exportDataset, exportProgress } from "./dataset-export.js";
+import {
+  annotationGuide,
+  escapeHTML,
+  badge,
+  button,
+  jobName,
+  agentOutcome,
+} from "./ui.js";
+import {
+  exportDataset,
+  exportProgress,
+  reviewedExport,
+} from "./dataset-export.js";
 import {
   datasets,
   samples,
@@ -70,6 +86,9 @@ import { showModelTargets } from "./model-targets.js";
 import { structurePicker } from "./structure-picker.js";
 import { importDatasetTemplate } from "./dataset-templates.js";
 import { openDicomImport } from "./dicom-import.js";
+import { bindReadiness } from "./readiness.js";
+import { dashboard, myWork, workAction } from "./work.js";
+import { agentAction, agentResults, generatedMasks } from "./agents.js";
 import { pageFromURL, pageURL } from "./navigation.js";
 // A small server-backed console: no build step, UI framework, or client-side secrets.
 const $ = (selector) => document.querySelector(selector);
@@ -88,7 +107,12 @@ const voice = voiceInput(
   $("#voice-status"),
   $("#read-replies"),
 );
+
 const state = {
+  assignments: [],
+  drafts: [],
+  pairs: [],
+  pins: [],
   user: null,
   projects: [],
   project: null,
@@ -100,14 +124,15 @@ const state = {
   learners: [],
   recipes: [],
   jobs: [],
-  decisions: [],
-  reviewUnits: [],
+  ...reviewIndex(),
   evaluations: [],
   evaluationSets: [],
   evaluationVersions: [],
   selectedReviews: new Set(),
+  selectedMasks: new Set(),
   credentials: [],
   roles: [],
+  cancellableAnnotationJobs: [],
   page: pageFromURL(new URL(location.href)),
   context: {},
   setup: false,
@@ -125,6 +150,7 @@ const state = {
 };
 const titles = {
   overview: "Overview",
+  work: "My Work",
   datasets: "Datasets",
   models: "Models",
   review: "Reviews",
@@ -135,26 +161,63 @@ let replaceNavigation = true;
 const canManage = () => state.roles.includes("manager");
 const selectedAsset = () =>
   state.assets.find((a) => a.id === state.context.asset_id);
-const latestDecision = (a) =>
-  state.decisions.filter((d) => d.annotation_id === a.annotation_id).at(-1);
+const latestDecision = (a) => state.decisionsByAnnotation.get(a.annotation_id);
 const statusOf = (a) => reviewStatus(state, a, latestDecision);
 
-async function api(path, method = "GET", body) {
+async function api(path, method = "GET", body, headers = {}) {
+  const binary = body instanceof Blob;
+  const user = state.user?.id;
+  const options = {
+    method,
+    headers: {
+      ...(user ? { "X-Workspace-User": user } : {}),
+      ...(body
+        ? {
+            "Content-Type": binary
+              ? "application/octet-stream"
+              : "application/json",
+          }
+        : {}),
+      ...headers,
+    },
+    body: binary ? body : body ? JSON.stringify(body) : undefined,
+  };
   let response;
-  try {
-    response = await fetch(`/api${path}`, {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new Error(
-      "Cannot reach the server. Check your connection and retry.",
-    );
+  for (let attempt = 0; ; attempt++) {
+    try {
+      response = await fetch(`/api${path}`, options);
+      break;
+    } catch {
+      // A connection can reset during a project refresh. Never replay a write.
+      if (method === "GET" && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (state.user?.id === user) continue;
+      }
+      throw new Error(
+        "Cannot reach the server. Check your connection and retry.",
+      );
+    }
   }
+  if (
+    response.ok &&
+    response.headers.get("Content-Type")?.startsWith("application/octet-stream")
+  )
+    return response.blob();
   const result = await response.json();
   if (!response.ok) {
-    if (response.status === 401) showAuth();
+    if (
+      state.user &&
+      (response.status === 401 ||
+        ([403, 404].includes(response.status) &&
+          path === `/projects/${state.project?.id}/changes`))
+    ) {
+      // Discard dialogs, chat and in-flight requests from the old session.
+      // Viewer tabs own their drafts and are independent of this page.
+      $("#dialog").close();
+      $("#workspace").classList.add("hidden");
+      sessionStorage.removeItem("project");
+      location.replace("/");
+    }
     throw new Error(
       typeof result.detail === "string"
         ? result.detail
@@ -187,16 +250,43 @@ function showAuth() {
   state.user = null;
   $("#workspace").classList.add("hidden");
   $("#auth").classList.remove("hidden");
-  $("#auth-title").textContent = state.setup
-    ? "Your workspace starts here."
-    : "Welcome back.";
+  document.title = state.setup
+    ? "Server setup · MONAI Label"
+    : "Sign in · MONAI Label";
+  $("#auth-title").textContent = state.setup ? "Set up MONAI Label" : "Sign in";
   $("#auth-note").textContent = state.setup
-    ? "Create the administrator account for this server. Use at least 12 characters for your password."
-    : "Sign in to your annotation workspace.";
-  $("#login-button").textContent = state.setup ? "Create workspace" : "Sign in";
+    ? "This server has no accounts yet. If you already have one, check that you opened the right server."
+    : "Use your account on this server to access your annotation workspace.";
+  $("#login-button").textContent = state.setup
+    ? "Create administrator account"
+    : "Sign in";
+  $("#password-hint").classList.toggle("hidden", !state.setup);
+  $("#password").autocomplete = state.setup
+    ? "new-password"
+    : "current-password";
+  $("#password").minLength = state.setup ? 12 : 0;
+  setPasswordVisible(false);
 }
+function setPasswordVisible(visible) {
+  const toggle = $("#reveal-password");
+  $("#password").type = visible ? "text" : "password";
+  toggle.title = visible ? "Hide password" : "Show password";
+  toggle.setAttribute("aria-label", toggle.title);
+  toggle.innerHTML = icon(visible ? "conceal" : "vision");
+}
+$("#reveal-password").addEventListener("click", () =>
+  setPasswordVisible($("#password").type === "password"),
+);
 async function start() {
-  state.setup = (await api("/auth/status")).setup_required;
+  try {
+    state.setup = (await api("/auth/status")).setup_required;
+  } catch {
+    $("#connection").classList.remove("hidden");
+    $("#connection p").textContent =
+      "Could not connect to MONAI Label. Check the server address and your connection.";
+    return;
+  }
+  $("#connection").classList.add("hidden");
   if (state.setup) return showAuth();
   try {
     state.user = await api("/auth/me");
@@ -206,6 +296,8 @@ async function start() {
   $("#auth").classList.add("hidden");
   $("#workspace").classList.remove("hidden");
   $("#identity").textContent = state.user.username;
+  $("#account-initial").textContent =
+    Array.from(state.user.username)[0]?.toUpperCase() || "";
   $("#identity").title = state.user.username;
   $("#account-role").textContent = state.user.is_admin ? "Administrator" : "";
   $("#account-role").classList.toggle("hidden", !state.user.is_admin);
@@ -213,13 +305,13 @@ async function start() {
   await loadProjects(
     destination.get("project") || sessionStorage.getItem("project"),
   );
-  if (["datasets", "review"].includes(destination.get("page")))
+  if (["datasets", "review", "work"].includes(destination.get("page")))
     await returnToWorkList(destination.get("project"), destination.get("page"));
 }
 async function returnToWorkList(projectId, page) {
   if ($("#dialog").open)
     throw new Error("An unfinished form is open in this workspace.");
-  if (!state.user || !["datasets", "review"].includes(page))
+  if (!state.user || !["datasets", "review", "work"].includes(page))
     throw new Error("Sign in to return to your project.");
   if (state.project?.id !== projectId) await loadProjects(projectId);
   if (state.project?.id !== projectId)
@@ -227,14 +319,18 @@ async function returnToWorkList(projectId, page) {
   state.page = page;
   state.reviewFilter = "pending";
   state.datasetFilter = "shared";
-  state.searches[page] = "";
-  state.pages[page] = 1;
+  if (page !== "work") {
+    state.searches[page] = "";
+    state.pages[page] = 1;
+  }
   delete state.context.asset_id;
   await refresh();
   notice(
-    page === "review"
-      ? "Review saved. Choose the next pending case."
-      : "Annotation submitted for review. Choose your next sample.",
+    page === "work"
+      ? "My Work is up to date."
+      : page === "review"
+        ? "Review saved. Choose the next pending case."
+        : "Annotation submitted for review. Choose your next sample.",
   );
 }
 if (viewerReturns)
@@ -276,6 +372,7 @@ async function selectProject(id) {
   state.changeVersion = null;
   state.context = {};
   state.selectedFiles.clear();
+  state.selectedMasks.clear();
   state.pages = { datasets: 1, review: 1, activity: 1 };
   state.searches = { datasets: "", review: "", activity: "" };
   state.evaluations = [];
@@ -292,9 +389,14 @@ async function selectProject(id) {
   state.learners = [];
   state.recipes = [];
   state.jobs = [];
-  state.decisions = [];
+  Object.assign(state, reviewIndex());
   state.credentials = [];
   state.roles = [];
+  state.cancellableAnnotationJobs = [];
+  state.assignments = [];
+  state.drafts = [];
+  state.pairs = [];
+  state.pins = [];
   $("#project-select").value = state.project?.id ?? "";
   sessionStorage.setItem("project", state.project?.id ?? "");
   await refresh();
@@ -302,7 +404,40 @@ async function selectProject(id) {
 function assistantAvailable() {
   return state.coordinator?.state === "ready";
 }
+function renderSuggestions() {
+  const list = $(".welcome-message .suggestions");
+  if (!list) return;
+  const mode = !state.project
+    ? "workspace"
+    : canManage()
+      ? "manager"
+      : "member";
+  if (list.dataset.mode === mode) return;
+  list.dataset.mode = mode;
+  const prompts =
+    mode === "workspace"
+      ? ["Create a project", "List projects", "How do I get started?"]
+      : [
+          "List models",
+          "Show annotation progress",
+          mode === "manager"
+            ? "Import a dataset"
+            : "How do I review an annotation?",
+        ];
+  list.replaceChildren(
+    ...prompts.map((prompt) => {
+      const suggestion = document.createElement("button");
+      suggestion.dataset.prompt = suggestion.textContent = prompt;
+      return suggestion;
+    }),
+  );
+  updateSendButton();
+}
 function updateSendButton() {
+  $("#assistant-working").classList.toggle("hidden", !state.chatBusy);
+  for (const suggestion of document.querySelectorAll(".suggestions button")) {
+    suggestion.disabled = state.chatBusy || !assistantAvailable();
+  }
   $('#chat-form [type="submit"]').disabled =
     state.chatBusy || !assistantAvailable();
 }
@@ -312,6 +447,7 @@ async function refreshAssistant() {
   $(".chat-footnote").textContent = assistantAvailable()
     ? `Assistant ${coordinator.state}`
     : coordinator.message;
+  $(".chat-footnote").classList.toggle("ready", assistantAvailable());
   $(".chat-footnote").title = `${coordinator.model} · ${coordinator.message}`;
   updateSendButton();
 }
@@ -338,6 +474,10 @@ async function refresh({ automatic = false } = {}) {
       videos,
       videoCapabilities,
       reviewUnits,
+      assignments,
+      drafts,
+      pairs,
+      pins,
     ] = await Promise.all([
       api(prefix),
       api(`${prefix}/assets`),
@@ -355,13 +495,24 @@ async function refresh({ automatic = false } = {}) {
       api(`${prefix}/videos`),
       api(`${prefix}/video-capabilities`),
       api(`${prefix}/review-units`),
+      api(`${prefix}/assignments`),
+      api(`${prefix}/drafts`),
+      api(`${prefix}/pairs`),
+      api(`${prefix}/pins`),
     ]);
-    const [credentials, members] = permissions.roles.includes("manager")
+    const [credentials, members, agents] = permissions.roles.includes("manager")
       ? await Promise.all([
           api(`${prefix}/credentials`),
           api(`${prefix}/members`),
+          api(`${prefix}/agents`),
         ])
-      : [[], []];
+      : [
+          [],
+          [],
+          permissions.roles.includes("annotator")
+            ? await api(`${prefix}/agents`)
+            : null,
+        ];
     if (state.project?.id !== project.id) return;
     if (automatic && workspaceEditing()) return;
     if (state.changeVersion !== null && state.changeVersion > change.version)
@@ -378,10 +529,12 @@ async function refresh({ automatic = false } = {}) {
       assets,
       models,
       jobs,
-      decisions,
+      ...reviewIndex(reviewUnits, decisions),
       credentials,
       members,
+      agents,
       roles: permissions.roles,
+      cancellableAnnotationJobs: permissions.cancellable_annotation_jobs,
       changeVersion: change.version,
       evaluations,
       evaluationSets,
@@ -392,7 +545,10 @@ async function refresh({ automatic = false } = {}) {
       dicomSeries,
       videos,
       videoCapabilities,
-      reviewUnits,
+      assignments,
+      drafts,
+      pairs,
+      pins,
     });
   }
   render();
@@ -413,41 +569,102 @@ function render() {
   state.selectedFiles = new Set(
     [...state.selectedFiles].filter((id) => existing.has(id)),
   );
-  state.selectedReviews = new Set(
-    [...state.selectedReviews].filter((id) =>
-      reviewItems(state).some((a) => a.annotation_id === id),
-    ),
-  );
+  if (state.selectedMasks.size) {
+    const eligible = new Set(
+      generatedMasks(state)
+        .filter((m) => !m.edited)
+        .map((m) => m.check.proposal_id),
+    );
+    for (const id of state.selectedMasks)
+      if (!eligible.has(id)) state.selectedMasks.delete(id);
+  }
+  if (state.selectedReviews.size) {
+    const submitted = new Set(reviewItems(state).map((a) => a.annotation_id));
+    for (const id of state.selectedReviews)
+      if (!submitted.has(id)) state.selectedReviews.delete(id);
+  }
   for (const id of ["edit-project", "delete-project"])
     $(`#${id}`).classList.toggle("hidden", !state.project || !canManage());
   $("#page-title").textContent = titles[state.page];
-  $("#breadcrumb").textContent = state.project?.name ?? "YOUR WORKSPACE";
+  $("#breadcrumb").textContent = state.project?.is_demo
+    ? `Synthetic demo · ${state.project.name}`
+    : (state.project?.name ?? "Workspace");
+  renderSuggestions();
   $("#chat-context").textContent = state.project
     ? `${state.project.name}${selectedAsset() ? ` / ${selectedAsset().name}` : ""}`
     : "No project selected";
+  $("#chat-context").title = $("#chat-context").textContent;
   $("#asset-count").textContent =
     state.assets.length + state.videos.length || "";
-  $("#review-count").textContent =
-    [...state.assets, ...state.videos].filter((a) => statusOf(a) === "pending")
-      .length || "";
-  document
-    .querySelectorAll("nav button")
-    .forEach((b) =>
-      b.classList.toggle("active", b.dataset.page === state.page),
-    );
+  const pending = pendingReviews(state, statusOf);
+  $("#review-count").textContent = pending.length || "";
+  document.querySelectorAll("nav button").forEach((b) => {
+    const active = b.dataset.page === state.page;
+    b.classList.toggle("active", active);
+    if (active) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  });
   const pages = {
-    overview,
+    overview: () => dashboard(state, statusOf),
+    work: () => myWork(state, statusOf, pending),
     datasets: () => datasets(state, canManage(), statusOf),
     models: () => modelLibrary(state, canManage, latestDecision),
-    review: () => reviewQueue(state, statusOf, latestDecision),
-    activity: () =>
-      activity(state, canManage() || state.roles.includes("annotator")),
+    review: () =>
+      annotationGuide(state.project) +
+      reviewQueue(state, statusOf, latestDecision),
+    activity: () => activity(state),
     team: () => team(state, canManage()),
   };
+  const openDetails = [".case-assignments", ".ranking-guide"].filter(
+    (selector) => $(selector)?.open,
+  );
+  const focused = document.activeElement;
+  const keepFocus =
+    $("#content").contains(focused) &&
+    focused.matches("select,input[type=checkbox],[data-action=model-tab]");
   $("#content").innerHTML =
     !state.project && state.page !== "overview"
       ? requireProject()
       : pages[state.page]();
+  const comparison = $("#content [data-comparison-check]");
+  if (comparison) bindEvaluation(comparison, state, api);
+  for (const selector of openDetails) $(selector)?.setAttribute("open", "");
+  if (keepFocus) {
+    const controls = $("#content").querySelectorAll(
+      "select,input[type=checkbox],[data-action=model-tab]",
+    );
+    const match = [...controls].find((el) =>
+      focused.id
+        ? focused.id === el.id
+        : Object.keys(focused.dataset).length &&
+          Object.keys(focused.dataset).every(
+            (key) => el.dataset[key] === focused.dataset[key],
+          ),
+    );
+    match?.focus({ preventScroll: true });
+  }
+  // Preserve column context when narrow lists stack into cards.
+  for (const table of document.querySelectorAll("#content .compact-table")) {
+    const headings = [...table.querySelectorAll("thead th")].map((h) =>
+      h.textContent.trim(),
+    );
+    for (const row of table.tBodies[0]?.rows || []) {
+      for (const cell of row.cells) {
+        const heading = headings[cell.cellIndex];
+        if (
+          heading &&
+          !cell.querySelector("button, .badge, .row-actions") &&
+          cell.cellIndex > 0 &&
+          !cell.matches(".sample-cell")
+        )
+          cell.dataset.label = heading;
+      }
+    }
+  }
+  const maskToggle = $("#select-masks");
+  if (maskToggle)
+    maskToggle.indeterminate =
+      !maskToggle.checked && Boolean($("[data-mask-selection]:checked"));
   const selectReviews = $("#select-page-reviews");
   if (selectReviews) {
     const checks = [...document.querySelectorAll("[data-review-selection]")];
@@ -467,21 +684,8 @@ function render() {
     selectAll.indeterminate = count > 0 && count < visible.length;
   }
 }
-function overview() {
-  if (!state.project)
-    return `<section class="hero"><h2>Start an annotation project</h2><p>Import images, choose a model and annotate in your preferred viewer.</p>${button("Create project", "project", "", "primary")}${button("Explore synthetic demo", "seed")}</section>`;
-  const all = samples(state);
-  const pending = all.filter((a) => statusOf(a) === "pending").length;
-  const accepted = all.filter((a) => statusOf(a) === "accepted").length;
-  const links = [
-    ["datasets", "Samples", all.length],
-    ["review", "Pending review", pending],
-    ["review", "Accepted", accepted],
-  ];
-  return `<div class="stats">${links.map(([page, label, count]) => `<button class="stat" data-page="${page}" ${label === "Accepted" ? 'data-review-filter="accepted"' : label === "Pending review" ? 'data-review-filter="pending"' : ""}><small>${label}</small><strong>${count}</strong></button>`).join("")}</div><section class="card"><h2>Continue your work</h2><p class="muted">Open a sample to annotate, or review a submitted case.</p><div class="toolbar"><button class="primary" data-page="datasets">${actionLabel("Open datasets", "library")}</button><button data-page="review">${actionLabel("Review annotations", "check")}</button>${canManage() ? button("Import files", "dataset") : ""}</div></section>${state.project.instructions ? `<section class="card"><h3>Instructions for annotators (optional)</h3><p class="preserve-lines">${escapeHTML(state.project.instructions)}</p></section>` : ""}<details class="card" open><summary>Getting started</summary><ol class="getting-started"><li><strong>Import data.</strong> NIfTI, DICOM series, bounded pathology images or videos.</li><li><strong>Choose a model.</strong> Connect a hosted service or use a local segmentation model.</li><li><strong>Annotate and review.</strong> Prompt and edit in Slicer, QuPath, OHIF or CVAT; submit and review the annotated coverage.</li><li><strong>Train and compare.</strong> Train from accepted annotations; add independent evaluation data or a model-specific split when ready.</li></ol></details>${state.project.is_demo ? '<p class="muted">Synthetic demonstration data and baseline models.</p>' : ""}`;
-}
 function requireProject() {
-  return '<div class="empty"><h3>Select or create a project</h3><p>Your datasets, models, and team will appear here.</p></div>';
+  return `<div class="empty">${icon("layers")}<h2>Select or create a project</h2><p>Choose a project from the menu to view its datasets, models and team.</p>${button("Create project", "project", "", "primary")}</div>`;
 }
 function field(label, name, type = "text", attrs = "", hint = "") {
   return `<label><span id="field-${name}-label">${label}</span><input name="${name}" type="${type}" aria-labelledby="field-${name}-label" ${hint ? `aria-describedby="field-${name}-hint"` : ""} ${attrs}>${hint ? `<small id="field-${name}-hint">${hint}</small>` : ""}</label>`;
@@ -494,7 +698,7 @@ function modal(title, html, submit, label = "Save") {
   const form = $("#action-form");
   form.innerHTML =
     html +
-    `<p class="form-error" role="alert"></p><button class="primary" type="submit">${submitLabel(label)}</button>`;
+    `<p class="form-error" role="alert"></p><button class="primary${/^(Delete|Discard|Remove|Revoke)\b/.test(label) ? " destructive" : ""}" type="submit">${submitLabel(label)}</button>`;
   form.onsubmit = async (event) => {
     event.preventDefault();
     const b = form.querySelector('button[type="submit"]');
@@ -514,8 +718,15 @@ function modal(title, html, submit, label = "Save") {
       } finally {
         if (close !== false) $("#dialog").close();
       }
+      // Wait for the original close event before a follow-up dialog attaches listeners.
+      if (typeof close === "function")
+        $("#dialog").addEventListener("close", () => safely(close), {
+          once: true,
+        });
     } catch (error) {
-      form.querySelector(".form-error").textContent = error.message;
+      const alert = form.querySelector(".form-error");
+      alert.textContent = error.message;
+      alert.scrollIntoView({ block: "nearest" });
     } finally {
       b.disabled = false;
       controls.forEach(([button, disabled]) => (button.disabled = disabled));
@@ -529,17 +740,7 @@ async function openForm(kind, id) {
   if (kind !== "project" && !state.project)
     throw new Error("Select a project first.");
   const prefix = `/projects/${state.project?.id}`;
-  if (kind === "video-import")
-    return videoAction(kind, id, {
-      state,
-      api,
-      modal,
-      field,
-      selectField,
-      message,
-      watch,
-      safely,
-    });
+  if (kind === "video-import") return action(kind, id);
   if (kind === "project")
     return modal(
       "Create a project",
@@ -547,11 +748,27 @@ async function openForm(kind, id) {
         "Project name",
         "name",
         "text",
-        "required placeholder='Abdominal segmentation'",
-      ) + field("Instructions for annotators (optional)", "instructions"),
+        "required maxlength='120' placeholder='Abdominal segmentation'",
+      ) +
+        field(
+          "Structures (optional)",
+          "structures",
+          "text",
+          'maxlength="2000"',
+          "Separate names with commas. You can also choose them when you import data.",
+        ) +
+        '<label>Instructions for annotators (optional)<textarea name="instructions" rows="4" maxlength="8000"></textarea></label>',
       async (f) => {
         const p = await api("/projects", "POST", {
           name: f.get("name"),
+          labels: [
+            "Background",
+            ...f
+              .get("structures")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+          ].map((name, id) => ({ id, name })),
           instructions: f.get("instructions"),
         });
         await loadProjects(p.id);
@@ -566,6 +783,7 @@ async function openForm(kind, id) {
     return openDicomImport({
       api,
       projectId,
+      shortlist: typeof id === "object" ? id : null,
       onImport: async (job) => {
         state.page = "activity";
         await refresh();
@@ -575,22 +793,6 @@ async function openForm(kind, id) {
   }
   if (kind === "dataset")
     return importFiles({ state, api, modal, field, selectField, message });
-  if (kind === "split") {
-    const asset = state.assets.find((a) => a.id === id);
-    return modal(
-      "Choose how to use these samples",
-      `<p>${escapeHTML(asset.name)}</p><p class="muted">Applies to all samples from the same patient or slide: ${escapeHTML(asset.group_id)}. Evaluation samples stay separate from training.</p>` +
-        selectField(
-          "Use in this project",
-          "split",
-          '<option value="train">Training</option><option value="validation">Evaluation</option>',
-        ),
-      async (f) => {
-        await api(`/assets/${id}/assign-${f.get("split")}`, "POST");
-      },
-      "Save selection",
-    );
-  }
   if (kind === "credential")
     return modal(
       "API keys",
@@ -724,6 +926,25 @@ async function openForm(kind, id) {
           m.state_key) ||
           m.id === learner.initial_model_id),
     );
+    const trainingBody = (f) => {
+      const targets = [
+        "vista3d",
+        "totalsegmentator-ct",
+        "totalsegmentator-mr",
+      ].includes(learner.recipe)
+        ? [0, ...f.getAll("targets").map(Number)]
+        : learner.label_ids;
+      if (targets.length < 2)
+        throw new Error("Choose at least one annotated organ to fine-tune.");
+      return {
+        mode: f.get("mode"),
+        parent_model_id: f.get("parent") || null,
+        ...trainingEvaluationRequest(f),
+        ...trainingSampleRequest(f),
+        label_ids: targets,
+        config: trainingOverrides(f, learner),
+      };
+    };
     modal(
       `Train ${learner.name}`,
       selectField(
@@ -759,26 +980,15 @@ async function openForm(kind, id) {
               .join("") +
             "</div></fieldset>"
           : "") +
-        trainingSamples(),
+        trainingSamples() +
+        '<div class="readiness"><button type="button" id="check-training">Check readiness</button><div role="status" id="training-preview"></div></div>',
       async (f) => {
-        const targets = [
-          "vista3d",
-          "totalsegmentator-ct",
-          "totalsegmentator-mr",
-        ].includes(learner.recipe)
-          ? [0, ...f.getAll("targets").map(Number)]
-          : learner.label_ids;
-        if (targets.length < 2)
-          throw new Error("Choose at least one annotated organ to fine-tune.");
         const projectId = state.project.id;
-        const job = await api(`${prefix}/learners/${id}/train`, "POST", {
-          mode: f.get("mode"),
-          parent_model_id: f.get("parent") || null,
-          ...trainingEvaluationRequest(f),
-          ...trainingSampleRequest(f),
-          label_ids: targets,
-          config: trainingOverrides(f, learner),
-        });
+        const job = await api(
+          `${prefix}/learners/${id}/train`,
+          "POST",
+          trainingBody(f),
+        );
         state.context.learner_id = id;
         safely(() => watch(job.id, projectId));
         state.page = "activity";
@@ -786,6 +996,9 @@ async function openForm(kind, id) {
       "Start training",
     );
     const form = $("#action-form");
+    bindReadiness(form, (f) =>
+      api(`${prefix}/learners/${id}/readiness`, "POST", trainingBody(f)),
+    );
     bindTrainingSettings(form);
     bindTrainingSamples(form, { state, learner, latestDecision });
     form.elements.mode.addEventListener("change", () => {
@@ -811,28 +1024,6 @@ async function openForm(kind, id) {
     trainingEvaluation(form, { state, learner });
     return;
   }
-  if (kind === "accept" || kind === "changes") {
-    const a = state.assets.find((a) => a.id === id);
-    return modal(
-      kind === "accept" ? "Accept this revision" : "Request changes",
-      `<p>${escapeHTML(a.name)} · revision ${a.revision}</p>` +
-        field(
-          kind === "changes"
-            ? "What needs to change?"
-            : "Review comment (optional)",
-          "comment",
-          "text",
-          kind === "changes" ? "required" : "",
-        ),
-      async (f) => {
-        await api(`/annotations/${a.annotation_id}/decision`, "POST", {
-          verdict: kind === "accept" ? "accepted" : "changes_requested",
-          comment: f.get("comment"),
-        });
-      },
-      kind === "accept" ? "Accept revision" : "Request changes",
-    );
-  }
   if (kind === "team") {
     state.page = "team";
     return render();
@@ -857,6 +1048,16 @@ async function openForm(kind, id) {
         );
       },
     );
+  if (kind === "remove-member") {
+    const member = state.members.find((m) => m.id === id);
+    if (!member) throw new Error("Refresh the team list and try again.");
+    return modal(
+      "Remove project access",
+      `<p>Remove <strong>${escapeHTML(member.username)}</strong> from <strong>${escapeHTML(state.project.name)}</strong>? Their saved annotations, reviews and access to other projects will stay unchanged.</p>`,
+      () => api(`${prefix}/members/${member.id}`, "DELETE"),
+      "Remove access",
+    );
+  }
   if (kind === "member") {
     const users = state.user.is_admin ? await api("/auth/users") : [];
     const input = users.length
@@ -913,15 +1114,15 @@ function updateContext(data) {
   for (const key of ["model_id", "learner_id", "snapshot_id", "evaluation_id"])
     if (data[key]) state.context[key] = data[key];
 }
-async function watch(jobId, originProject, viewerTab = null) {
+async function watch(jobId, originProject, viewerTab = null, fromWork = false) {
   try {
-    await watchJob(jobId, originProject, viewerTab);
+    await watchJob(jobId, originProject, viewerTab, fromWork);
   } catch (error) {
     closePendingViewer(viewerTab);
     throw error;
   }
 }
-async function watchJob(jobId, originProject, viewerTab) {
+async function watchJob(jobId, originProject, viewerTab, fromWork) {
   const bubble = message("Job queued. You can continue using the workspace.");
   let job;
   do {
@@ -958,9 +1159,12 @@ async function watchJob(jobId, originProject, viewerTab) {
         : { slicer: "3D Slicer", qupath: "QuPath" }[job.result.viewer] ||
           "OHIF";
     const viewerUrl = new URL(job.result.url, location.origin);
-    if (viewerName === "OHIF")
+    const isOhif = viewerName === "OHIF";
+    if (isOhif) {
       viewerUrl.searchParams.set("workspace", workspaceId);
-    if (openPreparedViewer(viewerUrl.href, viewerTab, viewerName !== "OHIF")) {
+      if (fromWork) viewerUrl.searchParams.set("returnTo", "work");
+    }
+    if (openPreparedViewer(viewerUrl.href, viewerTab, !isOhif)) {
       message(`${viewerName} opened${viewerTab ? " in a new tab" : ""}.`);
       return;
     }
@@ -973,6 +1177,18 @@ async function watchJob(jobId, originProject, viewerTab) {
     bubble.append(link);
     return;
   }
+  if (job.kind === "batch_annotate" && job.request?.plan) {
+    const hint =
+      state.page === "work" && state.project?.id === originProject
+        ? "Open a mask or select the masks you want to send to Reviews."
+        : "Open My Work to inspect or submit the masks.";
+    const summary = `${agentOutcome(job)}.${job.result.proposal_ids?.length ? " " + hint : ""}`;
+    bubble.querySelector("p").textContent = summary;
+    voice.speak(summary);
+    for (const failure of job.result.failed || [])
+      message(`${failure.name}: ${failure.error}`);
+    return;
+  }
   if (job.kind === "batch_annotate") {
     message(
       `Segmentation finished: ${job.result.asset_ids.length} of ${job.result.selected_count} images segmented, ${job.result.annotation_ids.length} submitted to Reviews as pending, ${job.result.failed.length} failed.`,
@@ -982,9 +1198,13 @@ async function watchJob(jobId, originProject, viewerTab) {
     return;
   }
   if (job.kind === "select") {
-    message(
-      `Selected ${job.result.items.length} cases. Selection alone does not run segmentation or submit reviews.`,
-    );
+    const count = job.result.items.length;
+    const onWork = state.page === "work" && state.project?.id === originProject;
+    const summary = count
+      ? `Ranked ${count} ${count === 1 ? "case" : "cases"}. ${onWork ? "Open the first available case in a viewer to begin." : "See the ranking in My Work."}`
+      : "No eligible cases matched this selection.";
+    bubble.querySelector("p").textContent = summary;
+    voice.speak(summary);
     return;
   }
   if (job.kind === "dataset_import") {
@@ -1019,8 +1239,10 @@ async function launchViewer(
   id,
   name,
   mode = state.page === "review" ? "review" : "annotation",
+  preparedMask,
 ) {
   if (!id) throw new Error("Select a sample first.");
+  const fromWork = state.page === "work";
   const target = desktopLaunchTarget;
   const viewerTab =
     name === "ohif" || target === "browser" ? reserveViewerTab() : null;
@@ -1028,14 +1250,19 @@ async function launchViewer(
   render();
   const project = state.project.id;
   try {
+    if (preparedMask) {
+      await api(`/proposals/${preparedMask}/start-draft`, "POST");
+      state.selectedMasks.delete(preparedMask);
+      if ($("#dialog").open) $("#dialog").close();
+    }
     const job = await api(
       `/assets/${id}/viewer?mode=${mode}&target=${target}${name ? "&name=" + name : ""}`,
       "POST",
     );
     message(
-      `Preparing the viewer ${target === "browser" || name === "ohif" ? "in your browser" : "on this computer"}. The first launch may take several minutes; later launches reuse it.`,
+      `Preparing ${name === "ohif" ? "OHIF" : state.assets.find((a) => a.id === id)?.kind === "volume3d" ? "3D Slicer" : "QuPath"}. The first launch may take several minutes.`,
     );
-    await watch(job.id, project, viewerTab);
+    await watch(job.id, project, viewerTab, fromWork);
   } catch (error) {
     closePendingViewer(viewerTab);
     throw error;
@@ -1057,6 +1284,7 @@ async function send(text) {
   }
 }
 async function sendPrompt(text) {
+  $(".welcome-message")?.remove();
   message(text, "user");
   const projectId = state.project?.id ?? null;
   const conversationKey = `${projectId || "workspace"}:${state.context.asset_id || ""}`;
@@ -1079,6 +1307,12 @@ async function sendPrompt(text) {
     state.page = reply.data.page;
     await refresh();
   }
+  if (reply.data.review_preview) {
+    const preview = reply.data.review_preview;
+    return reviewAction(preview.verdict, reviewUI(), preview);
+  }
+  if (reply.data.agent)
+    await action("agent-" + reply.data.agent.task, reply.data.agent);
   if (reply.data.form) await openForm(reply.data.form);
   if (reply.data.client_action === "use_viewer")
     await launchViewer(
@@ -1090,7 +1324,38 @@ async function sendPrompt(text) {
     await refresh();
   } else render();
 }
-async function action(name, id) {
+async function action(name, id, mode, preparedMask) {
+  if (name.startsWith("agent-") || name === "work-rank") {
+    return agentAction(name === "work-rank" ? "rank" : name.slice(6), id, {
+      state,
+      api,
+      modal,
+      field,
+      selectField,
+      watch,
+      safely,
+      openForm,
+      action,
+      refresh,
+    });
+  }
+  if (
+    name.startsWith("work-") ||
+    name.startsWith("case-") ||
+    name.startsWith("quality-")
+  )
+    return workAction(name, id, {
+      state,
+      mode,
+      api,
+      modal,
+      selectField,
+      field,
+      watch,
+      safely,
+      statusOf,
+      latestDecision,
+    });
   if (name.startsWith("video-"))
     return videoAction(name, id, {
       state,
@@ -1136,14 +1401,13 @@ async function action(name, id) {
     );
     return;
   }
-  if (["snapshot", "evaluate", "promote"].includes(name)) {
+  if (name === "evaluate" || name === "promote") {
     return learningAction(name, id, {
       state,
       api,
       modal,
       escapeHTML,
       message,
-      render,
       watch,
       safely,
       refresh,
@@ -1151,6 +1415,11 @@ async function action(name, id) {
   }
   if (name === "edit-project") {
     const project = state.project;
+    const structures = project.labels.filter((l) => l.id);
+    const guide = structures.length
+      ? `<details class="guide-editor"><summary>Guidance by structure</summary><p class="muted">Describe what to include, what to exclude and when to ask for review. Viewers show these notes in the annotation guide.</p>
+        ${structures.map(({ id, name }) => `<label>${escapeHTML(name)}<textarea name="guide-${id}" rows="2" maxlength="1000">${escapeHTML(project.structure_guide?.[id])}</textarea></label>`).join("")}</details>`
+      : "";
     return modal(
       "Edit project",
       field(
@@ -1159,11 +1428,17 @@ async function action(name, id) {
         "text",
         `required maxlength="120" value="${escapeHTML(project.name)}"`,
       ) +
-        `<label>Instructions for annotators (optional)<textarea name="instructions" rows="4" maxlength="8000">${escapeHTML(project.instructions)}</textarea></label>`,
+        `<label>Instructions for annotators (optional)<textarea name="instructions" rows="4" maxlength="8000">${escapeHTML(project.instructions)}</textarea></label>` +
+        guide,
       async (form) => {
         await api(`/projects/${project.id}`, "PATCH", {
           name: form.get("name").trim(),
           instructions: form.get("instructions"),
+          structure_guide: Object.fromEntries(
+            structures
+              .map(({ id }) => [id, form.get("guide-" + id).trim()])
+              .filter(([, note]) => note),
+          ),
           base_version: project.version,
         });
         notice("Project settings saved.");
@@ -1219,12 +1494,12 @@ async function action(name, id) {
       "project",
       "dataset",
       "dicom",
-      "split",
       "model",
       "credential",
       "team",
       "user",
       "member",
+      "remove-member",
       "start-training",
       "rename-learner",
       "delete-learner",
@@ -1233,8 +1508,6 @@ async function action(name, id) {
       "delete-model",
       "dataset-template",
       "derive-model",
-      "accept",
-      "changes",
     ].includes(name)
   )
     return openForm(name, id);
@@ -1259,13 +1532,13 @@ async function action(name, id) {
             : launchViewer(item.source_id, "qupath", "annotation"),
         ),
     });
-  if (name === "viewer") return launchViewer(id);
-  if (name === "ohif") return launchViewer(id, "ohif");
+  if (name === "viewer") return launchViewer(id, undefined, mode, preparedMask);
+  if (name === "ohif") return launchViewer(id, "ohif", mode, preparedMask);
   if (name === "seed") {
     const p = await api("/demo", "POST");
     await loadProjects(p.project_id);
     message(
-      "Created 12 synthetic NIfTI samples and a fixed demo baseline. Open a sample in Slicer to annotate it, or run the CLI demo for an automated learning cycle.",
+      "Created 12 synthetic NIfTI samples. Open a volume in Slicer or OHIF from Datasets, or run the CLI demo for an automated learning cycle.",
     );
     return;
   }
@@ -1290,12 +1563,43 @@ async function action(name, id) {
     state.modelsTab = id;
     return render();
   }
+  if (name === "export-seg") {
+    const a = state.assets.find((item) => item.id === id);
+    modal(
+      "Export DICOM SEG",
+      `<p>${escapeHTML(a.name)} · accepted revision ${a.revision}</p><p>The download includes patient and study identifiers from the original DICOM series. Segment codes use project labels.</p>` +
+        selectField(
+          "How were the annotations created?",
+          "method",
+          '<option value="">Choose a method</option><option value="MANUAL">Manual</option><option value="SEMIAUTOMATIC">Model-assisted</option>',
+        ),
+      async (form) => {
+        if (!form.get("method"))
+          throw new Error("Choose the annotation method.");
+        const query = new URLSearchParams({
+          annotation_id: a.annotation_id,
+          method: form.get("method"),
+        });
+        const response = await fetch(
+          `/api/assets/${a.id}/segmentation.dcm?${query}`,
+        );
+        if (!response.ok) throw new Error((await response.json()).detail);
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(await response.blob());
+        link.download = "segmentation.dcm";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      },
+      "Download DICOM SEG",
+    );
+    return;
+  }
   if (name === "sample-details") {
     const sample = samples(state).find((a) => a.id === id);
     if (!sample) throw new Error("This sample is no longer available.");
     modal(
       sample.name,
-      `<dl class="details-list"><dt>Type</dt><dd>${sampleType(sample)}</dd><dt>Patient, slide or procedure group</dt><dd>${escapeHTML(sample.group_id)}</dd><dt>Dimensions</dt><dd>${escapeHTML(sampleDimensions(sample))}</dd><dt>Revision</dt><dd>${sample.revision}</dd><dt>Status</dt><dd>${badge(sampleUse(sample))} ${badge(statusOf(sample))}</dd>${sample.kind === "video" ? "<dt>Training and evaluation</dt><dd>Accepted polygon ranges can train a 2D segmentation model. Tracking metrics are not available.</dd>" : ""}</dl><div class="toolbar">${sample.kind === "video" ? button("Track data", "video-tracks", id) : ""}${sample.annotation_id && sample.kind === "volume3d" ? `<a class="download-link" href="/api/assets/${id}/segmentation.nii" download>${actionLabel("Download mask", "external")}</a>` : ""}${canManage() ? button("Delete file", "delete-files", id, "danger") : ""}</div>`,
+      `<dl class="details-list"><dt>Type</dt><dd>${sampleType(sample)}</dd><dt>Patient, slide or procedure group</dt><dd>${escapeHTML(sample.group_id)}</dd><dt>Dimensions</dt><dd>${escapeHTML(sampleDimensions(sample))}</dd><dt>Revision</dt><dd>${sample.revision}</dd><dt>Status</dt><dd>${badge(sampleUse(sample))} ${badge(statusOf(sample))}</dd>${sample.kind === "video" ? "<dt>Training and evaluation</dt><dd>Accepted polygon ranges can train a 2D segmentation model. Tracking metrics are not available.</dd>" : ""}</dl><div class="toolbar">${canManage() && !sample.annotation_id && sample.kind !== "video" && !state.pairs.some((p) => p.asset_id === id) ? button("Independent readings", "case-pair", id) : ""}${sample.kind !== "video" && state.roles.some((r) => ["manager", "annotator"].includes(r)) && !state.pairs.some((p) => p.asset_id === id) && !state.unitsByAsset.has(id) ? button("Submit label map", "case-import", id) : ""}${sample.kind !== "video" && state.roles.some((r) => ["manager", "annotator", "reviewer"].includes(r)) ? button("Pin a location", "case-location", id) : ""}${sample.kind === "video" ? button("Pin a frame", "case-video", id) + button("Track data", "video-tracks", id) + (state.videoCapabilities?.cvat && state.roles.some((role) => ["manager", "annotator", "reviewer"].includes(role)) ? button("Submit saved CVAT tracks", "video-submit", id) : "") : ""}${sample.annotation_id && sample.kind === "volume3d" ? `<a class="download-link" href="/api/assets/${id}/segmentation.nii" download>${actionLabel("Download mask", "external")}</a>` : ""}${statusOf(sample) === "accepted" && state.dicomSeries.some((s) => s.asset_id === id && !s.derived_from_nifti) ? button("Export DICOM SEG", "export-seg", id) : ""}${canManage() ? button("Delete file", "delete-files", id, "danger") : ""}</div>`,
       async () => true,
       "Close",
     );
@@ -1306,11 +1610,15 @@ async function action(name, id) {
     return importFiles(
       { state, api, modal, field, selectField, message },
       "validation",
+      id,
     );
-  if (name === "export-dataset") return exportDataset({state, api, modal});
+  if (name === "reviewed-export") return reviewedExport({ state, api, modal });
+  if (name === "export-dataset") return exportDataset({ state, api, modal });
   if (name === "job-details") {
     const job = state.jobs.find((j) => j.id === id);
-    if (job.kind === "dataset_export") return exportProgress(job, {api, modal});
+    if (agentResults(job, { state, modal })) return;
+    if (job.kind === "dataset_export")
+      return exportProgress(job, { api, modal });
     if (
       ["train", "evaluate", "training_report", "batch_annotate"].includes(
         job.kind,
@@ -1364,13 +1672,33 @@ document.addEventListener("click", (event) => {
   const b = event.target.closest("button");
   if (!b) return;
   if (b.dataset.page) {
-    if (b.dataset.reviewFilter) state.reviewFilter = b.dataset.reviewFilter;
-    state.page = b.dataset.page;
-    $("#sidebar-content").classList.remove("mobile-open");
-    $("#mobile-nav").setAttribute("aria-expanded", "false");
+    if (b.dataset.reviewFilter) {
+      state.reviewFilter = b.dataset.reviewFilter;
+      state.searches.review = b.dataset.reviewSample || "";
+      state.pages.review = 1;
+    }
+    if (
+      b.dataset.page === "datasets" &&
+      (b.classList.contains("stat") || b.dataset.filter)
+    )
+      showDatasets(state, b.dataset.filter || "all");
+    else state.page = b.dataset.page;
+    closeNavigation();
     render();
+    $("#page-title").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
   }
-  if (b.dataset.action) safely(() => action(b.dataset.action, b.dataset.id));
+  if (b.dataset.action) {
+    const task = b.closest("[data-work-mode]")?.dataset.workMode;
+    safely(() =>
+      action(
+        b.dataset.action,
+        b.dataset.id,
+        task === "review" ? "review" : task ? "annotation" : undefined,
+        b.closest("[data-open-mask]")?.dataset.openMask,
+      ),
+    );
+  }
   if (b.dataset.prompt) safely(() => send(b.dataset.prompt));
 });
 $("#login-form").addEventListener("submit", async (event) => {
@@ -1407,7 +1735,13 @@ $("#chat-input").addEventListener("keydown", (event) => {
   }
 });
 $("#project-select").addEventListener("change", (event) =>
-  safely(() => selectProject(event.target.value)),
+  safely(async () => {
+    await selectProject(event.target.value);
+    if ($("#sidebar-content").classList.contains("mobile-open")) {
+      closeNavigation();
+      $("#page-title").focus();
+    }
+  }),
 );
 $("#refresh").addEventListener("click", () => {
   notice("");
@@ -1420,12 +1754,14 @@ $("#close-dialog").addEventListener("click", () => $("#dialog").close());
 $("#dialog").addEventListener("cancel", (event) => {
   if ($("#dialog").dataset.busy) event.preventDefault();
 });
+const welcome = $(".welcome-message").cloneNode(true);
 $("#new-conversation").addEventListener("click", () => {
   voice.cancel();
   const key = `${state.project?.id || "workspace"}:${state.context.asset_id || ""}`;
   state.conversations.delete(key);
-  $("#messages").replaceChildren();
-  message("New conversation.");
+  $("#messages").replaceChildren(welcome.cloneNode(true));
+  renderSuggestions();
+  $("#chat-input").focus();
 });
 $("#logout").addEventListener("click", () =>
   safely(async () => {
@@ -1435,6 +1771,10 @@ $("#logout").addEventListener("click", () =>
 );
 safely(start);
 
+function reviewUI() {
+  return { state, api, refresh, notice, modal, latestDecision };
+}
+
 document.addEventListener("change", (event) => {
   if (event.target.matches("[data-review-decision]")) {
     const input = event.target;
@@ -1443,18 +1783,25 @@ document.addEventListener("change", (event) => {
     input.disabled = true;
     safely(async () => {
       try {
-        await reviewAction(verdict, {
-          state,
-          api,
-          refresh,
-          notice,
-          modal,
-          latestDecision,
-        });
+        await reviewAction(verdict, reviewUI());
       } finally {
         input.disabled = false;
       }
     });
+  } else if (
+    event.target.id === "select-masks" ||
+    event.target.dataset.maskSelection
+  ) {
+    const inputs =
+      event.target.id === "select-masks"
+        ? document.querySelectorAll("[data-mask-selection]:enabled")
+        : [event.target];
+    for (const input of inputs) {
+      if (event.target.checked)
+        state.selectedMasks.add(input.dataset.maskSelection);
+      else state.selectedMasks.delete(input.dataset.maskSelection);
+    }
+    render();
   } else if (event.target.id === "select-page-reviews") {
     const checked = event.target.checked;
     document.querySelectorAll("[data-review-selection]").forEach((input) => {
@@ -1482,6 +1829,8 @@ document.addEventListener("change", (event) => {
     render();
   }
   if (event.target.dataset.context) {
+    if (event.target.dataset.context === "model_id")
+      delete state.context.snapshot_id;
     if (event.target.dataset.context === "evaluation_set_id") {
       delete state.context.evaluation_version_id;
       delete state.context.snapshot_id;
@@ -1546,7 +1895,7 @@ async function updateIfChanged() {
   polling = true;
   try {
     await refreshAssistant();
-    if (!state.project || workspaceEditing()) return;
+    if (!state.project) return;
     const projectId = state.project.id;
     const change = await api(`/projects/${projectId}/changes`);
     if (
@@ -1568,8 +1917,51 @@ function showAssistant(open) {
   $("#workspace").classList.toggle("assistant-hidden", !open);
   $("#toggle-assistant").setAttribute("aria-expanded", String(open));
   $("#toggle-assistant").classList.toggle("active", open);
+  syncAssistantOverlay();
   if (open) $("#chat-input").focus();
+  else if ($("#assistant-panel").contains(document.activeElement))
+    $("#toggle-assistant").focus();
 }
+const compactScreen = window.matchMedia("(max-width: 1199px)");
+function syncAssistantOverlay() {
+  const overlay =
+    compactScreen.matches &&
+    !$("#workspace").classList.contains("assistant-hidden");
+  for (const el of document.querySelectorAll(
+    ".sidebar, #workspace > main, .skip-link",
+  ))
+    el.inert = overlay;
+}
+compactScreen.addEventListener("change", () => {
+  // Keep the page visible when a docked assistant would become an overlay.
+  if (
+    compactScreen.matches &&
+    !$("#assistant-panel").contains(document.activeElement)
+  ) {
+    showAssistant(false);
+    return;
+  }
+  syncAssistantOverlay();
+});
+$(".assistant-backdrop").addEventListener("click", () => showAssistant(false));
+function closeNavigation() {
+  $("#sidebar-content").classList.remove("mobile-open");
+  $("#mobile-nav").setAttribute("aria-expanded", "false");
+}
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || $("#dialog").open || !state.user) return;
+  if ($("#sidebar-content").classList.contains("mobile-open")) {
+    closeNavigation();
+    $("#mobile-nav").focus();
+  } else if (
+    compactScreen.matches ||
+    $("#assistant-panel").contains(document.activeElement)
+  )
+    showAssistant(false);
+});
+document.addEventListener("click", (event) => {
+  if (!event.target.closest(".sidebar")) closeNavigation();
+});
 $("#toggle-assistant").addEventListener("click", () =>
   showAssistant($("#workspace").classList.contains("assistant-hidden")),
 );
@@ -1590,3 +1982,5 @@ $("#mobile-nav").addEventListener("click", () => {
 });
 
 staticIcons();
+$("#logout").title = "Sign out";
+$("#close-assistant").innerHTML = icon("close");

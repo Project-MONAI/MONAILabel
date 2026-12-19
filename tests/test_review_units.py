@@ -257,3 +257,47 @@ def test_video_boxes_do_not_become_false_background_training_labels():
     assert mask[0, 0] == 0
     assert mask[3, 3] == IGNORE_LABEL
     assert mask[6, 6] == 1
+
+
+def test_video_timeline_follows_reviewed_scope_and_revision(client, http, video):
+    path = f"/api/videos/{video['id']}/review"
+    doc = test_videos.document()
+    client.post(path, {"base_revision": 0, "document": doc})
+    first, last = unit_list(client, video["project_id"])
+
+    def timeline(unit):
+        return f"/api/review-units/{unit['id']}/timeline?base_revision={unit['revision']}"
+
+    assert client.get(timeline(first)) == {
+        "tracks": {"1": 1},
+        "events": [
+            {"frame": 0, "kind": "appears", "track": 1, "label_id": 1},
+            {"frame": 2, "kind": "occluded", "track": 1, "label_id": 1},
+            {"frame": 3, "kind": "last_visible", "track": 1, "label_id": 1},
+        ],
+        "omitted": 0,
+    }
+    assert [e["frame"] for e in client.get(timeline(last))["events"]] == [5]
+    doc["tracks"][0]["keyframes"][1]["occluded"] = False
+    client.post(path, {"base_revision": 1, "document": doc})
+    assert http.get(timeline(first)).status_code == 409
+    assert client.get(timeline(last))["events"][0]["frame"] == 5
+
+
+def test_video_timeline_limits_dense_events_and_counts_distinct_objects():
+    from monailabel.core.review_units import FrameScope
+    from monailabel.server.review_units.video import timeline
+
+    track = {
+        "id": "a",
+        "label_id": 1,
+        "keyframes": [
+            {"frame": i, "box": [0, 0, 20, 20], "occluded": bool(i % 2)} for i in range(180)
+        ],
+    }
+    document = TrackDocument.model_validate({"tracks": [track, track | {"id": "b"}]})
+    result = timeline(document, FrameScope(start=1, stop=160))
+    assert result.tracks == {1: 2}
+    assert len(result.events) == 100 and result.omitted == 218
+    assert result.events[0].kind == "occluded" and result.events[-1].kind == "clear"
+    assert [e.frame for e in result.events] == [i for i in range(1, 51) for _ in range(2)]

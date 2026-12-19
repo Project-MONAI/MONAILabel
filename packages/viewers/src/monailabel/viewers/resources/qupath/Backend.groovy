@@ -30,15 +30,15 @@ import javax.net.ssl.TrustManagerFactory
 class Backend {
     static final json = new GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create()
     final Map settings
-    final HttpClient http
+    private final SSLContext tls
+    private final HttpClient reads
+
     Backend() {
         def location = System.getenv('MONAILABEL_VIEWER_SESSION')
         if (!location) throw new IllegalStateException('Open a sample in QuPath from the MONAI Label web page.')
         def file = Path.of(location)
         settings = (Map)json.fromJson(Files.readString(file), Map)
         Files.delete(file)
-        def builder = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(Duration.ofSeconds(20))
         if (settings.ca_certificate) {
             def certificate = CertificateFactory.getInstance('X.509').generateCertificate(
                 new ByteArrayInputStream(settings.ca_certificate.getBytes('UTF-8')))
@@ -49,10 +49,18 @@ class Backend {
             trust.init(store)
             def context = SSLContext.getInstance('TLS')
             context.init(null, trust.trustManagers, null)
-            builder.sslContext(context)
+            tls = context
+        } else {
+            tls = SSLContext.getDefault()
         }
-        http = builder.build()
+        reads = newClient()
     }
+
+    private HttpClient newClient() {
+        return HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(Duration.ofSeconds(20)).sslContext(tls).build()
+    }
+
     Object request(String path, Object body = null, boolean binary = false, Map extraHeaders = [:]) {
         def builder = HttpRequest.newBuilder(URI.create(settings.url + path))
             .timeout(Duration.ofSeconds(180))
@@ -64,7 +72,12 @@ class Backend {
                 builder.header('Content-Type', body instanceof byte[] ? 'application/octet-stream' : 'application/json')
             builder.POST(HttpRequest.BodyPublishers.ofByteArray(bytes))
         } else builder.GET()
-        def response = http.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray())
+        // A long edit or training run can outlive the server's idle connection.
+        // Pool reads only. Send each mutation once on its own connection.
+        def request = builder.build()
+        def handler = HttpResponse.BodyHandlers.ofByteArray()
+        def response = body == null ? reads.send(request, handler) :
+            newClient().withCloseable { client -> client.send(request, handler) }
         if (response.statusCode() >= 400) {
             def text = new String(response.body(), 'UTF-8')
             try { text = json.fromJson(text, Map).detail.toString() } catch (Exception ignored) {}

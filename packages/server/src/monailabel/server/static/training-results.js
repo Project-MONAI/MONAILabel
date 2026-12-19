@@ -11,8 +11,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { samples, viewerButtons } from "./workspace-lists.js";
 import { trainingSettingLabel } from "./training-settings.js";
-import { escapeHTML as esc, badge, jobFinished } from "./ui.js";
+import { escapeHTML as esc, badge, jobFinished, modelTitle } from "./ui.js";
 
 function download(content, name, type) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -44,11 +45,45 @@ function resultHTML(report, state) {
   return `<h3>Mean Dice: ${Number(report.metrics.mean_dice).toFixed(3)}</h3><p class="muted">${report.validation_assets.length} validation case${report.validation_assets.length === 1 ? "" : "s"} · ${esc(reference)}</p><table><thead><tr><th>Structure</th><th>Dice</th><th>IoU</th></tr></thead><tbody>${report.labels.map((l) => `<tr><td>${esc(l.name)}</td><td>${Number(report.metrics.per_class[l.id]).toFixed(3)}</td><td>${Number(report.per_class_iou[l.id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Each structure’s score combines its voxels or pixels across the evaluation cases. Mean Dice averages the foreground structures.</p>${loss}<button type="button" data-download-report>Download report</button>`;
 }
 
+function caseComparisons(report, state, name) {
+  if (!report.cases?.length) return "";
+  const byId = new Map(samples(state).map((a) => [a.id, a]));
+  const score = (value) => (value == null ? "—" : value.toFixed(3));
+  const cases = report.cases.map((row, index) => {
+    const sample = byId.get(row.asset_id);
+    const location =
+      row.slice_index != null
+        ? ` · slice index ${row.slice_index}`
+        : row.frame_index != null
+          ? ` · frame ${row.frame_index}`
+          : row.region
+            ? ` · region at ${row.region.x}, ${row.region.y}`
+            : "";
+    const canReview = state.roles?.some((role) =>
+      ["manager", "reviewer"].includes(role),
+    );
+    const open =
+      sample && canReview && !row.region && sample.kind !== "video"
+        ? `<div data-work-mode="review"><small>Inspect current revision ${sample.revision}</small>${viewerButtons(state, sample)}</div>`
+        : "";
+    return `<details class="case-comparison" ${index === 0 ? "open" : ""}>
+      <summary>${esc(sample?.name || row.asset_id)} · ${score(row.candidate_dice)} vs ${score(row.baseline_dice)}</summary>
+      <p class="muted">Reference revision ${row.revision}${location}</p>
+      <div class="comparison-pair"><strong>${esc(name(report.candidate_id))}</strong><strong>${esc(name(report.baseline_id))}</strong></div>
+      <img loading="lazy" alt="Candidate errors on the left and baseline errors on the right for the same reference" src="/api/evaluations/${encodeURIComponent(report.id)}/cases/${index}/preview.png">
+      ${open}</details>`;
+  });
+  return `<section><h3>Cases by lowest candidate Dice</h3>
+    <p class="muted">Each score combines foreground pixels across the case. A dash means both masks have no foreground. The previews show the same area for each model, selected by the candidate’s error count.</p>
+    <div class="error-key"><span>Correct</span><span>Missed</span><span>Extra</span><span>Wrong label</span><span>Ignored</span></div>
+    ${cases.join("")}</section>`;
+}
+
 function comparisonHTML(report, state) {
-  const name = (id) =>
-    state.models.find((m) => m.id === id)?.name || "Selected model";
+  const name = (id) => modelTitle(state.models, id);
+  const count = new Set(report.validation_assets).size;
   const structures = Object.keys(report.candidate.per_class);
-  return `<h3>Model comparison</h3><p class="muted">${report.validation_assets.length} held-out evaluation cases · Dice scores</p><table><thead><tr><th>Structure</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${Number(report.candidate.mean_dice).toFixed(3)}</td><td>${Number(report.baseline.mean_dice).toFixed(3)}</td></tr>${structures.map((id) => `<tr><td>${esc(state.project.labels.find((l) => l.id === Number(id))?.name || "Structure " + id)}</td><td>${Number(report.candidate.per_class[id]).toFixed(3)}</td><td>${Number(report.baseline.per_class[id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p><button type="button" data-download-report>Download report</button>`;
+  return `<h3>Model comparison</h3><p class="muted">${count} held-out evaluation ${count === 1 ? "case" : "cases"} · Dice scores</p><table><thead><tr><th>Structure</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${Number(report.candidate.mean_dice).toFixed(3)}</td><td>${Number(report.baseline.mean_dice).toFixed(3)}</td></tr>${structures.map((id) => `<tr><td>${esc(state.project.labels.find((l) => l.id === Number(id))?.name || "Structure " + id)}</td><td>${Number(report.candidate.per_class[id]).toFixed(3)}</td><td>${Number(report.baseline.per_class[id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p>${caseComparisons(report, state, name)}<button type="button" data-download-report>Download report</button>`;
 }
 
 export function trainingResults(initial, { state, api, modal, canManage }) {
@@ -60,8 +95,7 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
     : training
       ? "Training"
       : "Evaluation";
-  const modelName = (id) =>
-    state.models.find((m) => m.id === id)?.name || "Selected model";
+  const modelName = (id) => modelTitle(state.models, id);
   const settings = batch
     ? `<dt>Model</dt><dd>${esc(modelName(initial.request.model_id))}</dd><dt>Images</dt><dd>${initial.request.asset_ids.length}</dd><dt>Structures</dt><dd>${esc((initial.request.label_ids || []).map((id) => state.project.labels.find((l) => l.id === id)?.name || id).join(", "))}</dd><dt>After segmentation</dt><dd>${initial.request.submit_for_review ? "Submit for pending review" : "Save proposals"}</dd>`
     : comparing

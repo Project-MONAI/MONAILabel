@@ -13,7 +13,9 @@ limitations under the License.
 
 package org.monailabel.qupath
 
+import javafx.animation.PauseTransition
 import javafx.application.Platform
+import javafx.util.Duration
 import javafx.geometry.Insets
 import javafx.scene.Scene
 import javafx.scene.control.*
@@ -23,6 +25,7 @@ import javafx.stage.Stage
 import javafx.stage.Screen
 import qupath.lib.gui.QuPathGUI
 import qupath.lib.objects.classes.PathClass
+import qupath.lib.objects.hierarchy.events.PathObjectHierarchyListener
 import qupath.lib.images.servers.ImageServerProvider
 import qupath.lib.images.ImageData
 import qupath.lib.projects.Projects
@@ -40,6 +43,8 @@ class AnnotationPanel {
     VBox pane
     boolean floating = false
     final TextArea history = new TextArea()
+    final TextArea guideText = new TextArea()
+    final TitledPane guide = new TitledPane('Annotation guide', guideText)
     final TextArea prompt = new TextArea()
     final ComboBox<Map> modelChoice = new ComboBox<>()
     final ComboBox<String> targetChoice = new ComboBox<>()
@@ -53,7 +58,12 @@ class AnnotationPanel {
     final Button sendButton = new Button('Send prompt')
     final Button cancelButton = new Button('Cancel job')
     final Button submitButton = new Button('Submit annotation for review')
+    final Button preparedButton = new Button('Load prepared mask')
+    Map preparedDraft
     final Button draftButton = new Button('Save QuPath draft')
+    final CheckBox autosave = new CheckBox('Autosave locally')
+    final PauseTransition draftTimer = new PauseTransition(Duration.seconds(2))
+    DraftGuard draftGuard
     final executor = Executors.newSingleThreadExecutor { runnable ->
         def thread = new Thread(runnable, 'monailabel-qupath'); thread.daemon = true; thread
     }
@@ -125,8 +135,16 @@ class AnnotationPanel {
                     catch (Exception error) { Platform.runLater { log(error.message) } } }
             }
         }
+        autosave.setOnAction { if (autosave.selected) scheduleDraft() else draftTimer.stop() }
+        draftTimer.setOnFinished {
+            if (!autosave.selected) return
+            if (busy) { scheduleDraft(); return }
+            try { saveDraft(); draftButton.text = 'QuPath draft saved' }
+            catch (Exception error) { autosave.selected = false; log('Autosave stopped. ' + error.message) }
+        }
         draftButton.setOnAction { try { saveDraft(); log('Saved QuPath draft. It is not submitted for review.') }
             catch (Exception error) { log(error.message) } }
+        preparedButton.setOnAction { loadPrepared() }
         submitButton.setOnAction { submit() }
         def split = new SplitPane(history, prompt); split.orientation = javafx.geometry.Orientation.VERTICAL
         split.setDividerPositions(0.78)
@@ -137,8 +155,10 @@ class AnnotationPanel {
         goodButton.setOnAction { reviewDecision('accepted') }
         badButton.setOnAction { reviewDecision('changes_requested') }
         correctedButton.setOnAction { reviewDecision('accepted') }
-        pane = new VBox(10, new HBox(10, new Label('Annotation assistant'), popButton), new Label('Model'), modelChoice, targetChoice, interactionToolbar, split,
-            new HBox(8, sendButton, cancelButton), draftButton, submitButton, reviewComment, reviewButtons, status)
+        guideText.editable = false; guideText.wrapText = true; guideText.prefRowCount = 5
+        guide.expanded = false; guide.visible = false; guide.managedProperty().bind(guide.visibleProperty())
+        pane = new VBox(10, new HBox(10, new Label('Annotation assistant'), popButton), guide, new Label('Model'), modelChoice, targetChoice, interactionToolbar, split,
+            new HBox(8, sendButton, cancelButton), new FlowPane(8, 6, preparedButton, draftButton, autosave), submitButton, reviewComment, reviewButtons, status)
         pane.padding = new Insets(14); VBox.setVgrow(split, Priority.ALWAYS)
         pane.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, { event ->
             if (event.code == KeyCode.ESCAPE) { hints.navigate(); controls() }
@@ -217,7 +237,11 @@ class AnnotationPanel {
         sendButton.disable = busy || !imageData
         submitButton.disable = busy || !canAnnotate || !imageData
         submitButton.visible = canAnnotate && !reviewMode; submitButton.managed = submitButton.visible
+        preparedButton.visible = canAnnotate && !reviewMode && preparedDraft != null && preparedDraft.base_revision == asset.revision && proposalId != preparedDraft.proposal_id
+        preparedButton.managed = preparedButton.visible
+        preparedButton.disable = busy || !imageData
         draftButton.disable = busy || !imageData
+        autosave.disable = busy || !imageData || !(canAnnotate || canReview)
         cancelButton.disable = !jobId
         reviewButtons.visible = canReview; reviewButtons.managed = canReview
         reviewComment.visible = canReview; reviewComment.managed = canReview
@@ -233,6 +257,8 @@ class AnnotationPanel {
         if (asset.project_id != pid || asset.kind != 'image2d') throw new IllegalArgumentException('Select a 2D pathology image for QuPath.')
         def models = backend.request('/api/projects/' + pid + '/models?asset_id=' + aid)
         def permissions = backend.request('/api/projects/' + pid + '/permissions')
+        def prepared = !reviewMode && permissions.roles.any { it in ['manager', 'annotator'] } ?
+            backend.request('/api/assets/' + aid + '/mask-draft?mode=annotation')?.draft : null
         def units = backend.request('/api/projects/' + pid + '/review-units')
         def root = Path.of(System.getenv('MONAILABEL_QUPATH_DATA'), pid, aid)
         Files.createDirectories(root)
@@ -240,10 +266,18 @@ class AnnotationPanel {
         def image = root.resolve('source' + suffix)
         if (!Files.exists(image)) Files.write(image, (byte[])backend.request('/api/assets/' + aid + '/image', null, true))
         return [project: project, asset: asset, models: models, permissions: permissions,
-            root: root, image: image, units: units.findAll { it.asset_id == aid }]
+            root: root, image: image, prepared: prepared, units: units.findAll { it.asset_id == aid }]
     }
     void opened(Map data) {
         project = data.project; asset = data.asset; models = data.models
+        def guidance = [project.instructions]
+        project.labels.each { label ->
+            def note = project.structure_guide?.get(label.id.toString())
+            if (note) guidance.add(label.name + '\n' + note)
+        }
+        guideText.text = guidance.findAll { it }.join('\n\n')
+        guide.visible = !guideText.text.isEmpty()
+        preparedDraft = data.prepared?.proposal_id ? data.prepared : null
         savedRegions = data.units.findAll { it.scope.kind == 'region' }.collect { it.scope.region }
         canAnnotate = data.permissions.roles.any { it in ['manager', 'annotator'] }
         canReview = data.permissions.roles.any { it in ['manager', 'reviewer'] }
@@ -284,10 +318,14 @@ class AnnotationPanel {
         }
         nativeProject.setPathClasses(project.labels.findAll { it.id != 0 }.collect { PathClass.fromString(it.name) })
         entry = nativeProject.imageList[0]
+        draftGuard = new DraftGuard(entry.entryPath)
         qupath.setProject(nativeProject)
         qupath.openImageEntry(entry)
         imageData = qupath.imageData
         hints.install()
+        imageData.hierarchy.addListener({ event ->
+            if (!event.isChanging()) Platform.runLater { scheduleDraft() }
+        } as PathObjectHierarchyListener)
         if (project.labels.findAll { it.id }.size() == 1) targetChoice.editor.text = project.labels.find { it.id }.name
         configureModel()
         submissionRegions = new ArrayList((List)(imageData.getProperty('MONAILabel.SubmissionRegions') ?: []))
@@ -311,7 +349,25 @@ class AnnotationPanel {
         else if (asset.annotation_id) {
             background({ backend.request('/api/annotations/' + asset.annotation_id + '/mask.bin', null, true) },
                 { mask -> applyMask((byte[])mask); saveDraft(); log('Loaded submitted annotation revision ' + asset.revision + '.') })
+        } else if (preparedDraft?.prepared && imageData.hierarchy.annotationObjects.isEmpty()) {
+            loadPrepared()
         }
+    }
+    void loadPrepared() {
+        def version = preparedDraft
+        if (!version || busy || reviewMode || !canAnnotate) return
+        background({
+            backend.request('/api/assets/' + asset.id + '/drafts/' + version.id + '?mode=annotation', null, true)
+        }, { bytes ->
+            checkImage()
+            if (asset.revision != version.base_revision || !imageData.hierarchy.annotationObjects.isEmpty() || proposalId || wholeImageDraft || !submissionRegions.isEmpty())
+                throw new IllegalStateException('Prepared masks require an empty image. Your QuPath draft is unchanged.')
+            applyMask((byte[])bytes)
+            wholeImageDraft = true
+            proposalId = version.proposal_id
+            saveDraft()
+            log('Loaded editable objects from the prepared mask. Check each structure before submitting.')
+        })
     }
     void checkImage() {
         if (qupath.imageData != imageData) throw new IllegalStateException('Return to the connected sample before using this assistant.')
@@ -329,12 +385,32 @@ class AnnotationPanel {
         def guides = imageData.hierarchy.annotationObjects.findAll { SelectionRegion.guide(it) }
         replaceObjects(guides + MaskObjects.decode(mask, imageData.server.width, imageData.server.height, project.labels))
     }
+    void scheduleDraft() {
+        draftButton.text = 'Save QuPath draft'
+        if (autosave.selected && draftGuard) draftTimer.playFromStart()
+    }
     void saveDraft() {
+        draftTimer.stop()
         checkImage(); imageData.setProperty('MONAILabel.BaseRevision', asset.revision)
         imageData.setProperty('MONAILabel.ProposalID', proposalId)
         imageData.setProperty('MONAILabel.SubmissionRegions', new ArrayList(submissionRegions))
         imageData.setProperty('MONAILabel.WholeImageDraft', wholeImageDraft)
-        entry.saveImageData(imageData); qupath.project.syncChanges()
+        draftGuard.save { entry.saveImageData(imageData); qupath.project.syncChanges() }
+    }
+    void saveAfterSubmission() {
+        if (preparedDraft && imageData.getProperty('MONAILabel.ProposalID') == preparedDraft.proposal_id) {
+            def path = '/api/assets/' + asset.id + '/drafts/' + preparedDraft.id + '/discard-draft?mode=annotation'
+            preparedDraft = null
+            executor.submit {
+                try { backend.request(path, [:]) }
+                catch (Exception ignored) { Platform.runLater { log('The server draft was retained. Check My Work.') } }
+            }
+        }
+        try { saveDraft() }
+        catch (Exception error) {
+            autosave.selected = false
+            log('Submission saved on the server. The local draft could not be updated. ' + error.message)
+        }
     }
     void send(String continuedMessage = null, Map prepared = null) {
         if (busy) return
@@ -515,7 +591,7 @@ class AnnotationPanel {
                 header = header.toCharArray().collect { ch -> ((int)ch) > 127 ? String.format('\\u%04x', (int)ch) : ch.toString() }.join('')
                 background({ backend.request('/api/assets/' + asset.id + '/review-complete', mask, false, ['X-MONAILABEL-REVIEW': header]) }, { annotation ->
                     asset = asset + [revision: annotation.revision, annotation_id: annotation.id]
-                    proposalId = null; saveDraft(); reviewComment.clear(); controls()
+                    proposalId = null; saveAfterSubmission(); reviewComment.clear(); controls()
                     log('Review saved: Good · revision ' + annotation.revision + '. Open the next pending case in the web review queue.')
                 })
             } else {
@@ -547,7 +623,7 @@ class AnnotationPanel {
                 background({ backend.submitRegions(asset.id, metadata, mask) }, { annotation ->
                     asset = asset + [revision: annotation.revision, annotation_id: annotation.id]
                     savedRegions = (savedRegions + regions).unique { backend.json.toJson(it) }
-                    proposalId = null; submissionRegions.clear(); saveDraft()
+                    proposalId = null; submissionRegions.clear(); saveAfterSubmission()
                     log('Submitted ' + regions.size() + ' region(s) for independent review. Unrelated regions are preserved.')
                 })
                 return
@@ -557,7 +633,7 @@ class AnnotationPanel {
             background({ backend.request('/api/assets/' + asset.id + '/review-mask?' + params, mask) }, { annotation ->
                 asset = new HashMap(asset); asset.revision = annotation.revision; asset.annotation_id = annotation.id
                 proposalId = null; submissionRegions.clear(); wholeImageDraft = false
-                saveDraft(); log('Submitted revision ' + annotation.revision + ' for reviewer approval.')
+                saveAfterSubmission(); log('Submitted revision ' + annotation.revision + ' for reviewer approval.')
             })
         } catch (Exception error) { log(error.message ?: error.toString()) }
     }

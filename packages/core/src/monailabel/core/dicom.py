@@ -28,6 +28,7 @@ class DicomConnection(Record):
 
 
 class DicomFilters(Contract):
+    shortlist: int | None = Field(default=None, ge=1, le=1000)
     modality: str = Field(default="", max_length=16, pattern=r"^[A-Z0-9]*$")
     date_from: date | None = None
     date_to: date | None = None
@@ -66,6 +67,7 @@ class RemoteDicomSeries(DicomSeriesRef):
 
 
 class DicomSearch(Contract):
+    excluded: dict[str, int] = Field(default_factory=dict)
     items: list[RemoteDicomSeries]
     truncated: bool = False
     limit: int = 1000

@@ -54,7 +54,11 @@ def setup(body: Login, response: Response, request: Request, service: Service) -
 
 @router.post("/login")
 def login(body: Login, response: Response, request: Request, service: Service) -> User:
-    user, token = service.auth.login(body.username, body.password.get_secret_value())
+    user, token = service.auth.login(
+        body.username,
+        body.password.get_secret_value(),
+        request.client.host if request.client else "",
+    )
     session_cookie(response, token, request)
     return user
 
@@ -96,10 +100,6 @@ class Active(Contract):
 
 @router.put("/users/{user_id}")
 def set_active(user_id: str, body: Active, user: Administrator, service: Service) -> User:
-    with service.store.transaction() as session:
-        target = session.get(User, user_id)
-        if target.id == user.id:
-            raise DomainError("You cannot disable your own administrator account.")
-        updated = target.model_copy(update={"active": body.active})
-        session.update(updated)
-    return updated
+    if user_id == user.id:
+        raise DomainError("You cannot disable your own administrator account.")
+    return service.auth.set_active(user_id, body.active)

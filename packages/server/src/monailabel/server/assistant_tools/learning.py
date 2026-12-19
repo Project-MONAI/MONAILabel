@@ -253,6 +253,7 @@ def register(registry: ToolRegistry) -> None:
         "For segmentation of multiple images use annotate_batch instead.",
         NextCasesArgs,
         lambda a: next_cases(ctx, a),
+        action="manage",
     )
 
 
@@ -568,6 +569,19 @@ def promote(ctx: ToolContext, args: PromoteArgs) -> AssistantReply:
 
 
 def next_cases(ctx: ToolContext, args: SelectionRequest) -> AssistantReply:
+    if args.model_ids or args.strategy not in {"random", "cold_start", "representative"}:
+        return AssistantReply(
+            assistant="active_learning",
+            message="Review the model choices and prediction count before ranking.",
+            data={
+                "agent": {
+                    "task": "rank",
+                    "strategy": args.strategy,
+                    "limit": args.limit,
+                    "model_ids": list[JsonValue](args.model_ids),
+                }
+            },
+        )
     job = ctx.service.selection.select(ctx.project.id, args)
     return AssistantReply(
         assistant="active_learning", message="Selecting the next annotation cases.", job_id=job.id

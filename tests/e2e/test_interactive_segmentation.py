@@ -20,6 +20,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from conftest import ROOT, VideoStack
+from model_fixture import gaussian_checkpoint
 from test_browser_desktop import desktop_stack as desktop_stack
 from test_browser_desktop import fitted_desktop, observed, settled_input
 from test_video_cvat import login_workspace
@@ -58,9 +59,9 @@ def prepare(stack, client, monkeypatch, gate=None):
                 project_id=project["id"],
                 name="My spleen model",
                 mode="from_scratch",
-                provider="threshold",
+                provider="pixel-gaussian",
                 label_ids=[0, 1],
-                config={"thresholds": [0.5]},
+                state_key=gaussian_checkpoint(service),
             )
         )
     values = np.zeros((32, 36, 20), np.int16)
@@ -666,10 +667,10 @@ def test_qupath_interaction_toolbar(desktop_stack, monkeypatch):
             ModelRecord(
                 project_id=project["id"],
                 name="My nuclei model",
-                provider="threshold",
+                provider="pixel-gaussian",
                 mode="from_scratch",
                 label_ids=[0, 1],
-                config={"thresholds": [0.5]},
+                state_key=gaussian_checkpoint(service, channels=3),
             )
         )
     source = io.BytesIO()

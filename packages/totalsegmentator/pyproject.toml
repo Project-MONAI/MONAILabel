@@ -21,7 +21,7 @@ dependencies = [
     "monailabel-core==1.0.0rc1",
     "TotalSegmentator==2.18.0",
     "nnunetv2>=2.6,<2.7",
-    "torch>=2.11,<2.12",
+    "torch>=2.13,<2.14",
     # FURY 0.12 caps VTK below the first Linux ARM64 wheels; previews are unused.
     "fury==0.11.0",
     "vtk>=9.5,<9.6",

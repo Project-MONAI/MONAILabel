@@ -15,7 +15,7 @@ from threading import Event
 
 import numpy as np
 import pytest
-from test_coordinator import tool
+from chat_fixture import call as tool
 
 from monailabel.core.errors import DomainError
 from monailabel.core.evaluation import EvaluationReservation
@@ -38,7 +38,7 @@ def test_chat_batch_runs_first_five_and_submits_only_requested_label(http, clien
         tool(
             "annotate_batch",
             targets=["Structure A"],
-            model_name="Demo intensity thresholds",
+            model_name="Test segmenter",
             limit=5,
             submit_for_review=True,
         )

@@ -12,6 +12,7 @@ limitations under the License.
 */
 
 import { escapeHTML as esc, button } from "./ui.js";
+import { showDatasets } from "./dataset-import.js";
 
 export function evaluationVersionOptions(state, selected = "") {
   return state.evaluationSets
@@ -115,9 +116,7 @@ export async function evaluationSetAction(name, id, ui) {
   }
   if (name === "evaluation-set-cases") {
     document.querySelector("#dialog").close();
-    state.page = "datasets";
-    state.datasetFilter = `set:${id}`;
-    state.pages.datasets = 1;
+    showDatasets(state, `set:${id}`);
     return render();
   }
   if (!manage) throw new Error("Project manager access is required.");

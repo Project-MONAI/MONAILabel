@@ -21,12 +21,12 @@ def known_sbsa_tag_warning(output: str) -> bool:
     if (
         platform.system() != "Linux"
         or platform.machine() != "aarch64"
-        or output.strip() != "nvidia-cusparselt-cu13 0.8.0 is not supported on this platform"
+        or output.strip() != "nvidia-cusparselt-cu13 0.8.1 is not supported on this platform"
     ):
         return False
     package = distribution("nvidia-cusparselt-cu13")
     wheel = package.read_text("WHEEL") or ""
-    if package.version != "0.8.0" or "Tag: py3-none-manylinux2014_sbsa" not in wheel.splitlines():
+    if package.version != "0.8.1" or "Tag: py3-none-manylinux2014_sbsa" not in wheel.splitlines():
         return False
     # The published filename is aarch64, but WHEEL says sbsa. Check the actual
     # ELF library rather than accepting arbitrary incompatible distributions.

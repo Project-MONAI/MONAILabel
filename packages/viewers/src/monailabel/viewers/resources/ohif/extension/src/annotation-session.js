@@ -13,6 +13,9 @@ limitations under the License.
 
 import { api } from "./api";
 import { panelSession } from "./panel-session";
+import { eventTarget } from "@cornerstonejs/core";
+import { Enums } from "@cornerstonejs/tools";
+import { maskRecovery } from "./drafts";
 import { MaskTransfer } from "./masks";
 import { initializeAnnotation } from "./initialize";
 
@@ -37,6 +40,28 @@ export function startAnnotationSession(servicesManager, assetId) {
       );
     try {
       if (!(await initializeAnnotation(s, api)) || s.closed) return;
+      const review =
+        new URLSearchParams(location.search).get("mode") === "review";
+      if (
+        !s.recovery &&
+        session.get(review ? "canReview" : "permission", false)
+      ) {
+        s.recovery = maskRecovery({
+          asset: s.asset,
+          review,
+          request: api,
+          read: () => s.transfer.read(),
+          write: (mask, proposalId) => {
+            if (session.get("busy", false))
+              throw new Error("Wait for the current operation.");
+            s.undo.push(s.transfer.read());
+            s.redo.length = 0;
+            s.proposal = proposalId ?? null;
+            s.transfer.write(mask);
+          },
+          notify: (value) => session.set("draft", value),
+        });
+      }
       session.set("ready", true);
       if (!s.welcomed) {
         s.welcomed = true;
@@ -131,8 +156,20 @@ export function startAnnotationSession(servicesManager, assetId) {
       load,
     ),
   ];
+  const modified = (event) => {
+    if (event.detail?.segmentationId === s.transfer?.id) s.recovery?.changed();
+  };
+  eventTarget.addEventListener(
+    Enums.Events.SEGMENTATION_DATA_MODIFIED,
+    modified,
+  );
   session.retry();
   return () => {
+    eventTarget.removeEventListener(
+      Enums.Events.SEGMENTATION_DATA_MODIFIED,
+      modified,
+    );
+    s.recovery?.close();
     s.closed = true;
     subscriptions.forEach(({ unsubscribe }) => unsubscribe());
   };

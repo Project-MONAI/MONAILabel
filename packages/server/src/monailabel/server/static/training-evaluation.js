@@ -32,7 +32,7 @@ export function trainingEvaluation(form, { state, learner }) {
     host.querySelector("[data-evaluation-hint]").textContent = percentage
       ? "Reserves approved source groups for evaluation; no separate dataset is needed."
       : choice.value === "none"
-        ? "Uses approved training samples. No held-out score will be reported; existing evaluation reservations stay excluded."
+        ? "Uses all eligible training cases. To compare this model later, you’ll need separate evaluation data. Previously reserved cases stay excluded."
         : sets.find((s) => s.id === choice.value)?.archived
           ? "Restore this set or choose another."
           : "Uses the same evaluation images each run.";

@@ -72,6 +72,16 @@ class HttpChat:
             if not tools:
                 raise DomainError("A required tool call needs at least one available tool.")
             payload["tool_choice"] = {"type": "any"} if native else "required"
+            if (
+                self.config.provider == "local"
+                and self.config.variant == "4b"
+                and self.config.thinking is None
+            ):
+                # Workflow discovery only selects a skill. Nano can spend its
+                # entire budget reasoning here; the required-tool decoder then
+                # returns HTTP 500 because there is no final tool content.
+                # Keep reasoning for the subsequent action and honor overrides.
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Content-Type": "application/json"}
         if native:
             headers["anthropic-version"] = "2023-06-01"

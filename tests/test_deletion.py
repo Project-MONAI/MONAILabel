@@ -231,3 +231,249 @@ def test_cancelled_worker_cannot_publish_after_project_deletion(http, client, se
         service.jobs.close()
     assert not service.store.list(ModelRecord, project["id"])
     assert not service.store.list(Job, project["id"])
+
+
+def imported_image(service, project_id, name, labels=()):
+    import io
+
+    from PIL import Image
+
+    from monailabel.core.models import ImageMetadata
+
+    stream = io.BytesIO()
+    Image.new("RGB", (4, 4), "gray").save(stream, format="PNG")
+    return service.datasets.import_content(
+        project_id, ImageMetadata(name=name), stream.getvalue(), source_labels=list(labels)
+    )
+
+
+def test_imported_viewer_mask_and_last_synthetic_sample_cleanup(http, client):
+    project_id = client.post("/api/demo")["project_id"]
+    prefix = f"/api/projects/{project_id}"
+    fixtures = [a["id"] for a in client.get(prefix + "/assets")]
+    service = http.app.state.services
+    service.dataset_templates.ensure_labels(project_id, {1: "Spleen", 2: "Liver"})
+    asset = imported_image(service, project_id, "scan.png")
+    labels = {label["name"]: label["id"] for label in client.get(prefix)["labels"]}
+    spleen, liver = labels["Spleen"], labels["Liver"]
+    path = f"/api/assets/{asset.id}/review-mask"
+    response = http.post(
+        path,
+        params={"base_revision": 0, "covered_labels": [0, 1, 2, spleen, liver]},
+        content=bytes([spleen]) + bytes(15),
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["covered_labels"] == [0, spleen, liver]
+    report = client.get(f"/api/annotations/{response.json()['id']}/quality")
+    assert [row["name"] for row in report["structures"]] == ["Spleen", "Liver"]
+    assert report["structures"][1]["flags"] == ["Empty"]
+    response = http.request("DELETE", prefix + "/assets", json={"asset_ids": fixtures[:-1]})
+    assert response.status_code == 200
+    assert len(client.get(prefix)["labels"]) == 5
+    assert http.delete(f"/api/assets/{fixtures[-1]}").status_code == 200
+    assert [label["id"] for label in client.get(prefix)["labels"]] == [0, spleen, liver]
+
+
+def test_imported_viewer_mask_keeps_painted_and_declared_demo_labels(http, client):
+    project_id = client.post("/api/demo")["project_id"]
+    service = http.app.state.services
+    spleen = service.dataset_templates.ensure_labels(project_id, {1: "Spleen"})[1]
+    asset = imported_image(service, project_id, "scan.png", ["Structure B"])
+    response = http.post(
+        f"/api/assets/{asset.id}/review-mask",
+        params={"base_revision": 0, "covered_labels": [0, 1, 2, spleen]},
+        content=bytes([1, spleen]) + bytes(14),
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["covered_labels"] == [0, 1, 2, spleen]
+
+
+def test_delete_cleans_imported_structures_defaults_and_never_reuses_ids(
+    http, client, tmp_path, monkeypatch
+):
+    from monailabel.core.models import Project
+    from monailabel.core.video import VideoImport, VideoMetadata
+
+    service = http.app.state.services
+    project = client.post("/api/projects", {"name": "Mixed sources"})
+    prefix = f"/api/projects/{project['id']}"
+    clip = tmp_path / "synthetic.avi"
+    clip.write_bytes(b"synthetic video fixture")
+    monkeypatch.setattr(
+        "monailabel.server.video.assets.probe_video",
+        lambda path: VideoMetadata(
+            width=4, height=4, timestamps=[0.0], duration=1, codec="fixture"
+        ),
+    )
+    video = service.videos.import_file(
+        project["id"], VideoImport(name=clip.name, group_id="procedure", labels=["Snare"]), clip
+    )
+    assert video.source_labels == ["snare"]
+    spleen = service.dataset_templates.ensure_labels(project["id"], {1: "Spleen"})[1]
+    image = imported_image(service, project["id"], "spleen.png", ["spleen"])
+    model = ModelRecord(
+        project_id=project["id"], name="Promptable base", provider="fixture", label_ids=[0]
+    )
+    with service.store.transaction() as session:
+        session.insert(model)
+        current = session.get(Project, project["id"])
+        session.update(current.model_copy(update={"defaults": {1: model.id, spleen: model.id}}))
+    assert (
+        http.request("DELETE", prefix + "/assets", json={"asset_ids": [video.id]}).status_code
+        == 200
+    )
+    current = client.get(prefix)
+    assert [(label["id"], label["name"]) for label in current["labels"]] == [
+        (0, "Background"),
+        (spleen, "Spleen"),
+    ]
+    assert current["defaults"] == {str(spleen): model.id}
+    assert current["protocol_version"] == project["protocol_version"]
+    assert client.get(f"/api/assets/{image.id}")["source_labels"] == ["spleen"]
+    assert http.delete(f"/api/assets/{image.id}").status_code == 200
+    cleared = client.get(prefix)
+    assert [label["id"] for label in cleared["labels"]] == [0]
+    assert cleared["defaults"] == {}
+    assert service.store.get(ModelRecord, model.id) == model
+    # Old downloaded masks must never silently acquire a different structure name.
+    liver = service.dataset_templates.ensure_labels(project["id"], {1: "Liver"})[1]
+    assert liver > spleen
+    assert [label["name"] for label in client.get(prefix)["labels"]] == ["Background", "Liver"]
+
+
+def test_partial_delete_preserves_shared_structure_then_clears_last_legacy_sample(http, client):
+    project = client.post(
+        "/api/projects",
+        {
+            "name": "Shared targets",
+            "labels": [{"id": 0, "name": "Background"}, {"id": 9, "name": "Spleen"}],
+        },
+    )
+    service = http.app.state.services
+    first = imported_image(service, project["id"], "first.png", ["Spleen"])
+    second = imported_image(service, project["id"], "second.png", ["Spleen"])
+    assert http.delete(f"/api/assets/{first.id}").status_code == 200
+    assert [label["id"] for label in client.get(f"/api/projects/{project['id']}")["labels"]] == [
+        0,
+        9,
+    ]
+    # Existing workspace records have no provenance field. Last-sample deletion
+    # still clears their unused definitions rather than leaving stale structures.
+    with service.store.transaction() as session:
+        session.update(second.model_copy(update={"source_labels": []}))
+    assert http.delete(f"/api/assets/{second.id}").status_code == 200
+    assert [label["id"] for label in client.get(f"/api/projects/{project['id']}")["labels"]] == [0]
+
+
+def test_deletion_keeps_saved_model_targets_and_other_project_labels(http, client):
+    from monailabel.core.evaluation import EvaluationSet
+    from monailabel.core.models import Learner, Project
+
+    project = client.post(
+        "/api/projects",
+        {
+            "name": "Keep model",
+            "labels": [
+                {"id": 0, "name": "Background"},
+                {"id": 1, "name": "Snare"},
+                {"id": 2, "name": "Spleen"},
+            ],
+        },
+    )
+    other = client.post("/api/projects", {"name": "Unrelated", "labels": project["labels"]})
+    service = http.app.state.services
+    image = imported_image(service, project["id"], "source.png")
+    model = ModelRecord(
+        project_id=project["id"], name="Fixed targets", provider="fixture", label_ids=[0, 1]
+    )
+    evaluation = EvaluationSet(
+        project_id=project["id"],
+        name="Model evaluation",
+        cohort_groups=[image.group_id],
+        member_groups=[image.group_id],
+    )
+    learner = Learner(
+        project_id=project["id"],
+        name="Retained setup",
+        recipe="fixture",
+        label_ids=[0, 1],
+        protocol_version=project["protocol_version"],
+        evaluation_set_id=evaluation.id,
+    )
+    with service.store.transaction() as session:
+        for record in (model, evaluation, learner):
+            session.insert(record)
+    assert http.delete(f"/api/assets/{image.id}").status_code == 200
+    assert [label["id"] for label in client.get(f"/api/projects/{project['id']}")["labels"]] == [
+        0,
+        1,
+    ]
+    assert service.store.get(Project, other["id"]).labels == Project.model_validate(other).labels
+
+    assert service.store.get(EvaluationSet, evaluation.id).member_groups == []
+
+
+def test_deletion_checks_historical_masks_not_just_latest_coverage(http, client):
+    import numpy as np
+
+    from monailabel.core.models import Annotation
+
+    project = client.post(
+        "/api/projects",
+        {
+            "name": "Mask history",
+            "labels": [
+                {"id": 0, "name": "Background"},
+                {"id": 1, "name": "Snare"},
+                {"id": 2, "name": "Spleen"},
+            ],
+        },
+    )
+    service = http.app.state.services
+    removed = imported_image(service, project["id"], "remove.png", ["Snare"])
+    kept = imported_image(service, project["id"], "keep.png", ["Spleen"])
+    mask = np.zeros((4, 4), dtype=np.uint8)
+    mask[0, 0] = 1
+    annotation = Annotation(
+        project_id=project["id"],
+        asset_id=kept.id,
+        revision=1,
+        mask_key=service.artifacts.put_array(mask),
+        covered_labels=[0, 2],
+        reviewer="fixture",
+    )
+    with service.store.transaction() as session:
+        session.insert(annotation)
+    assert http.delete(f"/api/assets/{removed.id}").status_code == 200
+    assert [label["id"] for label in client.get(f"/api/projects/{project['id']}")["labels"]] == [
+        0,
+        1,
+        2,
+    ]
+    np.testing.assert_array_equal(service.artifacts.array(annotation.mask_key), mask)
+
+
+def test_asset_deletion_removes_indirect_job_logs_and_receipts(http, client):
+    from monailabel.core.chat import Conversation, ToolExecution
+    from monailabel.core.models import JobLog
+
+    project = client.post("/api/projects", {"name": "Related records"})
+    service = http.app.state.services
+    image = imported_image(service, project["id"], "source.png")
+    job = Job(
+        project_id=project["id"],
+        kind="annotate",
+        request={"asset_id": image.id},
+        status=JobStatus.SUCCEEDED,
+    )
+    log = JobLog(project_id=project["id"], job_id=job.id, sequence=1, message="Completed")
+    conversation = Conversation(project_id=project["id"], user_id="fixture", asset_id=image.id)
+    receipt = ToolExecution(
+        project_id=project["id"], conversation_id=conversation.id, request_hash="fixture"
+    )
+    with service.store.transaction() as session:
+        for record in (job, log, conversation, receipt):
+            session.insert(record)
+    assert http.delete(f"/api/assets/{image.id}").status_code == 200
+    for model in (Job, JobLog, Conversation, ToolExecution):
+        assert not service.store.list(model, project["id"])

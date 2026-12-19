@@ -14,37 +14,37 @@
     },
     {
       "name": "qupath",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "system": "Linux",
       "machine": "x86_64",
-      "url": "https://github.com/qupath/qupath/releases/download/v0.7.0/QuPath-v0.7.0-Linux.tar.xz",
+      "url": "https://github.com/qupath/qupath/releases/download/v0.7.1/QuPath-v0.7.1-Linux.tar.xz",
       "executable": "*/bin/QuPath",
-      "checksum": "6020de77077b8b8651a741ec03e37ae6bee9bfa8f67bfd38e903c8d53b4feb09bc9b484e7cc7b057977a70d7fedac85414df41703bcb8b702c32c8ba6bbb0b49",
-      "algorithm": "sha512",
+      "checksum": "5892ad283d9b574371064b26cc7c0be63d5c4c67d36576b06f2fe3857eb30a3f",
+      "algorithm": "sha256",
       "archive": "tar"
     },
     {
       "name": "qupath",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "system": "Linux",
       "machine": "arm64",
-      "url": "https://codeload.github.com/qupath/qupath/tar.gz/04ccfa4fb7d43e9b566393e08e83690b72248d44",
+      "url": "https://codeload.github.com/qupath/qupath/tar.gz/e0df3f61c833a728e72a79d388251fcbb2c9a0be",
       "executable": "*/bin/QuPath",
-      "checksum": "3ef9fcd5ab835ac0e0657acde8458990e39ef63c8f6e05c3881444a985f78dbd",
+      "checksum": "ac8353013cd03633763a3b238713bd187ce22067f59191b8c8c518f94fef404c",
       "algorithm": "sha256",
       "archive": "tar",
       "build": "qupath"
     },
     {
       "name": "qupath",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "system": "Windows",
       "machine": "x86_64",
-      "url": "https://github.com/qupath/qupath/releases/download/v0.7.0/QuPath-v0.7.0-Windows.zip",
-      "checksum": "5839743281d11eca1ac55c87ddcf92c89a30cba7ba2060f162036b0514b1e30c",
+      "url": "https://github.com/qupath/qupath/releases/download/v0.7.1/QuPath-v0.7.1-Windows.zip",
+      "checksum": "c292f2225d922fbba768994a1a76c23f34ee87d5a2359a7fcb555714153fad56",
       "algorithm": "sha256",
       "archive": "zip",
-      "executable": "QuPath-0.7.0.exe"
+      "executable": "QuPath-0.7.1.exe"
     }
   ],
   "discovery": {

@@ -130,6 +130,14 @@ def test_compare_models_prepares_references_without_manual_snapshot(client, http
     messages = [entry["message"] for entry in client.get(f"/api/jobs/{job['id']}/logs")["entries"]]
     assert messages[0] == "Evaluation queued."
     assert messages[-1] == "Evaluation completed. Report saved."
+    assert client.get(f"/api/jobs/{job['id']}")["progress_message"] == (
+        "Mean Dice was 1.0000 for the candidate and 1.0000 for the baseline."
+    )
+    advice = client.post(f"/api/projects/{pid}/agents/learning?learner_id={learner['id']}")
+    assert advice["model_id"] == second["model_id"]
+    assert advice["evaluation_id"] == comparison["id"]
+    assert advice["new_cases"] == advice["regressions"] == 0
+    assert advice["differences"] == {"1": 0.0}
     assert "Evaluating model 1 of 2: Student." in messages
     assert "Evaluating model 2 of 2: Student." in messages
     assert any("held-out case 1 of 1" in message for message in messages)

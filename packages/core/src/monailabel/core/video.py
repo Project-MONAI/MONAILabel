@@ -58,6 +58,7 @@ class VideoAsset(Record):
     duration: float
     revision: int = 0
     annotation_id: str | None = None
+    source_labels: list[str] = Field(default_factory=list)
 
 
 class TrackKeyframe(Contract):

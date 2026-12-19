@@ -27,6 +27,7 @@ from monailabel.core.models import (
     Split,
 )
 from monailabel.core.ports import IGNORE_LABEL
+from monailabel.server.comparisons import Comparisons
 from monailabel.server.learning_data.arrays import SampleArrays
 from monailabel.server.lineage import training_identity
 from monailabel.server.models import Models
@@ -56,7 +57,10 @@ class ValidationScorer:
             raise DomainError("Evaluation references must cover the model's foreground structures.")
         validation = [s for s in snapshot.samples if s.split == Split.VALIDATION]
         if not validation:
-            raise DomainError("No reviewed evaluation cases were saved for this run.")
+            raise DomainError(
+                "No held-out cases were saved for this run. Choose an independent evaluation set.",
+                code="missing_references",
+            )
         if any(s.label_source != "reviewed" or not s.decision_id for s in validation):
             raise DomainError("Evaluation requires accepted reference annotations.")
         if model.provider in TOTAL_MODELS and any(
@@ -79,6 +83,9 @@ class ValidationScorer:
         label_ids: list[int],
         progress: Callable[[int, int], None],
         check_cancelled: Callable[[], None] = lambda: None,
+        *,
+        comparisons: Comparisons | None = None,
+        baseline: bool = False,
     ) -> tuple[ModelMetrics, dict[int, float]]:
         model = self.models.for_labels(model, label_ids)
         intersections = {label: 0 for label in label_ids}
@@ -93,6 +100,8 @@ class ValidationScorer:
                 if affine is None and sample.video_frame is None and sample.image_region is None:
                     affine = self.store.get(Asset, sample.asset_id).affine
                 predicted = self.models.predict(project, model, image, project.instructions, affine)
+                if comparisons is not None:
+                    comparisons.add(index, reference, predicted, label_ids, baseline=baseline)
                 coverage = reference != IGNORE_LABEL
                 for label in label_ids:
                     truth, output = reference == label, (predicted == label) & coverage

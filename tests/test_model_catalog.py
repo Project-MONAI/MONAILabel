@@ -156,7 +156,7 @@ def test_preset_exposes_all_available_routes_and_keeps_the_selected_route(
 
 
 @pytest.mark.parametrize("gateway", [True, False])
-def test_gemini_preset_is_fixed_to_38(catalog_http, monkeypatch, gateway):
+def test_gemini_preset_selects_latest_standard_release(catalog_http, monkeypatch, gateway):
     from monailabel.providers.catalog.discovery import Catalog, CatalogModel
 
     monkeypatch.setenv("NV_INFERENCE_API_KEY", "fixture")
@@ -165,10 +165,11 @@ def test_gemini_preset_is_fixed_to_38(catalog_http, monkeypatch, gateway):
         "gemini-3.5-flash",
         "gemini-3.8-flash",
         "gemini-3.7-flash",
-        "gemini-4-flash",
+        "gemini-4-neon",
+        "gemini-4-carbon",
         "gemini-4-flash-preview",
         "gemini-4-flash-lite",
-        "gemini-4-pro",
+        "gemini-5-pro-preview",
         "gemini-4-flash-image",
     ]
 
@@ -186,8 +187,146 @@ def test_gemini_preset_is_fixed_to_38(catalog_http, monkeypatch, gateway):
 
     monkeypatch.setattr("monailabel.providers.catalog.presets.discover", discover)
     resolved = resolve_presets(tuple(s for s in HOSTED_PRESETS if s.key == "gemini-flash"))
-    expected = ("gcp/google/" if gateway else "") + "gemini-3.8-flash"
+    expected = ("gcp/google/" if gateway else "") + "gemini-4-carbon"
     assert resolved["gemini-flash"].config["model"] == expected
+    assert resolved["gemini-flash"].name == "Gemini 4 Carbon"
+
+
+def test_direct_carbon_takes_priority_over_gateway_neon(monkeypatch):
+    def models(service_id):
+        service = SERVICES[service_id]
+        identifier = "gemini-4-carbon" if service_id == "gemini" else "gcp/google/gemini-4-neon"
+        return {
+            identifier: CatalogModel(
+                identifier, identifier, service.provider, service.inference_url
+            )
+        }
+
+    monkeypatch.setattr("monailabel.providers.catalog.presets._available", models)
+    gemini = tuple(spec for spec in HOSTED_PRESETS if spec.key == "gemini-flash")
+    selected = resolve_presets(gemini)["gemini-flash"]
+    assert selected.config["model"] == "gemini-4-carbon"
+    assert selected.provider == SERVICES["gemini"].provider
+
+
+def test_newest_compatible_presets_use_account_catalogs_only(catalog_http, monkeypatch):
+    for service in SERVICES.values():
+        monkeypatch.delenv(service.token_env, raising=False)
+    calls = []
+
+    def handler(request):
+        assert request.method == "GET"
+        calls.append(request.url.host)
+        if request.url.host == "inference-api.nvidia.com":
+            rows = [
+                {"id": "route/gpt-6.2-astra"},
+                {"id": "route/gpt-6.3-astra", "supports_response_schema": False},
+                {"id": "route/bedrock-claude-fable-5-1-v1"},
+                {"id": "route/claude-opus-5"},
+                {"id": "route/gemini-4-neon"},
+                {"id": "route/gemini-4-carbon", "supports_vision": False},
+                {"id": "route/gemini-3.8-flash"},
+            ]
+        elif request.url.host == "api.openai.com":
+            rows = [{"id": "gpt-6.3-astra"}, {"id": "gpt-6-astra"}]
+        else:
+            assert request.url.host == "api.anthropic.com"
+            rows = [{"id": "claude-fable-5-2"}, {"id": "claude-fable-5-1"}]
+        return httpx.Response(200, json={"data": rows})
+
+    catalog_http(handler)
+    assert resolve_presets() == {} and not calls
+    monkeypatch.setenv("NV_INFERENCE_API_KEY", "disposable-key")
+    gateway = resolve_presets()
+    assert calls == ["inference-api.nvidia.com"]
+    assert {key: model.name for key, model in gateway.items()} == {
+        "nvidia-astra": "GPT-6.2 Astra",
+        "claude-fable": "Claude Fable 5.1",
+        "gemini-flash": "Gemini 4 Neon",
+    }
+    monkeypatch.setenv("OPENAI_API_KEY", "disposable-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "disposable-key")
+    resolved = resolve_presets()
+    assert resolved["nvidia-astra"].name == "GPT-6.3 Astra"
+    assert resolved["nvidia-astra"].config["token_env"] == "OPENAI_API_KEY"
+    assert resolved["claude-fable"].name == "Claude Fable 5.2"
+    assert resolved["claude-fable"].config["token_env"] == "ANTHROPIC_API_KEY"
+    assert resolved["gemini-flash"] == gateway["gemini-flash"]
+
+
+def test_opus_and_specialized_variants_cannot_substitute_for_fable(catalog_http, monkeypatch):
+    monkeypatch.setenv("NV_INFERENCE_API_KEY", "disposable-key")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    rows = [
+        {"id": "route/" + name, "supports_vision": True, "supports_response_schema": True}
+        for name in ("claude-opus-5", "claude-fable-5-2-preview", "claude-fable-5-2-audio")
+    ]
+    catalog_http(lambda request: httpx.Response(200, json={"data": rows}))
+    assert not resolve_presets(tuple(s for s in HOSTED_PRESETS if s.key == "claude-fable"))
+
+
+def test_demo_includes_only_standard_presets_and_starts_local(client, hosted_presets):
+    setup = client.post("/api/demo")
+    prefix = f"/api/projects/{setup['project_id']}"
+    project = client.get(prefix)
+    models = client.get(prefix + "/models")
+    assert {m["preset"] for m in models if m["preset"]} == {
+        "vista3d",
+        "totalsegmentator-ct",
+        "totalsegmentator-mr",
+        "sam2",
+        "medsam2",
+        "nninteractive",
+        "nvidia-astra",
+        "claude-fable",
+        "gemini-flash",
+    }
+    assert len(models) == 9
+    assert project["defaults"] == {}
+    assert project["annotation_model_id"] == next(
+        m["id"] for m in models if m["preset"] == "vista3d"
+    )
+    hosted_presets.ensure(setup["project_id"])
+    assert client.get(prefix + "/models") == models
+    assert client.get(prefix) == project
+
+
+@pytest.mark.parametrize("preload", [False, True])
+def test_legacy_demo_retires_only_the_old_rule(client, http, hosted_presets, preload, monkeypatch):
+    project_id = client.post("/api/demo")["project_id"]
+    service = http.app.state.services
+    original = service.store.get(Project, project_id)
+    legacy = ModelRecord(
+        project_id=project_id, name="Legacy rule", provider="threshold", label_ids=[0, 1, 2]
+    )
+    with service.store.transaction() as session:
+        session.insert(legacy)
+        if not preload:
+            hosted = next(
+                m for m in session.list(ModelRecord, project_id) if m.preset == "nvidia-astra"
+            )
+            session.update(hosted.model_copy(update={"connection_mode": "manual"}))
+            monkeypatch.setattr(
+                hosted_presets, "manual_available", lambda _: pytest.fail("Preloading is disabled")
+            )
+        session.update(
+            original.model_copy(
+                update={
+                    "annotation_model_id": legacy.id,
+                    "defaults": {1: legacy.id, 2: original.annotation_model_id},
+                }
+            )
+        )
+    hosted_presets.enabled = preload
+    hosted_presets.ensure(project_id)
+    saved = service.store.get(Project, project_id)
+    assert saved.defaults == {2: original.annotation_model_id}
+    assert saved.annotation_model_id is None
+    assert saved.version > original.version
+    assert service.store.get(ModelRecord, legacy.id).archived
+    assert all(model.id != legacy.id for model in service.models.available(project_id))
+    hosted_presets.ensure(project_id)
+    assert saved == service.store.get(Project, project_id)
 
 
 @pytest.mark.parametrize("manual", [False, True])
@@ -238,7 +377,7 @@ def test_gemini_38_replaces_old_automatic_preset_and_preserves_manual_choice(
 
 
 @pytest.mark.parametrize("gateway", ["all", "partial", "forbidden", "missing"])
-def test_presets_prefer_gateway_and_fall_back_per_model(catalog_http, monkeypatch, gateway):
+def test_presets_prefer_gateway_at_equal_version(catalog_http, monkeypatch, gateway, preset_ids):
     for service in SERVICES.values():
         monkeypatch.setenv(service.token_env, "disposable-key")
     if gateway == "missing":
@@ -253,12 +392,13 @@ def test_presets_prefer_gateway_and_fall_back_per_model(catalog_http, monkeypatc
                 return httpx.Response(403, text="credential-not-exposed")
             specs = HOSTED_PRESETS if gateway == "all" else HOSTED_PRESETS[:1]
             return httpx.Response(
-                200, json={"data": [{"id": ("gateway/provider/" + s.direct_model)} for s in specs]}
+                200,
+                json={"data": [{"id": ("gateway/provider/" + preset_ids[s.key])} for s in specs]},
             )
         if request.url.host == "api.openai.com":
             return httpx.Response(200, json={"data": [{"id": "gpt-6-astra"}]})
         if request.url.host == "api.anthropic.com":
-            return httpx.Response(200, json={"data": [{"id": "claude-opus-5"}]})
+            return httpx.Response(200, json={"data": [{"id": "claude-fable-5-2"}]})
         return httpx.Response(
             200,
             json={
@@ -274,15 +414,15 @@ def test_presets_prefer_gateway_and_fall_back_per_model(catalog_http, monkeypatc
     catalog_http(handler)
     resolved = resolve_presets()
     assert len(resolved) == 3
-    if gateway == "all":
-        assert calls == ["inference-api.nvidia.com"]
-    else:
-        assert calls.count("api.openai.com") == (0 if gateway == "partial" else 1)
+    assert calls.count("api.openai.com") == 1
+    assert calls.count("api.anthropic.com") == 1
+    assert calls.count("generativelanguage.googleapis.com") == 1
+    assert calls.count("inference-api.nvidia.com") == int(gateway != "missing")
     for spec in HOSTED_PRESETS:
         selected = resolved[spec.key]
         via_gateway = gateway == "all" or (gateway == "partial" and spec.key == "nvidia-astra")
         assert selected.config["model"] == (
-            ("gateway/provider/" + spec.direct_model) if via_gateway else spec.direct_model
+            ("gateway/provider/" + preset_ids[spec.key]) if via_gateway else preset_ids[spec.key]
         )
         assert (
             selected.config["token_env"]
@@ -361,7 +501,7 @@ def test_retired_sol_preserves_history_and_imports_and_migrates_defaults(
 
 
 def test_preset_provider_change_is_scoped_named_and_preserves_history(
-    http, hosted_presets, catalog_http, monkeypatch
+    http, hosted_presets, catalog_http, monkeypatch, preset_ids
 ):
     from monailabel.server.models.presets import Presets
 
@@ -372,9 +512,9 @@ def test_preset_provider_change_is_scoped_named_and_preserves_history(
             json={
                 "data": [
                     {
-                        "id": ("gateway/provider/" + s.direct_model)
+                        "id": ("gateway/provider/" + preset_ids[s.key])
                         if request.url.host == "inference-api.nvidia.com"
-                        else s.direct_model
+                        else preset_ids[s.key]
                     }
                     for s in HOSTED_PRESETS
                 ]

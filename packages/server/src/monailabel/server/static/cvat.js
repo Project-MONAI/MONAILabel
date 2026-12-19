@@ -11,6 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { annotationGuide } from "./ui.js";
 import { randomId } from "./random-id.js";
 
 const $ = (s) => document.querySelector(s);
@@ -469,6 +470,7 @@ function configureModel() {
     button.dataset.mode = mode;
     button.title = label;
     button.setAttribute("aria-label", label);
+    button.disabled = true;
     button.setAttribute("aria-pressed", "false");
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
@@ -493,6 +495,7 @@ function configureModel() {
     ...names.map((name) => new Option(name, name)),
   );
   $("#target-object").hidden = !Object.keys(inputs).length;
+  $('label[for="target-object"]').hidden = $("#target-object").hidden;
 }
 function syncInteraction() {
   refreshObjects();
@@ -517,8 +520,9 @@ function syncInteraction() {
       String(inputMode === button.dataset.mode),
     );
   }
-  $("#update-frame").disabled = disabled || !hasTarget;
-  $("#track-range").disabled = disabled || !hasTarget;
+  const canUpdate = hasTarget && !!selectedModel();
+  $("#update-frame").disabled = disabled || !canUpdate;
+  $("#track-range").disabled = disabled || !canUpdate;
   $("#update-options summary").setAttribute("aria-disabled", String(disabled));
   const interactive = !!selectedModel()?.interaction?.video_scopes?.length;
   const options = {
@@ -712,6 +716,7 @@ $("#track-range").onclick = safely(() => updateVideo(true));
 async function start() {
   info = await api(`/cvat/editors/${editorId}`);
   $("#title").textContent = info.video.name;
+  $("aside h2").insertAdjacentHTML("afterend", annotationGuide(info.project));
   $("#revision").textContent =
     `Revision ${info.editor.base_revision} · ${info.editor.mode}`;
   $("#back").href = `/datasets?project=${info.project.id}`;

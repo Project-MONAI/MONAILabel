@@ -14,17 +14,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from chat_fixture import call as tool
 
 from monailabel.core.chat import ChatMessage, ToolCall, ToolDefinition
 from monailabel.core.errors import DomainError
 from monailabel.providers.chat.config import CoordinatorConfig
 from monailabel.providers.chat.http import HttpChat
-
-
-def tool(name, **arguments):
-    return ChatMessage(
-        role="assistant", tool_calls=[ToolCall(id=uuid4().hex, name=name, arguments=arguments)]
-    )
 
 
 def test_real_tool_contract_with_conversation_followup_and_idempotency(http, client, seeded):
@@ -57,6 +52,23 @@ def test_real_tool_contract_with_conversation_followup_and_idempotency(http, cli
     )  # Completed calls stay in the audit, not defaults.
     reused = http.post("/api/assistant", json=dict(request, message="Different work"))
     assert reused.status_code == 409
+
+
+def test_misrouted_model_preference_cannot_start_inference(http, client, seeded):
+    setup, assets = seeded
+    prefix = f"/api/projects/{setup['project_id']}"
+    http.app.state.services.assistants.provider.queue = [
+        tool("annotate", model_id=setup["baseline_id"], scope="full")
+    ]
+    response = http.post(
+        prefix + "/assistant",
+        json={
+            "message": "Use Astra for annotation from now on",
+            "context": {"asset_id": assets[0]["id"]},
+        },
+    )
+    assert response.status_code == 422 and "request inference separately" in response.text
+    assert not client.get(prefix + "/jobs")
 
 
 def test_conversation_cannot_cross_user_or_sample(http, client, seeded):
@@ -123,7 +135,11 @@ def test_coordinator_cannot_invent_geometry_or_skip_revision_check(http, client,
     assert client.get(f"/api/projects/{setup['project_id']}/jobs") == []
 
 
-def test_workspace_context_omits_model_credentials(http, client, seeded):
+def test_workspace_context_omits_model_credentials(http, client, seeded, monkeypatch):
+    monkeypatch.setenv(
+        "MONAILABEL_MODEL_KEY_ENDPOINTS",
+        '{"PRIVATE_MODEL_KEY": "https://example.test/v1/chat/completions"}',
+    )
     setup, _ = seeded
     planner = http.app.state.services.assistants.provider
     planner.queue = [ChatMessage(role="assistant", content="Ready.")]
@@ -279,6 +295,53 @@ def test_transport_errors_are_safe_and_never_fall_back_to_rules(status, result):
     with pytest.raises(DomainError) as error:
         chat.complete([ChatMessage(role="user", content="create snapshot")], [])
     assert "secret upstream body" not in str(error.value)
+
+
+@pytest.mark.parametrize("thinking", [None, True, False])
+def test_nano_skill_discovery_reserves_output_for_the_required_tool(thinking):
+    payloads = []
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "id": "skill",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "load_skill",
+                                        "arguments": '{"name":"radiology"}',
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ],
+            },
+        )
+
+    chat = HttpChat(
+        CoordinatorConfig(variant="4b", thinking=thinking),
+        transport=httpx.MockTransport(respond),
+    )
+    tools = [
+        ToolDefinition(
+            name="load_skill", description="Choose a workflow", parameters={"type": "object"}
+        )
+    ]
+    messages = [ChatMessage(role="user", content="try now")]
+    assert chat.complete(messages, tools, require_tool=True).tool_calls[0].name == "load_skill"
+    chat.complete(messages, tools)
+    assert payloads[0]["chat_template_kwargs"] == {"enable_thinking": thinking is True}
+    assert payloads[1]["chat_template_kwargs"] == {"enable_thinking": thinking is not False}
+    assert payloads[0]["tool_choice"] == "required"
+    assert payloads[1]["tool_choice"] == "auto"
 
 
 @pytest.mark.parametrize("status", [500, 502, 503, 504])

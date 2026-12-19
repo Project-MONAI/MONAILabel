@@ -17,6 +17,7 @@ from pydantic import Field
 
 from monailabel.core.errors import DomainError
 from monailabel.core.evaluation import (
+    EvaluationSet,
     EvaluationSetCreate,
     EvaluationSetDelete,
     EvaluationSetExtend,
@@ -110,6 +111,11 @@ def register(registry: ToolRegistry) -> None:
         )
 
     def delete(args: DeleteArgs) -> AssistantReply:
+        record = ctx.service.store.get(EvaluationSet, args.set_id)
+        command = " ".join(ctx.message.casefold().split()).rstrip(".!")
+        name = " ".join(record.name.casefold().split())
+        if record.project_id != ctx.project.id or command != f"delete evaluation set {name}":
+            raise DomainError("Say “Delete evaluation set” followed by the exact set name.")
         ctx.service.evaluation_sets.delete(
             ctx.project.id, args.set_id, EvaluationSetDelete(base_version=args.base_version)
         )
@@ -164,8 +170,8 @@ def register(registry: ToolRegistry) -> None:
         return
     registry.add(
         "review_saved_annotations",
-        "Change saved annotation review decisions directly in the workspace, without a "
-        "viewer. Good=accepted, Needs changes=changes_requested, Reset to pending=pending. "
+        "Preview a decision on saved annotations. The user must confirm it in the workspace. "
+        "Good=accepted, Needs changes=changes_requested, Reset to pending=pending. "
         "Use scope=pending for explicitly requested all pending reviews; otherwise selected"
         " annotation_ids. scope=all/accepted/changes_requested only when that group was "
         "explicitly requested. For imported evaluation samples, use dataset_use=evaluation. "
@@ -209,20 +215,17 @@ def review(ctx: ToolContext, args: ReviewArgs) -> AssistantReply:
             ReviewTarget(annotation_id=i, decision_id=decisions[i].id if i in decisions else None)
             for i in identifiers
         ]
-    result = (
-        ctx.service.reviews.decide_batch(
-            project_id,
-            BatchReviewRequest(items=items, verdict=args.verdict, comment=args.comment),
-            ctx.user,
+    if not items:
+        return AssistantReply(
+            assistant="review",
+            message="No saved reviews match this selection.",
+            data={"page": "review"},
         )
-        if items
-        else []
-    )
-    label = {"accepted": "Good", "changes_requested": "Needs changes", "pending": "Pending review"}[
-        args.verdict
-    ]
+    if len(items) > 10000 or len(set(identifiers)) != len(items):
+        raise DomainError("Select up to 10,000 distinct saved annotations.")
+    preview = BatchReviewRequest(items=items, verdict=args.verdict, comment=args.comment)
     return AssistantReply(
         assistant="review",
-        message=f"Marked {len(result)} saved reviews as {label}.",
-        data={"page": "review"},
+        message="Check the proposed decision and revisions in Reviews. Confirm to apply changes.",
+        data={"page": "review", "review_preview": preview.model_dump(mode="json")},
     )

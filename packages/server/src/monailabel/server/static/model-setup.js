@@ -58,7 +58,7 @@ export function setupModel(ui, path = "") {
               "token_env",
               "text",
               `required value="${esc(typeof defaultEnv === "function" ? defaultEnv() : defaultEnv)}"`,
-              "Enter the variable name, not the secret. The server resolves it when the model runs.",
+              "Enter the variable name only. The server operator must allow this key for the exact service URL.",
             )
           : mode === "saved"
             ? selectField(
@@ -123,7 +123,7 @@ export function setupModel(ui, path = "") {
       "Add a model",
       `<p class="muted">What would you like to do?</p><div class="setup-paths">
       <button type="button" data-action="model" data-id="hosted"><strong>Use a hosted vision model</strong><span>Choose from compatible models available through your API key.</span></button>
-      <button type="button" data-action="model" data-id="endpoint"><strong>Use an existing segmentation model</strong><span>Connect a deployed U-Net, Hugging Face segmentation endpoint, or another mask service.</span></button>
+      ${state.user.is_admin ? '<button type="button" data-action="model" data-id="endpoint"><strong>Use an existing segmentation model</strong><span>Connect a deployed U-Net, Hugging Face segmentation endpoint, or another mask service.</span></button>' : '<p class="muted">Ask a workspace administrator to connect a custom service.</p>'}
       <button type="button" data-action="model" data-id="learner"><strong>Train a project model</strong><span>Train U-Net or nnU-Net v2 using your reviewed annotations.</span></button>
       </div>`,
       async () => false,

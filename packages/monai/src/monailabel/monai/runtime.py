@@ -318,9 +318,7 @@ class ImageUNetSegmenter:
     def __init__(self, state: dict[str, JsonValue], artifacts: BinaryArtifacts):
         self.state, self.artifacts = state, artifacts
 
-    def predict(
-        self, image: Image, labels: list[Label], prompt: str, model: ModelRecord
-    ) -> Prediction:
+    def _logits(self, image: Image, model: ModelRecord) -> torch.Tensor:
         config = UNetConfig.model_validate(self.state["config"])
         validate_image(image, config)
         with execution(), torch.inference_mode():
@@ -340,9 +338,47 @@ class ImageUNetSegmenter:
                 sw_device=device,
                 device="cpu",
             )
-            indices = cast(torch.Tensor, logits).argmax(dim=1)[0].numpy()
-            mask = np.asarray(model.label_ids, dtype=np.uint8)[indices]
-            return Prediction(mask)
+            return cast(torch.Tensor, logits)[0]
+
+    def predict(
+        self, image: Image, labels: list[Label], prompt: str, model: ModelRecord
+    ) -> Prediction:
+        indices = self._logits(image, model).argmax(dim=0).numpy()
+        return Prediction(np.asarray(model.label_ids, dtype=np.uint8)[indices])
+
+    @torch.inference_mode()
+    def regional_entropy(
+        self, image: Image, affine: list[list[float]] | None, model: ModelRecord
+    ) -> dict[int, tuple[float, int | None]]:
+        config = UNetConfig.model_validate(self.state["config"])
+        if config.spacing is not None:
+            if affine is None:
+                raise DomainError("Physical preprocessing requires source geometry.")
+            data, _ = prepare_volume(Volume(image, affine), config.spacing, config.intensity_window)
+            image = np.asarray(data["image"][0], dtype=np.float32)[..., None]
+        logits = self._logits(image, model)
+        # Bound temporary memory to spatial maps instead of a second full class tensor.
+        normalizer = torch.logsumexp(logits, dim=0)
+        entropy = torch.zeros_like(normalizer)
+        for channel in logits:
+            log_probability = channel - normalizer
+            entropy -= log_probability.exp() * log_probability
+        if not torch.isfinite(entropy).all():
+            raise DomainError("The trained model produced non-finite probabilities.")
+        size = tuple(min(32, s) for s in entropy.shape)
+        pool = (
+            torch.nn.functional.avg_pool3d if entropy.ndim == 3 else torch.nn.functional.avg_pool2d
+        )
+        result: dict[int, tuple[float, int | None]] = {}
+        for channel, label in zip(logits, model.label_ids, strict=True):
+            field = entropy * (channel - normalizer).exp() if label else entropy
+            patches = pool(field[None, None], size, ceil_mode=True, count_include_pad=False)[0, 0]
+            plane = None
+            if entropy.ndim == 3 and config.spacing is None:
+                k = int(patches.argmax().item()) % patches.shape[2]
+                plane = min(entropy.shape[2] - 1, k * size[2] + size[2] // 2)
+            result[label] = (float(patches.max().item()), plane)
+        return result
 
 
 class UNetTrainer(ImageUNetTrainer):

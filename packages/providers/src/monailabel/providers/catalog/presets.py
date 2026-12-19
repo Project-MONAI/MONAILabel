@@ -13,12 +13,14 @@
 
 import logging
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from pydantic import JsonValue
 
 from monailabel.core.errors import DomainError
+from monailabel.providers.catalog.compatibility import base_model, gateway_model
 from monailabel.providers.catalog.discovery import CatalogModel, discover
 from monailabel.providers.catalog.services import SERVICES, HostedService, ServiceId
 from monailabel.providers.vision import VisionProvider
@@ -29,47 +31,59 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class PresetSpec:
     key: str
-    name: str
     direct_service: ServiceId
-    direct_model: str
+    pattern: str
     reasoning_effort: str | None = None
     legacy_name: str | None = None
 
-    def matches_gateway(self, identifier: str) -> bool:
-        model = identifier.rsplit("/", 1)[-1].removeprefix("bedrock-").removesuffix("-v1")
-        return model == self.direct_model
+    def rank(self, model: str) -> tuple[int, int, int] | None:
+        """Only standard, compatible releases are eligible, never specialized variants."""
+        model = base_model(model)
+        match = re.fullmatch(self.pattern, model)
+        if not match:
+            return None
+        major, *minor = match.groups(default="0")
+        return int(major), int(minor[0]) if minor else 0, model_tier(model)
 
 
-# Existing preset keys are stable identities, including when the route changes.
+def model_tier(identifier: str) -> int:
+    # Gemini has several general-purpose models in a single generation.
+    return {"carbon": 4, "neon": 3, "pro": 2, "flash": 1}.get(identifier.rsplit("-", 1)[-1], 0)
+
+
+# Keep stored preset identities stable across version and provider changes.
 DEFAULT_HOSTED_PRESET = "nvidia-astra"
 HOSTED_PRESETS = (
     PresetSpec(
-        "nvidia-astra",
-        "GPT-6 Astra",
+        DEFAULT_HOSTED_PRESET,
         "openai",
-        "gpt-6-astra",
+        r"gpt-(\d+)(?:\.(\d+))?-astra",
         "high",
         "GPT-6 Astra · NVIDIA gateway (paid)",
     ),
-    PresetSpec(
-        "nvidia-claude-opus-5",
-        "Claude Opus 5",
-        "anthropic",
-        "claude-opus-5",
-    ),
-    PresetSpec(
-        "gemini-flash",
-        "Gemini 3.8 Flash",
-        "gemini",
-        "gemini-3.8-flash",
-    ),
+    PresetSpec("claude-fable", "anthropic", r"claude-fable-(\d+)(?:-(\d+))?"),
+    PresetSpec("gemini-flash", "gemini", r"gemini-(\d+)(?:\.(\d+))?-(?:carbon|neon|pro|flash)"),
 )
+
+# A saved Opus connection remains selectable in its original project. It never
+# becomes a Fable connection or gets provisioned for a new project.
+LEGACY_OPUS = PresetSpec("nvidia-claude-opus-5", "anthropic", r"claude-opus-(5)")
+SUPPORTED_PRESETS = (*HOSTED_PRESETS, LEGACY_OPUS)
 
 
 @dataclass(frozen=True)
 class PresetConnection:
     provider: VisionProvider
     config: dict[str, JsonValue]
+
+    @property
+    def name(self) -> str:
+        identifier = base_model(gateway_model(str(self.config["model"])))
+        if identifier.startswith("claude-fable-"):
+            return "Claude Fable " + identifier.removeprefix("claude-fable-").replace("-", ".")
+        if identifier.startswith("gpt-"):
+            return "GPT-" + identifier[4:].removesuffix("-astra") + " Astra"
+        return identifier.replace("-", " ").title()
 
 
 def _available(identifier: ServiceId) -> dict[str, CatalogModel]:
@@ -100,27 +114,28 @@ def connection(service: HostedService, model: CatalogModel) -> PresetConnection:
 def resolve_presets(
     specs: tuple[PresetSpec, ...] = HOSTED_PRESETS,
 ) -> dict[str, PresetConnection]:
-    gateway = _available("nvidia")
-    routes = {
-        spec.key: spec.direct_model
-        if spec.direct_model in gateway
-        else next((m for m in gateway if spec.matches_gateway(m)), None)
-        for spec in specs
-    }
-    missing = {s.direct_service for s in specs if routes[s.key] is None}
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        direct = dict(zip(sorted(missing), pool.map(_available, sorted(missing)), strict=True))
+    services: list[ServiceId] = ["nvidia", *sorted({spec.direct_service for spec in specs})]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        catalogs = dict(zip(services, pool.map(_available, services), strict=True))
     resolved = {}
     for spec in specs:
-        model = routes[spec.key]
-        if model:
-            selected = connection(SERVICES["nvidia"], gateway[model])
-        elif spec.direct_model in direct.get(spec.direct_service, {}):
-            selected = connection(
-                SERVICES[spec.direct_service], direct[spec.direct_service][spec.direct_model]
-            )
-        else:
+        choices = []
+        providers: tuple[ServiceId, ...] = ("nvidia", spec.direct_service)
+        for service_id in providers:
+            gateway = service_id == "nvidia"
+            for model in catalogs[service_id].values():
+                identifier = gateway_model(model.id) if gateway else model.id
+                rank = spec.rank(identifier)
+                if rank is None:
+                    continue
+                # Prefer the gateway for the same release, then its stable alias.
+                alias = base_model(identifier) == identifier
+                priority = (rank, gateway, alias, model.id == identifier, identifier)
+                choices.append((priority, service_id, model))
+        if not choices:
             continue
+        _, service_id, model = max(choices, key=lambda choice: choice[0])
+        selected = connection(SERVICES[service_id], model)
         if spec.reasoning_effort:
             selected.config["reasoning_effort"] = spec.reasoning_effort
         resolved[spec.key] = selected

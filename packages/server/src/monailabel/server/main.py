@@ -124,6 +124,8 @@ def main() -> None:
         app,
         host=args.host,
         port=args.port,
+        # Upload and viewer URLs can contain file names and patient identifiers.
+        access_log=False,
         ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
         ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
     )

@@ -19,15 +19,14 @@ from monailabel.client.client import Client
 
 def run_demo(client: Client, report: Callable[[str], None] = print) -> dict[str, Any]:
     setup = client.post("/api/demo")
-    project_id, baseline = setup["project_id"], setup["baseline_id"]
+    project_id = setup["project_id"]
+    prefix = f"/api/projects/{project_id}"
     report(f"Created synthetic NIfTI project: {project_id}")
     report("Fixture masks simulate human corrections in this automated demo only.")
-    assets = client.get(f"/api/projects/{project_id}/assets")
-    for asset in assets:
-        if asset["split"] == "pool":
-            continue
-        job = client.post(f"/api/assets/{asset['id']}/annotate", {"model_id": baseline})
-        proposal_id = client.wait(job["id"])["proposal_id"]
+    assets = client.get(prefix + "/assets")
+    first = next(asset for asset in assets if asset["split"] == "train")
+
+    def accept_fixture(asset: dict[str, Any], proposal_id: str | None = None) -> None:
         reference = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
         annotation = client.post(
             f"/api/assets/{asset['id']}/review",
@@ -46,7 +45,26 @@ def run_demo(client: Client, report: Callable[[str], None] = print) -> dict[str,
                 "comment": "Synthetic fixture verification only.",
             },
         )
-    snapshot = client.post(f"/api/projects/{project_id}/snapshots")
+
+    # Fit the comparison model locally before making any predictions. A hosted
+    # project default must never be invoked by this automated exercise.
+    accept_fixture(first)
+    initial = client.post(prefix + "/snapshots")
+    job = client.post(
+        prefix + "/train", {"snapshot_id": initial["id"], "name": "Single-case model"}
+    )
+    baseline = client.wait(job["id"])["model_id"]
+    client.request(
+        "PUT",
+        prefix + "/annotation-model",
+        {"model_id": baseline, "base_version": client.get(prefix)["version"]},
+    )
+    for asset in assets:
+        if asset["split"] == "pool" or asset["id"] == first["id"]:
+            continue
+        job = client.post(f"/api/assets/{asset['id']}/annotate", {"model_id": baseline})
+        accept_fixture(asset, client.wait(job["id"])["proposal_id"])
+    snapshot = client.post(prefix + "/snapshots")
     job = client.post(f"/api/projects/{project_id}/train", {"snapshot_id": snapshot["id"]})
     candidate = client.wait(job["id"])["model_id"]
     job = client.post(
@@ -86,24 +104,7 @@ def run_demo(client: Client, report: Callable[[str], None] = print) -> dict[str,
         },
     )
     selection = client.wait(job["id"])
-    reference = client.get(f"/api/assets/{pool['id']}/fixture")["mask"]
-    annotation = client.post(
-        f"/api/assets/{pool['id']}/review",
-        {
-            "base_revision": 0,
-            "proposal_id": proposal["id"],
-            "mask": reference,
-            "covered_labels": [0, 1, 2],
-            "reviewer": "synthetic-fixture-review",
-        },
-    )
-    client.post(
-        f"/api/annotations/{annotation['id']}/decision",
-        {
-            "verdict": "accepted",
-            "comment": "Synthetic fixture verification only.",
-        },
-    )
+    accept_fixture(pool, proposal["id"])
     client.post(f"/api/assets/{pool['id']}/assign-train")
     next_snapshot = client.post(f"/api/projects/{project_id}/snapshots")
     job = client.post(
@@ -120,6 +121,7 @@ def run_demo(client: Client, report: Callable[[str], None] = print) -> dict[str,
     report("Verified: active selection and a second training round using one newly reviewed case.")
     return {
         **setup,
+        "baseline_id": baseline,
         "snapshot_id": snapshot["id"],
         "model_id": candidate,
         "evaluation_id": evaluation_id,

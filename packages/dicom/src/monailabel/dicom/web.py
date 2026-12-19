@@ -33,17 +33,26 @@ INCLUDE_TAGS = "00100010,00100020,00080020,00081030,0008103E,00080050,00201209"
 
 
 def endpoint(value: str) -> str:
-    parts = urlsplit(value.strip())
+    value = value.strip()
+    try:
+        parts = urlsplit(value)
+        destination = httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        raise DomainError("Enter a valid HTTP(S) DICOMweb URL.") from None
     if (
         parts.scheme not in {"http", "https"}
         or not parts.hostname
+        or not destination.host
+        or destination.userinfo
+        or "\\" in value
+        or any(c.isspace() for c in value)
         or parts.username is not None
         or parts.password is not None
         or parts.query
         or parts.fragment
     ):
         raise DomainError("Enter an HTTP(S) DICOMweb URL without credentials or query parameters.")
-    return value.strip().rstrip("/")
+    return value.rstrip("/")
 
 
 def value(row: dict[str, Any], tag: str) -> str:

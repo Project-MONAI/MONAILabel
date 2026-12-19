@@ -23,9 +23,19 @@ const dateText = (value) =>
 const key = (row) => `${row.study_uid}/${row.series_uid}`;
 const eligible = (row) => !row.imported_asset_id && !row.unsupported_reason;
 
-export async function openDicomImport({ api, projectId, onImport }) {
+export async function openDicomImport({
+  api,
+  projectId,
+  onImport,
+  shortlist = null,
+}) {
   const prefix = `/projects/${projectId}/dicom-connections`;
   const settings = await api(prefix);
+  const canAdd = settings.can_add;
+  if (!canAdd && !settings.connections.length)
+    throw new Error(
+      "Ask a workspace administrator to add a DICOM server to this project.",
+    );
   const dialog = document.querySelector("#dialog");
   const form = document.querySelector("#action-form");
   const close = document.querySelector("#close-dialog");
@@ -71,8 +81,8 @@ export async function openDicomImport({ api, projectId, onImport }) {
     show(
       "Connect to DICOM server",
       `
-      <p class="muted">Enter your DICOM server’s web address. Ask its administrator for the DICOMweb URL if needed.</p>
-      ${settings.connections.length ? `<label>Saved server<select name="saved"><option value="">Add a server</option>${settings.connections.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
+      <p class="muted">${canAdd ? "Enter the DICOMweb address of a trusted server." : "Choose a saved server. A workspace administrator can add new servers."}</p>
+      ${settings.connections.length ? `<label>Saved server<select name="saved">${canAdd ? '<option value="">Add a server</option>' : ""}${settings.connections.map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : ""}
       ${
         saved
           ? `<div class="dicom-source"><strong>${esc(saved.name)}</strong><span>${esc(saved.url)}</span><small>${saved.authentication === "none" ? "No sign-in required" : "Saved sign-in details"}</small></div>`
@@ -139,7 +149,8 @@ export async function openDicomImport({ api, projectId, onImport }) {
       selected = new Set(),
       page = 0,
       searched = false,
-      truncated = false;
+      truncated = false,
+      report = null;
     const pageSize = window.matchMedia("(max-width: 700px)").matches ? 3 : 8;
     show(
       "Import DICOM series",
@@ -168,7 +179,14 @@ export async function openDicomImport({ api, projectId, onImport }) {
           ${field("Study date from", "date_from", "date")}${field("Study date to", "date_to", "date")}
           <label>Import status<select name="import_status"><option value="new">Not imported</option><option value="all">All series</option><option value="imported">Already imported</option></select></label>
         </div>
-        <details><summary>More filters</summary><div class="dicom-filter-grid">
+        <details ${shortlist ? "open" : ""}><summary>Shortlist distinct patients</summary>
+          <div class="dicom-filter-grid">
+            ${field("Maximum patients", "dicomLimit", "number", 'min="1" max="1000" value="20"')}
+            <button type="button" id="dicom-shortlist">Suggest series</button>
+          </div>
+          <p class="muted">Search new series only. Prefer the most recent study, then the largest series by instance count. Review the patient grouping before import.</p>
+        </details>
+        <details ${shortlist?.description ? "open" : ""}><summary>More filters</summary><div class="dicom-filter-grid">
           ${field("Patient ID", "patient_id")}${field("Patient name", "patient_name")}${field("Study description", "study_description")}${field("Series description", "series_description")}${field("Accession number", "accession_number")}
         </div><details><summary>Find by DICOM identifier</summary><div class="dicom-filter-grid">${field("Study unique ID (UID)", "study_uid")}${field("Series unique ID (UID)", "series_uid")}</div></details></details>
       </div>
@@ -181,7 +199,13 @@ export async function openDicomImport({ api, projectId, onImport }) {
     const submit = form.querySelector('[type="submit"]');
     const all = form.querySelector("#dicom-all");
     const results = form.querySelector("#dicom-results");
+    if (shortlist) {
+      form.elements.dicomLimit.value = shortlist.limit || 20;
+      form.elements.modality.value = shortlist.modality || "";
+      form.elements.study_description.value = shortlist.description || "";
+    }
     const updateActions = () => {
+      all.hidden = report !== null;
       submit.disabled = busy || !selected.size || !searched;
       all.disabled = busy || truncated || !searched || !rows.some(eligible);
       submit.innerHTML = actionLabel(
@@ -200,7 +224,15 @@ export async function openDicomImport({ api, projectId, onImport }) {
     const render = () => {
       const pages = Math.max(1, Math.ceil(rows.length / pageSize));
       page = Math.min(page, pages - 1);
-      results.innerHTML = `<div class="selection-bar"><span>${rows.length} matching series · ${rows.filter(eligible).length} available to import</span></div>
+      results.innerHTML = `${
+        report
+          ? `<div class="agent-note"><strong>Suggested series</strong> · ${rows.length} distinct patient IDs<p>${
+              Object.entries(report)
+                .map(([reason, count]) => esc(reason) + " · " + count)
+                .join(" · ") || "No returned series excluded."
+            } Confirm which rows to import below.</p></div>`
+          : ""
+      }<div class="selection-bar"><span>${rows.length} matching series · ${rows.filter(eligible).length} available to import</span></div>
         ${truncated ? '<p class="form-error">More than 1,000 series match. Refine the filters before importing all matches.</p>' : ""}
         ${
           rows.length
@@ -233,11 +265,19 @@ export async function openDicomImport({ api, projectId, onImport }) {
       }
       updateActions();
     };
-    const search = () => {
+    const search = (suggest = false) => {
       const data = new FormData(form);
       const filters = Object.fromEntries(
         [...data].filter(([name, value]) => value && !name.startsWith("dicom")),
       );
+      report = null;
+      if (suggest === true) {
+        const input = form.elements.dicomLimit;
+        if (!input.value || !input.reportValidity()) return;
+        filters.shortlist = Number(input.value);
+        filters.import_status = "new";
+        form.elements.import_status.value = "new";
+      }
       searched = false;
       selected.clear();
       rows = [];
@@ -259,7 +299,10 @@ export async function openDicomImport({ api, projectId, onImport }) {
         }
         rows = response.items;
         truncated = response.truncated;
+        report = filters.shortlist ? response.excluded || {} : null;
         selected.clear();
+        if (report)
+          rows.filter(eligible).forEach((row) => selected.add(key(row)));
         page = 0;
         searched = true;
         render();
@@ -276,7 +319,8 @@ export async function openDicomImport({ api, projectId, onImport }) {
         dialog.close();
         await onImport(job);
       });
-    form.querySelector("#dicom-search").onclick = search;
+    form.querySelector("#dicom-search").onclick = () => search();
+    form.querySelector("#dicom-shortlist").onclick = () => search(true);
     form.querySelector("#dicom-change").onclick = () => {
       form.removeEventListener("dicom-ready", updateActions);
       connect(connection.id);
@@ -285,6 +329,7 @@ export async function openDicomImport({ api, projectId, onImport }) {
       form
         .querySelectorAll("#dicom-filters input")
         .forEach((input) => (input.value = ""));
+      form.elements.dicomLimit.value = 20;
       form.querySelector('[name="modality"]').value = "";
       form.querySelector('[name="import_status"]').value = "new";
       search();

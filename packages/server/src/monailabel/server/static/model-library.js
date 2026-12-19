@@ -17,30 +17,22 @@ import {
 } from "./evaluation-sets.js";
 import { actionLabel, icon } from "./icons.js";
 import { trainingSettingLabel } from "./training-settings.js";
-import { escapeHTML, badge, button, targetNames } from "./ui.js";
+import { escapeHTML, badge, button, targetNames, modelTitle } from "./ui.js";
 import { targetSummary } from "./model-targets.js";
 import { reviewItems } from "./review-items.js";
+import { evaluationSelection } from "./learning-controls.js";
 
 export function modelLibrary(state, canManage, latestDecision) {
   const tab = state.modelsTab;
-  const activeSets = state.evaluationSets.filter((s) => !s.archived);
-  const currentVersion = state.evaluationVersions.find(
-    (v) => v.id === state.context.evaluation_version_id,
-  );
-  const selectedSet =
-    activeSets.find(
-      (s) =>
-        s.id === state.context.evaluation_set_id ||
-        (!state.context.evaluation_set_id &&
-          s.id === currentVersion?.evaluation_set_id),
-    ) || (activeSets.length === 1 ? activeSets[0] : null);
+  const { activeSets, selectedSet, currentVersion } =
+    evaluationSelection(state);
   const evaluationOptions = selectedSet
     ? evaluationVersionOptions(
         { ...state, evaluationSets: [selectedSet] },
-        state.context.evaluation_version_id,
+        currentVersion?.id,
       )
     : "";
-  const tabs = `<div class="tabs" aria-label="Model sections">${[
+  const tabs = `<div class="tabs" role="group" aria-label="Model sections">${[
     ["annotation", "Annotation"],
     ["training", "Training"],
     ["evaluation", "Evaluation"],
@@ -131,8 +123,8 @@ export function modelLibrary(state, canManage, latestDecision) {
                 "huggingface",
               ].includes(m.provider)
             ? "2D / selected slice"
-            : m.provider === "pixel-gaussian" || m.provider === "threshold"
-              ? "Demo baseline"
+            : m.provider === "pixel-gaussian"
+              ? "Gaussian · local"
               : "2D / 3D mask service";
     const derive =
       m.read_only &&
@@ -141,19 +133,19 @@ export function modelLibrary(state, canManage, latestDecision) {
       ) &&
       canManage();
     return `<article class="card" data-model-id="${escapeHTML(m.id)}">
-      <div class="model-top"><span class="model-symbol${logo ? " model-symbol-image" : ""}" aria-hidden="true">${logo ? `<img src="/static/model-icons/${logo}" alt="" width="30" height="30">` : icon(symbol)}</span><h3>${escapeHTML(m.name)}</h3>${isDefault ? badge("Default") : ""}</div>
-      <p class="model-provenance">${escapeHTML(origin(m))}</p>
-      <p class="model-provenance">Provider: ${escapeHTML(provider)}${m.connection_mode ? ` · ${m.connection_mode === "manual" ? "Selected for this project" : "Automatic"}` : ""}</p>
+      <div class="model-top"><span class="model-symbol${logo ? " model-symbol-image" : ""}" aria-hidden="true">${logo ? `<img src="/static/model-icons/${logo}" alt="" width="30" height="30">` : icon(symbol)}</span><h3>${escapeHTML(modelTitle(state.models, m.id))}</h3>${isDefault ? badge("Default") : ""}</div>
+      <p class="model-provenance">${escapeHTML(origin(m))} · Provider: ${escapeHTML(provider)}${m.connection_mode ? ` · ${m.connection_mode === "manual" ? "Selected for this project" : "Automatic"}` : ""}</p>
       <div class="model-meta">${badge(total ? (m.provider === "totalsegmentator-ct" ? "117 structures" : "50 structures") : spatial ? "Box / point prompts" : m.read_only && m.provider === "vista3d" ? "CT anatomy" : ["openai-polygons", "openai-chat-polygons", "anthropic-polygons"].includes(m.provider) ? "Prompt-defined labels" : names(m.label_ids))}${badge(scope)}${m.unreviewed_training ? badge("Trained on unreviewed predictions") : ""}</div>
       <div class="model-card-footer">
-        <details><summary>Model details</summary><div class="model-detail-body">
+        <details><summary aria-label="Model details">Details</summary><div class="model-detail-body">
           ${targetSummary(state, m)}
+          ${m.preset === "gemini-flash" && m.connection_mode === "automatic" ? '<p class="muted">For Gemini 4, automatic selection prefers Carbon when a connected provider offers it with image support. Otherwise it uses the next compatible model.</p>' : ""}
           ${total ? '<p class="muted">Apache-2.0 · Local inference and fine-tuning. Weights download on first use.</p>' : ""}
           ${m.provider === "vista3d" ? '<p class="muted"><a href="https://huggingface.co/MONAI/vista3d/blob/c6dbe159632a4767696e09f91d74d729b82e73e6/LICENSE" target="_blank" rel="noopener noreferrer">Weight license</a>: noncommercial research/evaluation only, including fine-tuned weights.</p>' : ""}
           ${m.provider === "nninteractive" ? '<p class="muted"><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer">Weights: CC BY-NC-SA 4.0</a> · Noncommercial use, attribution and share-alike. Downloads on first use.</p>' : ""}
           ${m.provider === "medsam2" ? '<p class="muted"><a href="https://huggingface.co/wanglab/MedSAM2/blob/e4a6f35edd7e091619cbc0750f462f1574e23955/README.md#license" target="_blank" rel="noopener noreferrer">Weight terms</a>: research and education only.</p>' : ""}
           <p class="code">${escapeHTML(m.config.model || m.provider)}</p>
-          <p class="muted">${escapeHTML(m.config.url || (m.read_only ? "Pinned shared weights · reused locally" : "Local project checkpoint"))}</p>
+          ${m.config.url ? `<p class="muted">Inference URL<br><code class="model-endpoint">${escapeHTML(m.config.url)}</code></p>` : `<p class="muted">${m.read_only ? "Pinned shared weights · reused locally" : "Local project checkpoint"}</p>`}
           ${evaluationDetails(state, m)}
           <div class="model-detail-actions">${!isDefault && canManage() ? button("Make default", "default-model", m.id, "model-text-action") : ""}${spatial ? "" : button("Use as evaluation baseline", "baseline", m.id, "model-text-action")}</div>
         </div></details>
@@ -176,7 +168,15 @@ export function modelLibrary(state, canManage, latestDecision) {
         )
         .map((a) => a.source_id || a.id),
     ).size;
-  return `<div class="section-heading"><div><p class="muted">Manage annotation models and training. Choose a model in chat or your viewer when annotating.</p></div><div class="toolbar">${canManage() ? button("API keys", "credential") + button("Add model", "model", "", "primary") : ""}</div></div>
+  const subtitle = {
+    annotation: state.project.is_demo
+      ? "This project uses synthetic samples and the standard model presets."
+      : "Choose a model in your viewer or ask the assistant.",
+    training: "Train a new version from accepted annotations.",
+    evaluation:
+      "Compare two models on the same cases, held out from training for both.",
+  }[tab];
+  return `<div class="section-heading"><p class="muted">${subtitle}</p><div class="toolbar">${canManage() && tab !== "evaluation" ? button("API keys", "credential") + button("Add model", "model", "", "primary") : ""}</div></div>
     ${tabs}
     ${
       tab === "annotation"
@@ -220,10 +220,10 @@ export function modelLibrary(state, canManage, latestDecision) {
           ].join("")
         : ""
     }
-    ${tab === "annotation" && !state.models.length ? '<div class="empty">No annotation models connected. Add a hosted model or an existing segmentation service to begin.</div>' : ""}
+    ${tab === "annotation" && !state.models.length ? '<div class="empty"><h3>No annotation models yet</h3><p>Connect a hosted model or an existing segmentation service.</p></div>' : ""}
     ${
       tab === "training"
-        ? `<div class="section-heading"><div><h2>Training setups</h2><p class="muted">${accepted("train") + accepted("pool")} source files with accepted coverage · each model has its own split</p></div>${canManage() ? button("Create model", "model", "learner") : ""}</div>
+        ? `<div class="section-heading"><div><h2>Training setups</h2><p class="muted">Accepted source files · ${accepted("train") + accepted("pool")}</p></div>${canManage() ? button("Create model", "model", "learner", "primary") : ""}</div>
     <div class="model-grid">${
       state.learners
         .map((l) => {
@@ -255,13 +255,13 @@ export function modelLibrary(state, canManage, latestDecision) {
             .join("")}</dl></details></article>`;
         })
         .join("") ||
-      '<div class="empty">Try chatting: “create u-net based segmentation model for spleen”. Use a structure defined in your project.</div>'
+      '<div class="empty"><h3>No training setups yet</h3><p>Choose a structure from this project to train a model. Each model keeps its own training and validation split.</p></div>'
     }</div>`
         : ""
     }
     ${
       tab === "evaluation"
-        ? `<section class="card"><h3>Compare models</h3>${activeSets.length ? `<label>Evaluation set<select data-context="evaluation_set_id" aria-label="Evaluation set"><option value="" ${selectedSet ? "" : "selected"} disabled>Choose an evaluation set</option>${activeSets.map((s) => `<option value="${s.id}" ${selectedSet?.id === s.id ? "selected" : ""}>${escapeHTML(s.name)}</option>`).join("")}</select></label>` : '<p class="muted">Uses the project’s accepted evaluation cases.</p>'}${selectedSet && state.evaluationVersions.filter((v) => v.evaluation_set_id === selectedSet.id).length > 1 ? `<details ${state.context.evaluation_version_id ? "open" : ""}><summary>Evaluation options</summary><label>Reference version<select data-context="evaluation_version_id" aria-label="Reference version"><option value="">Latest saved version</option>${evaluationOptions}</select></label></details>` : ""}${button("Manage evaluation sets", "evaluation-sets")}<p class="muted">Choose two models that support the same targets and image type. Compare them on reviewed evaluation samples kept separate from training.</p><div class="comparison-selectors">${[
+        ? `<section class="card"><div class="section-heading"><h2>Compare models</h2>${button("Manage evaluation sets", "evaluation-sets")}</div>${activeSets.length ? `<label>Evaluation set<select data-context="evaluation_set_id" aria-label="Evaluation set"><option value="" ${selectedSet ? "" : "selected"} disabled>Choose an evaluation set</option>${activeSets.map((s) => `<option value="${s.id}" ${selectedSet?.id === s.id ? "selected" : ""}>${escapeHTML(s.name)}</option>`).join("")}</select></label>` : ""}${selectedSet && state.evaluationVersions.filter((v) => v.evaluation_set_id === selectedSet.id).length > 1 ? `<details ${currentVersion ? "open" : ""}><summary>Evaluation options</summary><label>Reference version<select data-context="evaluation_version_id" aria-label="Reference version"><option value="">Latest saved version</option>${evaluationOptions}</select></label></details>` : ""}<div class="comparison-selectors">${[
             ["model_id", "Model to evaluate"],
             ["baseline_id", "Compare against"],
           ]
@@ -271,29 +271,26 @@ export function modelLibrary(state, canManage, latestDecision) {
                   .filter((m) => !m.interaction)
                   .map(
                     (m) =>
-                      `<option value="${m.id}" ${state.context[key] === m.id ? "selected" : ""}>${escapeHTML(m.name)}</option>`,
+                      `<option value="${m.id}" ${state.context[key] === m.id ? "selected" : ""}>${escapeHTML(modelTitle(state.models, m.id))}</option>`,
                   )
                   .join("")}</select></label>`,
             )
             .join(
               "",
-            )}</div>${canManage() ? `<div class="toolbar"><button type="button" data-action="evaluate" ${(!activeSets.length || selectedSet) && state.context.model_id && state.context.baseline_id && state.context.model_id !== state.context.baseline_id ? "" : "disabled"}>${actionLabel("Compare models", "compare")}</button></div>` : ""}</section>${
-            state.models
-              .filter((m) =>
-                state.evaluations.some((e) => e.candidate_id === m.id),
-              )
-              .map(
-                (m) =>
-                  `<article class="card"><h3>${escapeHTML(m.name)}</h3>${evaluationDetails(state, m)}${canManage() && [...state.evaluations].reverse().find((e) => e.candidate_id === m.id)?.eligible_labels.length ? button("Promote eligible targets", "promote", [...state.evaluations].reverse().find((e) => e.candidate_id === m.id).id) : ""}</article>`,
-              )
-              .join("") ||
-            '<div class="empty">No comparisons yet. Choose evaluation data and compare two models.</div>'
-          }`
+            )}</div>${canManage() ? `<div class="comparison-check" data-comparison-check role="status"></div><div class="toolbar"><button type="button" class="primary" data-action="evaluate" disabled>${actionLabel("Compare models", "compare")}</button></div>` : ""}</section>${state.models
+            .filter((m) =>
+              state.evaluations.some((e) => e.candidate_id === m.id),
+            )
+            .map(
+              (m) =>
+                `<article class="card"><h3>${escapeHTML(modelTitle(state.models, m.id))}</h3>${evaluationDetails(state, m)}${canManage() && [...state.evaluations].reverse().find((e) => e.candidate_id === m.id)?.eligible_labels.length ? button("Promote eligible targets", "promote", [...state.evaluations].reverse().find((e) => e.candidate_id === m.id).id) : ""}</article>`,
+            )
+            .join("")}`
         : ""
     }
     `;
 }
-export function providerName(model) {
+function providerName(model) {
   if (!model.config.url) return "Local";
   try {
     const host = new URL(model.config.url).hostname;
@@ -321,7 +318,6 @@ function evaluationDetails(state, model) {
     .reverse()
     .find((e) => e.candidate_id === model.id);
   if (!result) return '<p class="muted">No held-out evaluation yet.</p>';
-  const baseline = state.models.find((m) => m.id === result.baseline_id);
   return `<p><strong>Held-out Dice</strong> · 0–1, higher is better</p>
     <table><thead><tr><th>Target</th><th>This model</th><th>Baseline</th></tr></thead><tbody>${Object.entries(
       result.candidate.per_class,
@@ -331,5 +327,5 @@ function evaluationDetails(state, model) {
           `<tr><td>${escapeHTML(state.project.labels.find((l) => l.id === Number(id))?.name || id)}</td><td>${Number(score).toFixed(3)}</td><td>${Number(result.baseline.per_class[id]).toFixed(3)}</td></tr>`,
       )
       .join("")}</tbody></table>
-    <p class="muted">${escapeHTML(evaluationVersionName(state, result.evaluation_version_id))} · ${result.validation_assets.length} held-out cases · Baseline: ${escapeHTML(baseline?.name || "Unavailable")}<br>${result.eligible_labels.length ? "Targets eligible for promotion: " + escapeHTML(targetNames(state.project, result.eligible_labels)) : "No target met the promotion criteria."}</p>`;
+    <p class="muted">${escapeHTML(evaluationVersionName(state, result.evaluation_version_id))} · ${new Set(result.validation_assets).size} held-out ${new Set(result.validation_assets).size === 1 ? "case" : "cases"} · Baseline: ${escapeHTML(modelTitle(state.models, result.baseline_id))}<br>${result.eligible_labels.length ? "Targets eligible for promotion: " + escapeHTML(targetNames(state.project, result.eligible_labels)) : "No target met the promotion criteria."}</p>`;
 }

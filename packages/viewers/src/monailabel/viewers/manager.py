@@ -30,6 +30,10 @@ SLICER_LINUX = release("slicer", "Linux", "x86_64")
 QUPATH_LINUX = release("qupath", "Linux", "x86_64")
 
 
+def _private_file(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
 class ViewerManager:
     def __init__(self, root: Path | None = None, spec: ToolSpec | None = None):
         self.root = root or Path(
@@ -71,11 +75,10 @@ class ViewerManager:
 
             prepare_extension(installation, self.root)
         sessions = self.root / "sessions"
-        sessions.mkdir(parents=True, exist_ok=True)
+        sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
         session_id = uuid4().hex
         config = sessions / f"{session_id}.json"
-        with config.open("x") as stream:
-            os.chmod(config, 0o600)
+        with open(config, "x", opener=_private_file) as stream:
             json.dump(
                 {
                     "url": url.rstrip("/"),
@@ -106,12 +109,28 @@ class ViewerManager:
             if installation.viewer == "qupath"
             else [installation.executable, "--no-splash", "--python-script", bridge]
         )
-        with log.open("wb") as output:
-            process = subprocess.Popen(
-                command,
-                env=env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+        try:
+            with open(log, "xb", opener=_private_file) as output:
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            # A successful spawn can still fail during Qt display initialization.
+            try:
+                status = process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                status = None
+            if status:
+                name = "3D Slicer" if installation.viewer == "slicer" else "QuPath"
+                raise DomainError(
+                    f"{name} exited during startup. Check the server's desktop display "
+                    "or open Datasets with ?desktop=browser and retry.",
+                    status=503,
+                )
+        except Exception:
+            config.unlink(missing_ok=True)
+            raise
         return {"pid": process.pid, "log": str(log), "executable": installation.executable}

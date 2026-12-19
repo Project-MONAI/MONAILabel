@@ -46,7 +46,7 @@ export function bindTrainingSamples(form, { state, learner, latestDecision }) {
         ) &&
         (accepted.has(asset.id) ||
           (asset.kind !== "video" &&
-            !(state.reviewUnits || []).some((u) => u.asset_id === asset.id) &&
+            !state.unitsByAsset.has(asset.id) &&
             form.elements.training_labels.value === "predictions" &&
             verdict === "pending"))
       );

@@ -16,6 +16,7 @@ import logging
 from pydantic import JsonValue
 
 from monailabel.core.errors import Cancelled, Conflict, DomainError
+from monailabel.core.inspection import MaskOperation, ReadingPair
 from monailabel.core.models import (
     TERMINAL_STATUSES,
     AnnotateRequest,
@@ -24,12 +25,18 @@ from monailabel.core.models import (
     BatchAnnotateRequest,
     Job,
     JobStatus,
+    Project,
     Proposal,
+    SelectionRequest,
     Split,
 )
+from monailabel.core.work import SubmitGeneratedMasks
 from monailabel.server.annotation import Annotations
 from monailabel.server.evaluation_sets import reserved
 from monailabel.server.jobs import JobContext, Jobs, Outcome
+from monailabel.server.mask_operations import inspect
+from monailabel.server.selection import SelectionPlan
+from monailabel.server.selection_pool import pool
 from monailabel.server.storage import Session, Store, referenced_assets
 
 logger = logging.getLogger(__name__)
@@ -44,7 +51,16 @@ def candidates(
         if asset.split == Split.VALIDATION:
             groups.add(asset.group_id)
             images.add(asset.image_key)
-    busy = {p.asset_id for p in session.list(Proposal, project_id) if p.status == "pending"}
+    busy = {
+        p.asset_id
+        for p in session.list(Proposal, project_id)
+        if p.status == "pending" and not p.editor_owner_id
+    }
+    busy.update(
+        p.asset_id
+        for p in session.list(ReadingPair, project_id)
+        if not p.cancelled and not p.annotation_id
+    )
     for job in session.list(Job, project_id):
         if (
             job.id != current_job_id
@@ -61,6 +77,63 @@ def candidates(
         and a.annotation_id is None
         and a.id not in busy
     ]
+
+
+def generated_masks(session: Session, project_id: str, user_id: str) -> dict[str, Proposal]:
+    """Only current whole-case outputs of completed preparation work can be submitted."""
+    outputs: set[str] = set()
+    for job in session.list(Job, project_id):
+        if (
+            job.kind != "batch_annotate"
+            or job.status not in TERMINAL_STATUSES
+            or not job.request.get("plan")
+        ):
+            continue
+        checks = job.result.get("checks")
+        if isinstance(checks, list):
+            for check in checks:
+                if isinstance(check, dict) and isinstance(pid := check.get("proposal_id"), str):
+                    outputs.add(pid)
+    pending = {
+        p.id: p
+        for p in session.list(Proposal, project_id)
+        if p.id in outputs
+        and p.status == "pending"
+        and not p.editor_owner_id
+        and not p.slice
+        and not p.volume_plane
+        and not p.image_region
+    }
+    if not pending:
+        return {}
+    ready = pool(
+        session,
+        project_id,
+        SelectionRequest(),
+        preparer_id=user_id,
+        selected_proposals=frozenset(pending),
+    )
+    revisions = {a.id: a.revision for a in ready.assets}
+    return {pid: p for pid, p in pending.items() if revisions.get(p.asset_id) == p.base_revision}
+
+
+def submit_mask(session: Session, asset: Asset, proposal: Proposal, user_id: str) -> Annotation:
+    annotation = Annotation(
+        project_id=asset.project_id,
+        asset_id=asset.id,
+        revision=asset.revision + 1,
+        mask_key=proposal.mask_key,
+        covered_labels=[0, *proposal.label_ids],
+        reviewer=user_id,
+        proposal_id=proposal.id,
+    )
+    session.insert(annotation)
+    session.update(
+        asset.model_copy(update={"revision": annotation.revision, "annotation_id": annotation.id})
+    )
+    # The mask was applied. Its annotation still needs a separate review decision.
+    session.update(proposal.model_copy(update={"status": "accepted"}))
+    return annotation
 
 
 class CaseContext(JobContext):
@@ -80,9 +153,67 @@ class BatchAnnotations:
     def __init__(self, store: Store, annotations: Annotations, jobs: Jobs):
         self.store, self.annotations, self.jobs = store, annotations, jobs
 
-    def start(self, project_id: str, request: BatchAnnotateRequest, user_id: str) -> Job:
+    def submit_generated(
+        self, project_id: str, body: SubmitGeneratedMasks, user_id: str
+    ) -> list[str]:
+        """Commit the confirmed selection together, without rerunning a model."""
+        from monailabel.server.drafts import MaskDraft, resolve_prepared
+
         with self.store.transaction() as session:
-            assets = candidates(session, project_id)[: request.limit]
+            project = session.get(Project, project_id)
+            if project.version != body.project_version:
+                raise Conflict("The project changed. Check the structures and confirm again.")
+            pending = generated_masks(session, project_id, user_id)
+            labels = {label.id for label in project.labels if label.id}
+            seen: set[str] = set()
+            submitted: list[str] = []
+            drafts = {
+                d.proposal_id: d
+                for d in session.list(MaskDraft, project_id)
+                if d.user_id == user_id and d.mode == "annotation" and d.proposal_id
+            }
+            for target in body.targets:
+                proposal = pending.get(target.proposal_id)
+                if (
+                    not proposal
+                    or proposal.asset_id in seen
+                    or not set(proposal.label_ids) <= labels
+                ):
+                    raise Conflict(
+                        "A mask or case changed. Refresh My Work and check your selection."
+                    )
+                asset = session.get(Asset, proposal.asset_id)
+                copy = drafts.get(proposal.id)
+                if (copy.id if copy else None) != target.draft_id or (
+                    copy
+                    and not resolve_prepared(session, self.annotations.artifacts, copy).prepared
+                ):
+                    raise Conflict(
+                        "A saved edit changed this selection. Reopen the case to inspect it."
+                    )
+                if copy:
+                    # A matching, unedited copy is now represented by the submitted revision.
+                    session.connection.execute(
+                        "DELETE FROM records WHERE kind='MaskDraft' AND id=?", (copy.id,)
+                    )
+                seen.add(asset.id)
+                submitted.append(submit_mask(session, asset, proposal, user_id).id)
+            return submitted
+
+    def start(
+        self,
+        project_id: str,
+        request: BatchAnnotateRequest,
+        user_id: str,
+        *,
+        prepared: SelectionPlan | None = None,
+        key: str | None = None,
+    ) -> Job:
+        if prepared:
+            assets = prepared.source.assets
+        else:
+            with self.store.transaction() as session:
+                assets = candidates(session, project_id)[: request.limit]
         if not assets:
             raise DomainError("No unannotated images are available outside evaluation-only data.")
         # Validate every case/model before starting any inference. Reuse the single-image path.
@@ -100,6 +231,8 @@ class BatchAnnotations:
         asset_ids = [a.id for a in assets]
 
         def guard(session: Session) -> None:
+            if prepared:
+                prepared.guard(session)
             eligible = {a.id: a for a in candidates(session, project_id)}
             if any(a.id not in eligible or eligible[a.id].revision != a.revision for a in assets):
                 raise Conflict("The available images changed. Retry the batch request.")
@@ -114,6 +247,9 @@ class BatchAnnotations:
                 "requested_count": request.limit,
                 "submit_for_review": request.submit_for_review,
             }
+            checks: list[JsonValue] = []
+            if prepared:
+                result["checks"] = checks
             for index, (asset, operation) in enumerate(zip(assets, operations, strict=True)):
                 case = CaseContext(context, index, len(assets), asset.name)
                 case.progress(0)
@@ -123,6 +259,28 @@ class BatchAnnotations:
                 try:
                     outcome = operation(case)
                     proposal = next(r for r in outcome.records if isinstance(r, Proposal))
+                    findings: list[JsonValue] = []
+                    if prepared:
+                        mask = self.annotations.artifacts.array(proposal.mask_key)
+                        for label in proposal.label_ids:
+                            case.check_cancelled()
+                            report = inspect(
+                                mask,
+                                MaskOperation(
+                                    base_revision=asset.revision,
+                                    operation="check",
+                                    label_id=label,
+                                    last=asset.spatial_shape[2] - 1 if mask.ndim == 3 else 0,
+                                ),
+                            )
+                            if report:
+                                findings.append(
+                                    {
+                                        "label_id": label,
+                                        "findings": [f.model_dump(mode="json") for f in report[:5]],
+                                        "count": len(report),
+                                    }
+                                )
                     with self.store.transaction() as session:
                         job = session.get(Job, context.job_id)
                         if job.status == JobStatus.CANCELLED:
@@ -135,32 +293,34 @@ class BatchAnnotations:
                             raise Conflict(
                                 "Image changed during segmentation; no annotation saved."
                             )
+                        if prepared:
+                            ready = pool(
+                                session,
+                                project_id,
+                                prepared.request.options,
+                                current_job_id=job.id,
+                                preparer_id=prepared.preparer_id,
+                            )
+                            if asset.id not in ready.groups:
+                                raise Conflict("Work started on this case. Skipping the proposal.")
+                            checks.append(
+                                {
+                                    "asset_id": asset.id,
+                                    "revision": asset.revision,
+                                    "proposal_id": proposal.id,
+                                    "issues": findings,
+                                }
+                            )
                         session.insert(proposal)
                         if request.submit_for_review:
-                            annotation = Annotation(
-                                project_id=project_id,
-                                asset_id=asset.id,
-                                revision=current.revision + 1,
-                                mask_key=proposal.mask_key,
-                                covered_labels=[0, *proposal.label_ids],
-                                reviewer=user_id,
-                                proposal_id=proposal.id,
-                            )
-                            session.insert(annotation)
-                            session.update(
-                                current.model_copy(
-                                    update={
-                                        "revision": annotation.revision,
-                                        "annotation_id": annotation.id,
-                                    }
-                                )
-                            )
-                            # Applied proposal is distinct from a Good review decision.
-                            session.update(proposal.model_copy(update={"status": "accepted"}))
+                            annotation = submit_mask(session, current, proposal, user_id)
                             ids = result["annotation_ids"]
                             assert isinstance(ids, list)
                             ids.append(annotation.id)
-                        for key, value in (("asset_ids", asset.id), ("proposal_ids", proposal.id)):
+                        for key, value in (
+                            ("asset_ids", asset.id),
+                            ("proposal_ids", proposal.id),
+                        ):
                             ids = result[key]
                             assert isinstance(ids, list)
                             ids.append(value)
@@ -208,7 +368,17 @@ class BatchAnnotations:
         return self.jobs.submit(
             "batch_annotate",
             project_id,
-            request.model_dump(mode="json") | {"asset_ids": asset_ids, "user_id": user_id},
+            request.model_dump(mode="json")
+            | {"asset_ids": asset_ids, "user_id": user_id}
+            | (
+                {
+                    "plan": prepared.preview.model_dump(mode="json"),
+                    "model_versions": {m.id: m.version for m in prepared.models},
+                }
+                if prepared
+                else {}
+            ),
             work,
+            key,
             guard=guard,
         )

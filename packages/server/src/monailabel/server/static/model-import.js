@@ -47,7 +47,7 @@ export async function importHostedModel(ui, back, preset = null) {
           ${field("Response limit (tokens)", "max_output_tokens", "number", 'required value="4096" min="64" max="16384"', "Detailed outlines may need a higher limit; some models share this allowance with reasoning.")}
         </details>
       </div>
-      ${preset ? "" : '<button type="button" class="subtle" data-action="model" data-id="custom">Connect another vision API</button>'}
+      ${preset || !state.user.is_admin ? "" : '<button type="button" class="subtle" data-action="model" data-id="custom">Connect another vision API</button>'}
     </div>`,
     async (f) => {
       if (preset && f.get("service") === "automatic") {
@@ -56,7 +56,7 @@ export async function importHostedModel(ui, back, preset = null) {
         });
         replaceSelection(updated);
         message(
-          "Automatic provider selection restored. NVIDIA is preferred when available.",
+          "Automatic selection restored. The latest compatible release is selected.",
         );
         return;
       }
@@ -249,13 +249,13 @@ export async function importHostedModel(ui, back, preset = null) {
     invalidate();
     if (preset && !form.elements.service.value) {
       status.textContent =
-        "Choose a provider, or Automatic to prefer NVIDIA. This changes only this project.";
+        "Choose a provider for this version, or Automatic for the latest compatible release. This changes only this project.";
       return;
     }
     if (preset && form.elements.service.value === "automatic") {
       root.querySelector("#hosted-key").innerHTML = "";
       status.textContent =
-        "Use NVIDIA when available, otherwise the model’s direct provider. This uses keys configured on the server.";
+        "Use the latest compatible release available to the server keys. NVIDIA is preferred for the same release.";
       submit.disabled = false;
       return;
     }
@@ -265,7 +265,11 @@ export async function importHostedModel(ui, back, preset = null) {
         "auth",
         '<option value="environment">Key configured on the server</option><option value="saved">Use a saved API key</option><option value="new">Save a new API key</option>',
       ) +
-      '<div id="key-details"></div><button type="button" id="load-models">Load models</button>';
+      '<div id="key-details"></div>' +
+      (form.elements.service.value === "nvidia"
+        ? '<p class="muted"><a href="https://inference.nvidia.com/" target="_blank" rel="noopener noreferrer">Open NVIDIA Inference Hub</a> to sign in with NVIDIA SSO.</p>'
+        : "") +
+      '<button type="button" id="load-models">Load models</button>';
     const selected = service();
     form.elements.auth.value = selected.configured ? "environment" : "new";
     form.elements.auth.addEventListener("change", () => {
@@ -290,7 +294,7 @@ export async function importHostedModel(ui, back, preset = null) {
       "Model service",
       "service",
       (preset
-        ? '<option value="" disabled>Choose a provider</option><option value="automatic">Automatic · NVIDIA first</option>'
+        ? '<option value="" disabled>Choose a provider</option><option value="automatic">Automatic · Latest compatible</option>'
         : "") +
         services
           .map(

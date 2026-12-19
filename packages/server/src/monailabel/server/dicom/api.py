@@ -11,15 +11,30 @@
 
 """Project import, source metadata, and authenticated DICOMweb reads for OHIF."""
 
+import io
+from contextlib import suppress
+from threading import BoundedSemaphore
 from typing import Literal
 
+import pydicom
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response
 from pydantic import Field, SecretStr
 
 from monailabel.core.dicom import DicomConnection, DicomFilters, DicomImportSelection, DicomSearch
-from monailabel.core.models import Contract, DicomSeries, Job
-from monailabel.server.access import Principal, Service, authorize
+from monailabel.core.errors import Conflict, DomainError
+from monailabel.core.models import (
+    Annotation,
+    Asset,
+    Contract,
+    DicomSeries,
+    Job,
+    Project,
+    ReviewDecision,
+)
+from monailabel.dicom.seg import Method, encode_seg
+from monailabel.dicom.web import endpoint
+from monailabel.server.access import Administrator, Principal, Service, authorize
 from monailabel.server.dicom.read import dicom_response
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
@@ -36,19 +51,28 @@ class ConnectDicom(Contract):
 
 class Connections(Contract):
     connections: list[DicomConnection]
+    can_add: bool
     suggested_url: str
 
 
 @router.get("/projects/{project_id}/dicom-connections")
-def connections(project_id: str, service: Service) -> Connections:
+def connections(project_id: str, service: Service, user: Principal) -> Connections:
+    suggested = ""
+    if user.is_admin:
+        # The private Orthanc configuration may contain embedded credentials.
+        with suppress(DomainError):
+            suggested = endpoint(service.dicom.url) + "/dicom-web"
     return Connections(
         connections=service.store.list(DicomConnection, project_id),
-        suggested_url=service.dicom.url + "/dicom-web",
+        can_add=user.is_admin,
+        suggested_url=suggested,
     )
 
 
 @router.post("/projects/{project_id}/dicom-connections", status_code=201)
-def connect(project_id: str, body: ConnectDicom, service: Service) -> DicomConnection:
+def connect(
+    project_id: str, body: ConnectDicom, service: Service, user: Administrator
+) -> DicomConnection:
     return service.dicom_connections.connect(
         project_id,
         body.name,
@@ -89,7 +113,9 @@ class ImportSeries(Contract):
 
 
 @router.post("/projects/{project_id}/dicom-series", status_code=202)
-def import_series(project_id: str, body: ImportSeries, service: Service) -> Job:
+def import_series(
+    project_id: str, body: ImportSeries, service: Service, user: Administrator
+) -> Job:
     return service.dicom.import_series(project_id, body.series_uid)
 
 
@@ -101,6 +127,61 @@ def project_series(project_id: str, service: Service) -> list[DicomSeries]:
 @router.get("/assets/{asset_id}/dicom")
 def asset_series(asset_id: str, service: Service) -> DicomSeries:
     return service.dicom.for_asset(asset_id)
+
+
+_export_slot = BoundedSemaphore(1)
+
+
+@router.get("/assets/{asset_id}/segmentation.dcm")
+def export_seg(asset_id: str, annotation_id: str, method: Method, service: Service) -> Response:
+    if not _export_slot.acquire(timeout=1):
+        raise DomainError("Another SEG export is running. Try again shortly.", status=429)
+    try:
+        return _export_accepted(asset_id, annotation_id, method, service)
+    finally:
+        _export_slot.release()
+
+
+def _export_accepted(
+    asset_id: str, annotation_id: str, method: Method, service: Service
+) -> Response:
+    source = service.dicom.for_asset(asset_id)
+    if source.derived_from_nifti:
+        raise DomainError("DICOM SEG export needs the original imported DICOM series.")
+
+    def check_accepted() -> None:
+        with service.store.transaction() as session:
+            asset = session.get(Asset, asset_id)
+            decisions = [
+                d
+                for d in session.list(ReviewDecision, asset.project_id)
+                if d.annotation_id == annotation_id and d.asset_id == asset_id
+            ]
+            if (
+                asset.annotation_id != annotation_id
+                or not decisions
+                or decisions[-1].verdict != "accepted"
+            ):
+                raise Conflict("Select the current accepted annotation to export DICOM SEG.")
+
+    check_accepted()
+    annotation = service.store.get(Annotation, annotation_id)
+    if annotation.regions:
+        raise DomainError("DICOM SEG export requires a whole-volume annotation.")
+    project = service.store.get(Project, source.project_id)
+    headers = [
+        pydicom.dcmread(io.BytesIO(service.artifacts.read(key)), stop_before_pixels=True)
+        for key in source.source_keys
+    ]
+    content = encode_seg(
+        source, headers, service.artifacts.array(annotation.mask_key), project.labels, method
+    )
+    check_accepted()
+    return Response(
+        content,
+        media_type="application/dicom",
+        headers={"Content-Disposition": 'attachment; filename="segmentation.dcm"'},
+    )
 
 
 @router.get("/assets/{asset_id}/dicomweb/{path:path}")

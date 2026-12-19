@@ -6,7 +6,10 @@ The same commands work on Linux x86_64, DGX Spark and Jetson Thor (ARM64); Docke
 
 ## Start
 
+Compose uses the host network and listens on localhost by default. Prepare a private directory for the default workspace before starting the service.
+
 ```bash
+mkdir -p -m 700 ./workspace
 docker compose up -d --build
 ```
 
@@ -48,10 +51,10 @@ MONAILABEL_ASSISTANT_MODEL=gpt-6-astra
 
 Run `docker compose up -d` to apply environment changes. The same key enables direct Astra annotation. See [assistant setup](coordinator.md#setup) and [remote access](viewers.md#phones-tablets-and-other-computers).
 
-For HTTPS, append `"--https"` to the service's `command` in `compose.yaml`, then run `docker compose up -d`. Follow the [certificate trust step](viewers.md#https) on each browser device for voice input.
+For LAN access, create the administrator on localhost first. Append `"--https"` to the service's `command` in `compose.yaml`, set `MONAILABEL_HOST=0.0.0.0` in `.env` and restrict the port to trusted devices. Run `docker compose up -d` to apply both settings. Follow the [certificate trust step](viewers.md#https) on each browser device. Existing LAN deployments also need the host setting when upgrading.
 
 - Run one server per workspace. Back up the whole workspace, including `secrets.key`.
-- Managed services use the host Docker socket. Run this deployment only on a trusted host.
+- Managed services use the host Docker socket. Access to the Docker daemon can give control over the host. Use a trusted machine and review [Docker Engine security](https://docs.docker.com/engine/security/) and [workspace security](security.md) before sharing it.
 - Workspace files are owned by the container's root user.
 
 ## Verify a build

@@ -13,8 +13,9 @@ limitations under the License.
 
 :root {
   font-family: system-ui, sans-serif;
-  color: #172a39;
-  background: #f7f9fc;
+  color: #152941;
+  --accent: #007465;
+  background: #f4f7fb;
   font-size: 14px;
 }
 * {
@@ -29,10 +30,16 @@ header {
   align-items: center;
   gap: 24px;
   padding: 0 16px;
-  border-bottom: 1px solid #dbe3eb;
-  background: white;
+  color: white;
+  background: #10243a;
 }
-header strong {
+header a {
+  color: #8fe9db;
+  font-weight: 600;
+}
+header h1 {
+  font-size: inherit;
+  margin: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -44,7 +51,7 @@ a {
 }
 main {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr) clamp(330px, 25vw, 390px);
   height: calc(100dvh - 48px);
 }
 iframe {
@@ -58,7 +65,8 @@ aside {
   flex-direction: column;
   gap: 10px;
   min-height: 0;
-  padding: 12px;
+  padding: 16px;
+  background: white;
   border-left: 1px solid #dbe3eb;
   overflow-y: auto;
 }
@@ -105,11 +113,12 @@ button {
   border-radius: 6px;
   min-height: 40px;
   padding: 8px 10px;
-  background: #116b87;
+  font-weight: 600;
+  background: var(--accent);
   color: white;
 }
 button:hover:enabled {
-  background: #0d5870;
+  background: #005e54;
 }
 button.secondary {
   color: #174b65;
@@ -123,16 +132,42 @@ button:disabled {
   opacity: 0.5;
   cursor: default;
 }
-button:focus-visible,
-summary:focus-visible,
-select:focus-visible,
-input:focus-visible {
-  outline: 2px solid #116b87;
+:focus-visible {
+  outline: 2px solid #2683dc;
   outline-offset: 2px;
 }
 .muted {
   color: #526476;
   font-size: 13px;
+}
+.annotation-guide {
+  color: #174b65;
+  font-size: 13px;
+}
+.annotation-guide summary,
+.annotation-guide dt {
+  font-weight: 600;
+}
+.annotation-guide summary {
+  cursor: pointer;
+}
+.annotation-guide div {
+  margin-top: 6px;
+  padding: 10px;
+  max-height: 24vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  background: #f4f7fb;
+  border-radius: 6px;
+}
+.annotation-guide dl,
+.annotation-guide dd {
+  margin: 0;
+}
+.annotation-guide dt {
+  margin-top: 6px;
 }
 #selection {
   font-size: 12px;
@@ -166,7 +201,7 @@ input:focus-visible {
 }
 #messages p.user {
   padding: 10px 12px;
-  background: #e6f0f4;
+  background: #e4f7f3;
   border-radius: 8px;
 }
 #welcome {
@@ -179,7 +214,7 @@ input:focus-visible {
   overflow: hidden;
 }
 .composer:focus-within {
-  border-color: #116b87;
+  border-color: var(--accent);
   box-shadow: 0 0 0 1px #116b87;
 }
 .composer textarea {
@@ -249,7 +284,29 @@ summary {
   }
 }
 
+@media (max-width: 720px) {
+  header {
+    font-size: 12px;
+    padding-inline: 10px;
+    gap: 8px;
+  }
+  main {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+  iframe {
+    height: max(480px, 70dvh);
+  }
+  aside {
+    padding: 14px;
+    min-height: 70dvh;
+  }
+  #messages {
+    max-height: 42dvh;
+  }
+}
 .control-label {
+  font-weight: 600;
   margin: 0 0 -6px;
   font-size: 12px;
   color: #536779;
@@ -311,7 +368,7 @@ summary {
   list-style: none;
   cursor: pointer;
   color: white;
-  background: #116b87;
+  background: var(--accent);
   border-left: 1px solid #6ba3b4;
   padding: 5px 7px;
   border-radius: 0 5px 5px 0;

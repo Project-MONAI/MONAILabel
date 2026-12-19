@@ -20,6 +20,7 @@ import nibabel as nib
 import numpy as np
 from PIL import Image as PILImage
 
+from monailabel.core.colors import normalize
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.evaluation import EvaluationSet, ModelSplit
 from monailabel.core.models import (
@@ -129,8 +130,17 @@ class Datasets:
             project = session.get(Project, project_id)
             if request.base_version != project.version:
                 raise Conflict("Project changed. Refresh before saving your settings.")
+            guide = project.structure_guide
+            if request.structure_guide is not None:
+                ids = {label.id for label in project.labels if label.id}
+                if request.structure_guide.keys() - ids:
+                    raise DomainError(
+                        "Choose current foreground structures for annotation guidance."
+                    )
+                guide = {k: v.strip() for k, v in request.structure_guide.items() if v.strip()}
             updated = project.model_copy(
                 update={
+                    "structure_guide": guide,
                     "name": request.name,
                     "instructions": request.instructions,
                     "version": project.version + 1,
@@ -147,7 +157,14 @@ class Datasets:
             raise DomainError("Invalid base64 image.") from exc
         return self.import_content(project_id, request, content)
 
-    def import_content(self, project_id: str, request: ImageMetadata, content: bytes) -> Asset:
+    def import_content(
+        self,
+        project_id: str,
+        request: ImageMetadata,
+        content: bytes,
+        *,
+        source_labels: list[str] | None = None,
+    ) -> Asset:
         self.store.get(Project, project_id)
         image, affine = decode_image(request.name, content)
         image_key = self.artifacts.put_array(image)
@@ -161,6 +178,7 @@ class Datasets:
             kind="volume3d" if affine else "image2d",
             affine=affine,
             source_key=self.artifacts.put(content),
+            source_labels=sorted({normalize(name) for name in source_labels or []}),
         )
         with self.store.transaction() as session:
             existing = session.list(Asset, project_id)
@@ -199,6 +217,10 @@ class Datasets:
                     and old.group_id == asset.group_id
                     and old.split == asset.split
                 ):
+                    combined = sorted(set(old.source_labels) | set(asset.source_labels))
+                    if combined != old.source_labels:
+                        old = old.model_copy(update={"source_labels": combined})
+                        session.update(old)
                     return old
             for video in session.list(VideoAsset, project_id):
                 if video.group_id == asset.group_id and video.split != asset.split:
@@ -244,6 +266,8 @@ class Datasets:
         validation_percentage: int = 20,
         external_validation: bool = False,
         parent_model_id: str | None = None,
+        preview: bool = False,
+        validation_only: bool = False,
     ) -> Snapshot:
         request = request or SnapshotRequest(label_ids=label_ids)
         if request.allow_unreviewed_training and not authorized_by:
@@ -280,8 +304,11 @@ class Datasets:
             decisions = {d.annotation_id: d for d in session.list(ReviewDecision, project_id)}
             from monailabel.server.learning_data.cases import accepted_whole, cases, unit_samples
 
-            for case in cases(session, project_id):
+            sources = cases(session, project_id)
+            for case in sources:
                 asset = case.source
+                if validation_only and asset.split != Split.VALIDATION:
+                    continue
                 split = assignments.get(asset.id) if assignments is not None else asset.split
                 if split is None or split == Split.POOL or not asset.annotation_id:
                     continue
@@ -325,8 +352,10 @@ class Datasets:
                     ):
                         continue
                 mask_key = annotation.mask_key
-                mask = self.artifacts.array(mask_key)
-                if not set(np.unique(mask)) <= required:
+                if (
+                    not preview
+                    and not set(np.unique(mask := self.artifacts.array(mask_key))) <= required
+                ):
                     filtered = np.where(np.isin(mask, list(required)), mask, 0).astype(np.uint8)
                     mask_key = self.artifacts.put_array(filtered)
                 samples.append(
@@ -345,12 +374,25 @@ class Datasets:
                         annotation_id=annotation.id,
                     )
                 )
-            if not any(s.split == Split.TRAIN for s in samples):
-                raise DomainError(
-                    "A reviewer must accept complete training annotations before snapshot creation."
-                )
-            samples = filter_samples(session, project_id, samples, request.sample_filter)
-            if model_split:
+            if validation_only:
+                if not samples:
+                    if any(case.split == Split.VALIDATION for case in sources):
+                        raise DomainError(
+                            "Held-out cases need accepted labels for the selected structures."
+                        )
+                    raise DomainError(
+                        "No held-out cases are available. Import evaluation images and labels "
+                        "from patients or slides that neither model trained on.",
+                        code="missing_references",
+                    )
+            else:
+                if not any(s.split == Split.TRAIN for s in samples):
+                    raise DomainError(
+                        "A reviewer must accept complete training annotations "
+                        "before snapshot creation."
+                    )
+                samples = filter_samples(session, project_id, samples, request.sample_filter)
+            if model_split and not preview:
                 if any(item.id == model_split.id for item in session.list(ModelSplit, project_id)):
                     session.update(model_split)
                 else:
@@ -370,5 +412,6 @@ class Datasets:
                 authorized_by=authorized_by,
                 note=request.note,
             )
-            session.insert(snapshot)
+            if not preview:
+                session.insert(snapshot)
         return snapshot

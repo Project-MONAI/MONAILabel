@@ -141,18 +141,36 @@ def test_review_scopes_train_without_evaluation(tmp_path, video):
                 prefix = stack.url + f"/api/projects/{project['id']}"
                 units = page.request.get(prefix + "/review-units").json()
                 assert len(units) == 2
-                page.goto(stack.url + "/reviews")
-                page.locator("#project-select").select_option(project["id"])
+                member = page.request.get(prefix + "/members").json()[0]
+                assignment = page.request.put(
+                    prefix + "/assignments",
+                    data={
+                        "membership_id": member["id"],
+                        "task": "review",
+                        "targets": [{"asset_id": source["id"], "previous_id": None}],
+                    },
+                )
+                assert assignment.ok
+                page.goto(stack.url + "/work?project=" + project["id"])
+                expect(page.get_by_text("Ready for me · 2")).to_be_visible()
+                expect(page.locator("#pending-title span")).to_have_text("2")
+                expect(page.locator("#review-count")).to_have_text("2")
+                page.locator('nav [data-page="review"]').click()
                 expect(page.locator('[data-action="review-unit"]')).to_have_count(2)
                 for unit, verdict in zip(units, ["accepted", "changes_requested"], strict=True):
                     page.locator(f'[data-action="review-unit"][data-id="{unit["id"]}"]').click()
                     picture = page.locator("[data-review-inspection] img")
                     expect(picture).to_be_visible()
-                    page.wait_for_function(
-                        "document.querySelector('[data-review-inspection] img').naturalWidth > 0"
-                    )
+                    expect(picture).not_to_have_js_property("naturalWidth", 0)
                     if video:
                         slider = page.locator("[data-review-frame]")
+                        expect(page.locator("[data-track-summary]")).to_contain_text("Snare × 1")
+                        events = page.get_by_label("Jump to a track event")
+                        events.select_option(str(unit["scope"]["stop"] - 1))
+                        expect(slider).to_have_value(str(unit["scope"]["stop"] - 1))
+                        expect(page.get_by_role("button", name="Next frame")).to_be_disabled()
+                        page.get_by_role("button", name="Previous frame").click()
+                        expect(slider).to_have_value(str(unit["scope"]["start"]))
                         slider.fill(str(unit["scope"]["stop"] - 1))
                         slider.dispatch_event("change")
                         expect(page.locator("[data-frame-number]")).to_have_text(
@@ -162,6 +180,7 @@ def test_review_scopes_train_without_evaluation(tmp_path, video):
                     page.get_by_label("Decision", exact=True).select_option(verdict)
                     page.get_by_role("button", name="Save review", exact=True).click()
                     expect(page.locator("#dialog")).not_to_be_visible()
+                expect(page.locator("#review-count")).to_be_empty()
                 decisions = page.request.get(prefix + "/decisions").json()
                 assert {d["annotation_id"]: d["verdict"] for d in decisions} == {
                     units[0]["annotation_id"]: "accepted",

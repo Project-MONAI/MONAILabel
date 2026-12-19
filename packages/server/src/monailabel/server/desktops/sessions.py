@@ -129,6 +129,10 @@ class DesktopSessions:
             if session.get(DesktopSession, desktop.id).ended:
                 raise DomainError("The desktop session has ended.", status=410)
             credential = session.get(LoginSession, desktop.credential_id)
+            if credential.revoked:
+                # A freshly authenticated owner can recover the viewer draft,
+                # but reconnecting must never restore a revoked bridge token.
+                return
             session.update(
                 credential.model_copy(
                     update={"expires_at": datetime.now(UTC) + timedelta(hours=12)}
@@ -165,6 +169,8 @@ class DesktopSessions:
                     viewer,
                     mode,
                 ):
+                    if self.store.get(LoginSession, previous.credential_id).revoked:
+                        continue
                     with self.lock:
                         self.renew(previous)
                         return previous
@@ -236,7 +242,7 @@ class DesktopSessions:
         # Revoke even when Docker is unavailable; keep a failed stop retryable.
         with self.store.transaction() as session:
             credential = session.get(LoginSession, desktop.credential_id)
-            session.update(credential.model_copy(update={"expires_at": datetime.now(UTC)}))
+            session.update(credential.revoke())
         self.runtime.stop(desktop.id)
         with self.store.transaction() as session:
             session.update(desktop.model_copy(update={"ended": True}))

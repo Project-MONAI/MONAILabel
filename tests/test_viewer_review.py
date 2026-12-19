@@ -42,6 +42,13 @@ def complete(http, asset, mask, revision=1, labels=None):
     )
 
 
+def test_oversized_viewer_review_cannot_publish_a_revision_or_decision(http, client, seeded):
+    setup, asset, mask, _ = submitted(client, seeded)
+    assert complete(http, asset, np.append(mask, np.uint8(0))).status_code == 413
+    assert client.get(f"/api/projects/{setup['project_id']}/decisions") == []
+    assert client.get(f"/api/assets/{asset['id']}")["revision"] == 1
+
+
 def test_good_without_changes_accepts_the_existing_revision(http, client, seeded):
     setup, asset, mask, annotation = submitted(client, seeded)
     result = complete(http, asset, mask)
@@ -53,6 +60,39 @@ def test_good_without_changes_accepts_the_existing_revision(http, client, seeded
         and decisions[-1]["verdict"] == "accepted"
     )
     assert len(client.get(f"/api/assets/{asset['id']}/annotations")) == 1
+
+
+def test_retired_coverage_does_not_reappear_or_force_a_revision(http, client):
+    from monailabel.core.models import Annotation, Project
+
+    project_id = client.post("/api/demo")["project_id"]
+    service = http.app.state.services
+    asset = client.get(f"/api/projects/{project_id}/assets")[0]
+    path = f"/api/assets/{asset['id']}"
+    spleen = service.dataset_templates.ensure_labels(project_id, {1: "Spleen"})[1]
+    mask = np.zeros(asset["spatial_shape"], dtype=np.uint8)
+    mask.flat[0] = spleen
+    original = client.post(
+        path + "/review",
+        {"base_revision": 0, "mask": mask.tolist(), "covered_labels": [0, 1, 2, spleen]},
+    )
+    with service.store.transaction() as session:
+        project = session.get(Project, project_id)
+        remaining = [label for label in project.labels if label.id in {0, spleen}]
+        session.update(project.model_copy(update={"labels": remaining, "is_demo": False}))
+
+    assert client.get(path + "/annotations")[0]["covered_labels"] == [0, spleen]
+    result = complete(http, asset, mask, labels=[0, spleen])
+    assert result.status_code == 201, result.text
+    assert result.json()["id"] == original["id"]
+    assert result.json()["covered_labels"] == [0, spleen]
+    restored = client.post(
+        path + "/restore", {"annotation_id": original["id"], "base_revision": 1, "reviewer": "me"}
+    )
+    assert restored["revision"] == 2
+    assert restored["covered_labels"] == [0, spleen]
+    assert restored["mask_key"] == original["mask_key"]
+    assert service.store.get(Annotation, original["id"]).covered_labels == [0, 1, 2, spleen]
 
 
 def test_reviewer_corrections_and_good_are_saved_together(http, client, seeded):

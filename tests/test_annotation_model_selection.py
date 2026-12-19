@@ -13,6 +13,7 @@ import io
 
 import numpy as np
 import pytest
+from model_fixture import gaussian_checkpoint
 from PIL import Image
 
 from monailabel.core.chat import ChatMessage, ToolCall
@@ -23,6 +24,10 @@ from monailabel.core.ports import Prediction
 
 @pytest.fixture
 def pathology(client, http, monkeypatch):
+    monkeypatch.setenv(
+        "MONAILABEL_MODEL_KEY_ENDPOINTS",
+        '{"TEST_ANNOTATION_KEY": "https://unused.test/chat/completions"}',
+    )
     monkeypatch.setenv("TEST_ANNOTATION_KEY", "fixture-only")
     project = client.post(
         "/api/projects",
@@ -124,7 +129,11 @@ def test_nuclei_prefers_dedicated_model_and_respects_explicit_choice(client, htt
     project_id, asset_id, models = pathology
     service = http.app.state.services
     dedicated = ModelRecord(
-        project_id=project_id, name="Nuclei model", provider="threshold", label_ids=[0, 1]
+        project_id=project_id,
+        name="Nuclei model",
+        provider="pixel-gaussian",
+        state_key=gaussian_checkpoint(service, channels=3),
+        label_ids=[0, 1],
     )
     with service.store.transaction() as session:
         session.insert(dedicated)
@@ -194,7 +203,11 @@ def test_automatic_preserves_per_target_defaults_and_rejects_ambiguous_models(ht
     project_id, asset_id, _ = pathology
     service = http.app.state.services
     first = ModelRecord(
-        project_id=project_id, name="Nuclei A", provider="threshold", label_ids=[0, 1]
+        project_id=project_id,
+        name="Nuclei A",
+        provider="pixel-gaussian",
+        state_key=gaussian_checkpoint(service, channels=3),
+        label_ids=[0, 1],
     )
     second = first.model_copy(update={"id": "second-nuclei-model", "name": "Nuclei B"})
     with service.store.transaction() as session:

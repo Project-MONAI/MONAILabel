@@ -11,8 +11,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc, badge, button } from "./ui.js";
-import { upload } from "./dataset-import.js";
+import { escapeHTML as esc, button } from "./ui.js";
+import { showDatasets, upload } from "./dataset-import.js";
 import { reserveViewerTab, closePendingViewer } from "./viewer-launch.js";
 
 export function videoButtons(state, asset) {
@@ -20,24 +20,7 @@ export function videoButtons(state, asset) {
     return "";
   if (!state.videoCapabilities?.cvat)
     return '<span class="muted">CVAT unavailable</span>';
-  return (
-    button("CVAT", "video-open", asset.id) +
-    button("Submit saved tracks", "video-submit", asset.id)
-  );
-}
-
-export function videoReviews(state, statusOf) {
-  const query = state.searches.review.trim().toLowerCase();
-  const videos = (state.videos || []).filter(
-    (v) =>
-      v.annotation_id &&
-      `${v.name} ${v.group_id}`.toLowerCase().includes(query) &&
-      (state.reviewFilter === "all" || statusOf(v) === state.reviewFilter),
-  );
-  const reviewer = state.roles.some((role) =>
-    ["reviewer", "manager"].includes(role),
-  );
-  return `<section class="video-list"><div class="section-heading"><h2>Video clips</h2></div><p class="muted">Review submitted tool tracks, or open CVAT to inspect and correct them.</p>${videos.length ? `<div class="table-wrap"><table class="compact-table"><thead><tr><th>Clip</th><th>Status</th><th>Actions</th></tr></thead><tbody>${videos.map((v) => `<tr><td>${esc(v.name)}<small>${v.width} × ${v.height} · ${v.frames} frames · ${v.duration.toFixed(2)} s · ${esc(v.group_id)} · Revision ${v.revision}</small></td><td>${badge(statusOf(v))} ${badge(v.split === "validation" ? "Evaluation only" : "Annotation")}</td><td><div class="row-actions">${state.videoCapabilities?.cvat && reviewer ? button("Inspect in CVAT", "video-inspect", v.id) + button("Submit saved tracks", "video-submit", v.id) : ""}${reviewer ? button("Review revision", "video-decision", v.id) : ""}${button("Track data", "video-tracks", v.id)}</div></td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">No video clips match this view.</p>'}</section>`;
+  return button("CVAT", "video-open", asset.id);
 }
 
 export async function videoAction(name, id, ui) {
@@ -73,7 +56,7 @@ export async function videoAction(name, id, ui) {
           group_id: form.get("group_id").trim(),
           split: form.get("split"),
         });
-        await upload(
+        const saved = await upload(
           `/projects/${projectId}/videos/upload?${params}`,
           file,
           (fraction) => {
@@ -83,7 +66,13 @@ export async function videoAction(name, id, ui) {
                 : `Uploading ${Math.round(fraction * 100)}%`;
           },
         );
-        message("Video imported. Open CVAT to annotate and track objects.");
+        const reserved = saved.split === "validation";
+        showDatasets(state, reserved ? "validation" : "shared", "last");
+        message(
+          reserved
+            ? "Video imported for evaluation only. The procedure is excluded from training."
+            : "Video imported. Open CVAT to annotate and track objects.",
+        );
       },
       "Import video",
     );
@@ -139,26 +128,6 @@ export async function videoAction(name, id, ui) {
         );
       },
       "Submit for review",
-    );
-  }
-  if (name === "video-decision") {
-    return modal(
-      "Review submitted video revision",
-      `<p>${esc(asset.name)} · revision ${asset.revision}</p><p>This decision applies to the submitted tracks. Submit any corrections saved in CVAT before accepting them.</p>` +
-        selectField(
-          "Decision",
-          "verdict",
-          '<option value="accepted">Good</option><option value="changes_requested">Needs changes</option>',
-        ) +
-        field("Comment (optional)", "comment"),
-      async (form) => {
-        await api(`/videos/${id}/decision`, "POST", {
-          base_revision: asset.revision,
-          verdict: form.get("verdict"),
-          comment: form.get("comment") || "",
-        });
-      },
-      "Save decision",
     );
   }
   if (name === "video-tracks") {

@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-/** Build a pinned OHIF checkout with the MONAI Label extension. Node 22+, Git, Corepack.
+/** Build a pinned OHIF checkout with the MONAI Label extension. Node 24+, Git, Corepack.
  * Called as: node ohif-build.mjs SOURCE EXTENSION_RESOURCES
  * No server imports, shell snippets, platform-specific setup scripts, or user prompt execution.
  */
@@ -86,15 +86,11 @@ const head = execFileSync("git", ["rev-parse", "HEAD"], {
 }).trim();
 if (head !== recipe.commit)
   throw new Error("Cached OHIF checkout differs from the pinned release.");
-if (!fs.existsSync(path.join(source, "node_modules/webpack")))
-  run(process.execPath, [
-    corepack,
-    "yarn",
-    "install",
-    "--frozen-lockfile",
-    "--non-interactive",
-  ]);
-// Webpack folds ONNX's typeof __filename test but leaves its Node variable
+if (
+  !fs.existsSync(path.join(source, "node_modules/@rsbuild/core/package.json"))
+)
+  run(process.execPath, [corepack, "pnpm", "install", "--frozen-lockfile"]);
+// The browser build folds ONNX's typeof __filename test but leaves its Node variable
 // unbound in this browser entry. Remove only that Node-specific fallback; a
 // cached chunk has no document.currentScript and otherwise crashes on reload.
 const onnxEntry = path.join(
@@ -107,33 +103,9 @@ const browserFallback = "/* monailabel browser filename */void 0";
 const matches = [...onnxCode.matchAll(nodeFallback)];
 if (matches.length === 4) {
   fs.writeFileSync(onnxEntry, onnxCode.replace(nodeFallback, browserFallback));
-  // Webpack treats node_modules as immutable, so invalidate its cached bundle.
-  fs.rmSync(path.join(source, "platform/app/node_modules/.cache/webpack"), {
-    recursive: true,
-    force: true,
-  });
 } else if (!onnxCode.includes(browserFallback)) {
   throw new Error(
     "Pinned ONNX browser bundle changed; review its filename fallback.",
-  );
-}
-// Service workers are optional on network HTTP origins. The pinned bootstrap
-// assumes this secure-context API exists even though OHIF can run without it.
-const workerEntry = path.join(
-  source,
-  "platform/app/public/init-service-worker.js",
-);
-const workerCode = fs.readFileSync(workerEntry, "utf8");
-const workerCall = "navigator.serviceWorker.getRegistrations()";
-const guardedWorkerCall = "navigator.serviceWorker?.getRegistrations()";
-if (workerCode.startsWith(workerCall)) {
-  fs.writeFileSync(
-    workerEntry,
-    workerCode.replace(workerCall, guardedWorkerCall),
-  );
-} else if (!workerCode.startsWith(guardedWorkerCall)) {
-  throw new Error(
-    "Pinned OHIF service worker bootstrap changed; review its guard.",
   );
 }
 const configPath = path.join(source, "platform/app/pluginConfig.json");
@@ -164,13 +136,16 @@ fs.copyFileSync(
   path.join(resources, "config.js"),
   path.join(source, "platform/app/public/config/monailabel.js"),
 );
+// The upstream build:viewer alias invokes pnpm again by name. Corepack can run
+// the same production build directly without a global pnpm shim.
+env.NODE_ENV = "production";
 run(process.execPath, [
   corepack,
-  "yarn",
-  "workspace",
+  "pnpm",
+  "--filter",
   "@ohif/app",
   "run",
-  "build:viewer",
+  "build",
 ]);
 const dist = path.join(source, "platform/app/dist");
 const entry = path.join(dist, "index.html");

@@ -14,6 +14,7 @@
 import io
 
 import numpy as np
+from chat_fixture import request_tool
 from PIL import Image
 
 from monailabel.core.evaluation import EvaluationSetVersion
@@ -59,6 +60,69 @@ def accept_all(client, pid):
     for asset in client.get(f"/api/projects/{pid}/assets"):
         annotation = submit(client, asset)
         client.post(f"/api/annotations/{annotation['id']}/decision", {"verdict": "accepted"})
+
+
+def test_chat_manages_sets_without_releasing_reserved_cases(http, client):
+    pid = project(client)
+    sets = f"/api/projects/{pid}/evaluation-sets"
+    original, added, spare = [upload(http, pid, i).json() for i in range(3)]
+    accept_all(client, pid)
+
+    def create(name, asset):
+        response = request_tool(
+            http,
+            pid,
+            f"Create an evaluation set named {name}",
+            "create_evaluation_set",
+            name=name,
+            percentage=100,
+            auto_update=False,
+            asset_ids=[asset["id"]],
+        )
+        assert response.status_code == 200, response.text
+        return next(record for record in client.get(sets) if record["name"] == name)
+
+    def change(message, tool, record, **arguments):
+        return request_tool(
+            http,
+            pid,
+            message,
+            tool,
+            set_id=record["id"],
+            base_version=record["version"],
+            **arguments,
+        )
+
+    record = create("Fixed", original)
+    renamed = change("Rename Fixed to Holdout", "update_evaluation_set", record, name="Holdout")
+    assert renamed.status_code == 200, renamed.text
+    assert (
+        change(
+            "Add another case", "extend_evaluation_set", record, asset_ids=[added["id"]]
+        ).status_code
+        == 409
+    )
+    (record,) = client.get(sets)
+    assert record["name"] == "Holdout"
+    extended = change("Add another case", "extend_evaluation_set", record, asset_ids=[added["id"]])
+    assert extended.status_code == 200, extended.text
+    (record,) = client.get(sets)
+    assert len(record["member_groups"]) == 2
+    saved = change("Publish Holdout", "publish_evaluation_set", record, label_ids=[0, 1])
+    assert saved.status_code == 200, saved.text
+    (record,) = client.get(sets)
+    assert record["latest_version_id"]
+    protected = change("Delete evaluation set Holdout", "delete_evaluation_set", record)
+    assert protected.status_code == 409
+    unused = create("Unused", spare)
+    assert (
+        change("Delete evaluation set Holdout", "delete_evaluation_set", unused).status_code == 422
+    )
+    assert (
+        change("Delete evaluation set Unused", "delete_evaluation_set", unused).status_code == 200
+    )
+    assert client.get(sets) == [record]
+    assert client.get(f"/api/assets/{spare['id']}")["split"] == "validation"
 
 
 def test_percentage_grows_without_reshuffling_and_retries_do_not_add_members(client, http):
@@ -281,6 +345,11 @@ def test_start_training_prepares_and_reuses_references_without_manual_save(clien
         prefix + "/learners", {"name": "Student", "recipe": "pixel-gaussian", "label_ids": [0, 1]}
     )
     route = prefix + f"/learners/{learner['id']}/train"
+    assert client.get(prefix + "/evaluation-set-versions") == []
+    version_before = http.app.state.services.store.change_version(pid)
+    preview = client.post(route.removesuffix("/train") + "/readiness", {})
+    assert preview["ready"] and preview["validation_groups"] == 1
+    assert http.app.state.services.store.change_version(pid) == version_before
     assert client.get(prefix + "/evaluation-set-versions") == []
     first = client.wait(client.post(route, {})["id"])
     version = client.get(prefix + "/evaluation-set-versions")[0]

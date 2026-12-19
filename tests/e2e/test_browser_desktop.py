@@ -70,7 +70,10 @@ def observe_desktop():
         'draft': dock.prompt.toPlainText(), 'x': point.x(), 'y': point.y(),
         'window_width': slicer.util.mainWindow().width,
         'window_height': slicer.util.mainWindow().height,
+        'maximized': bool(slicer.util.mainWindow().maximized),
         'submit': center(dock.save_button), 'dialog': buttons,
+        'review_actions': [str(button.text) for button in (dock.good_button, dock.bad_button)
+                           if button.visible and button.width >= button.sizeHint.width()],
         'interaction_visible': dock.hint_panel.visible,
         'interaction_target': dock.interaction_target,
         'interaction_mode': dock.interaction_mode,
@@ -294,15 +297,79 @@ def settled_input(path, page):
     return observed(path, settled, page, timeout=15)
 
 
+@pytest.mark.parametrize("viewer", ["Slicer", "QuPath"])
+def test_generated_mask_opens_for_inspection(desktop_stack, install_test_model, viewer):
+    from playwright.sync_api import sync_playwright
+
+    stack, client = desktop_stack
+    pid = client.post("/api/demo")["project_id"]
+    model = install_test_model(
+        stack.app.state.services, pid, channels=3 if viewer == "QuPath" else 1
+    )
+    prefix = f"/api/projects/{pid}"
+    if viewer == "QuPath":
+        source = io.BytesIO()
+        image = Image.new("RGB", (256, 256), (20, 20, 20))
+        image.paste((230, 230, 230), (64, 64, 192, 192))
+        image.save(source, format="PNG")
+        client.http.post(
+            prefix + "/assets/upload",
+            params={"group_id": "generated", "name": "Generated.png"},
+            content=source.getvalue(),
+            headers={"Content-Type": "application/octet-stream"},
+        ).raise_for_status()
+    kind = "image2d" if viewer == "QuPath" else "volume3d"
+    request = {"task": "prepare", "options": {"model_ids": [model], "limit": 1, "kind": kind}}
+    plan = client.post(prefix + "/agents/preview", request)
+    job = client.post(
+        prefix + "/agents/run", {"request": request, "fingerprint": plan["fingerprint"]}
+    )
+    check = client.wait(job["id"])["checks"][0]
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            args=["--host-resolver-rules=MAP desktop.test 127.0.0.1", "--no-proxy-server"]
+        )
+        try:
+            page = browser.new_page()
+            login_workspace(page, stack)
+            page.goto(f"{stack.url}/work?project={pid}")
+            with page.expect_popup(timeout=10000) as popup:
+                page.locator(".mask-row").get_by_role("button", name=viewer, exact=True).click()
+            desktop = popup.value
+            desktop.wait_for_url("**/desktop/*", timeout=240000)
+            runtime = stack.app.state.services.desktops.runtime
+            report = runtime.root / desktop.url.rsplit("/", 1)[-1] / "observed.json"
+            (draft,) = client.get(prefix + "/drafts")
+            assert draft["prepared"] and draft["proposal_id"] == check["proposal_id"]
+            asset_path = "/api/assets/" + check["asset_id"]
+            if viewer == "Slicer":
+                mask = client.http.get(asset_path + "/drafts/" + draft["id"] + "?mode=annotation")
+                mask.raise_for_status()
+                assert any(mask.content)
+                expected = hashlib.sha256(mask.content).hexdigest()
+                state = observed(report, lambda v: v["mask_sha256"] == expected, desktop)
+            else:
+                state = observed(
+                    report,
+                    lambda v: v["objects"] > 0 and "Loaded editable objects" in v["history"],
+                    desktop,
+                )
+            assert state["asset_id"] == check["asset_id"] and state["mode"] == "annotation"
+            assert state["revision"] == 0 and not client.get(asset_path)["annotation_id"]
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize(
     "viewer,mode,mobile", [("slicer", "review", False), ("qupath", "annotation", True)]
 )
-def test_browser_native_viewer(desktop_stack, viewer, mode, mobile):
+def test_browser_native_viewer(desktop_stack, viewer, mode, mobile, install_test_model):
     from playwright.sync_api import expect, sync_playwright
 
     stack, client = desktop_stack
     setup = client.post("/api/demo")
     project_id = setup["project_id"]
+    install_test_model(stack.app.state.services, project_id)
     with stack.app.state.services.store.transaction() as session:
         session.insert(
             ModelRecord(
@@ -392,8 +459,10 @@ def test_browser_native_viewer(desktop_stack, viewer, mode, mobile):
             assert value["asset_id"] == asset["id"]
             assert value["mode"] == mode
             if viewer == "slicer":
+                assert value["maximized"]
                 assert value["shared_filesystem"] is False
                 assert value["mask_labels"] == [0, 1, 2]
+                assert value["review_actions"] == ["Accept current mask", "Request changes"]
             else:
                 assert "VISTA3D" not in value["models"]
                 assert value["models"] and "Automatic" not in value["models"]
@@ -504,7 +573,11 @@ def test_browser_native_viewer(desktop_stack, viewer, mode, mobile):
                 desktop = page
             else:
                 desktop = context.new_page()
+                desktop.route("**/client/app/ui.js", lambda route: route.abort(), times=1)
                 desktop.goto(stack.url + result["url"])
+                desktop.frame_locator("#display").get_by_role(
+                    "button", name="Reload display"
+                ).click()
             expect(desktop.frame_locator("#display").locator("html")).to_have_class(
                 re.compile("noVNC_connected"), timeout=30000
             )

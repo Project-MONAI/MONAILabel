@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image
 from pydantic import Field
 
-from monailabel.core.errors import DomainError
+from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import (
     Annotation,
     Asset,
@@ -37,6 +37,7 @@ from monailabel.core.models import (
 from monailabel.core.review_units import ReviewUnit, UnitAnnotation
 from monailabel.core.video import TrackAnnotation, VideoAsset
 from monailabel.server.data import nifti_bytes
+from monailabel.server.dataset_release import Release, dataset_card, release
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.storage import Artifacts, Session, Store
 
@@ -44,6 +45,7 @@ from monailabel.server.storage import Artifacts, Session, Store
 class ExportRequest(Contract):
     asset_ids: list[str] = Field(min_length=1, max_length=10000)
     annotations: Literal["latest", "all"] = "latest"
+    release_fingerprint: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
 def filename(name: str) -> str:
@@ -58,12 +60,27 @@ class DatasetExports:
     def __init__(self, store: Store, artifacts: Artifacts, jobs: Jobs):
         self.store, self.artifacts, self.jobs = store, artifacts, jobs
 
+    def preview(self, project_id: str) -> Release:
+        with self.store.transaction() as session:
+            return release(session, session.get(Project, project_id))
+
     def start(self, project_id: str, request: ExportRequest, key: str | None = None) -> Job:
         identifiers = list(dict.fromkeys(request.asset_ids))
         snapshot: dict[str, Any] = {}
 
         def capture(session: Session) -> None:
             project = session.get(Project, project_id)
+            if request.release_fingerprint:
+                report = release(session, project)
+                if (
+                    request.annotations != "latest"
+                    or report.fingerprint != request.release_fingerprint
+                    or identifiers != report.asset_ids
+                ):
+                    raise Conflict(
+                        "Release contents changed. Check readiness again before exporting."
+                    )
+                snapshot["release"] = report
             videos = {a.id: a for a in session.list(VideoAsset, project_id)}
             assets = [videos[i] if i in videos else session.get(Asset, i) for i in identifiers]
             if any(a.project_id != project_id for a in assets):
@@ -77,7 +94,7 @@ class DatasetExports:
                 assets=assets,
                 annotations={
                     a.id: [
-                        r
+                        r.for_project(project) if isinstance(r, Annotation) else r
                         for r in records
                         if r.asset_id == a.id
                         and (request.annotations == "all" or r.id == a.annotation_id)
@@ -93,6 +110,11 @@ class DatasetExports:
                 ],
                 created_at=datetime.now(UTC).isoformat(),
             )
+
+            if request.release_fingerprint:
+                for unit in snapshot["units"]:
+                    # An aggregate may contain material outside the approved regions or frames.
+                    snapshot["annotations"][unit.asset_id] = []
 
         return self.jobs.submit(
             "dataset_export",
@@ -242,6 +264,17 @@ class DatasetExports:
                             self.artifacts.read(asset.metadata_key)
                         )
                     manifest["assets"].append(metadata)
+                if report := snapshot.get("release"):
+                    manifest["release"] = report.model_dump(mode="json", exclude={"asset_ids"})
+                    card = dataset_card(report).encode()
+                    archive.writestr("dataset-card.md", card)
+                    manifest["files"].append(
+                        {
+                            "path": "dataset-card.md",
+                            "size_bytes": len(card),
+                            "sha256": hashlib.sha256(card).hexdigest(),
+                        }
+                    )
                 context.progress(0.92, "Writing manifest")
                 archive.writestr(
                     "manifest.json",
@@ -253,6 +286,7 @@ class DatasetExports:
             return Outcome(
                 {
                     "archive_key": artifact,
+                    "sha256": artifact.split(".")[0],
                     "filename": filename(project.name) + "-dataset.zip",
                     "asset_count": len(assets),
                     "annotation_count": annotation_count,

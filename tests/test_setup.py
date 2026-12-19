@@ -28,6 +28,7 @@ def run_setup(tmp_path: Path, script: str) -> subprocess.CompletedProcess[str]:
             "-c",
             f"""
 source {shlex.quote(str(SETUP))}
+unset UV_PROJECT_ENVIRONMENT
 SETUP_ROOT="$SETUP_TEST_ROOT"
 SETUP_ENV="$SETUP_TEST_ROOT/.venv"
 MONAILABEL_TOOLS_DIR="$SETUP_TEST_ROOT/workspace/.cache/tools"
@@ -189,7 +190,7 @@ ensure_docker
 def test_setup_rejects_corrupted_node_download_before_extraction(tmp_path):
     downloads = tmp_path / "workspace/.cache/tools/downloads"
     downloads.mkdir(parents=True)
-    (downloads / "node-v22.23.2-linux-x64.tar.xz").write_bytes(b"corrupt archive")
+    (downloads / "node-v24.24.0-linux-x64.tar.xz").write_bytes(b"corrupt archive")
     result = run_setup(tmp_path, "node_ready() { return 1; }; ensure_node")
     assert result.returncode == 1
     assert "checksum failed" in result.stderr
@@ -201,7 +202,7 @@ def test_setup_rejects_corrupted_node_download_before_extraction(tmp_path):
 def test_setup_reuses_cached_node_and_exposes_it_to_uv_without_shell_profile_edits(
     tmp_path, architecture
 ):
-    cached = tmp_path / f"workspace/.cache/tools/node/node-v22.23.2-linux-{architecture}/bin"
+    cached = tmp_path / f"workspace/.cache/tools/node/node-v24.24.0-linux-{architecture}/bin"
     cached.mkdir(parents=True)
     for name in ("node", "npm", "npx", "corepack"):
         executable = cached / name
@@ -230,7 +231,7 @@ ensure_node
 
 
 def test_setup_preserves_existing_environment_executables(tmp_path):
-    cached = tmp_path / "workspace/.cache/tools/node/node-v22.23.2-linux-x64/bin"
+    cached = tmp_path / "workspace/.cache/tools/node/node-v24.24.0-linux-x64/bin"
     cached.mkdir(parents=True)
     (cached / "node").write_text("#!/bin/sh\nexit 0\n")
     (cached / "node").chmod(0o755)

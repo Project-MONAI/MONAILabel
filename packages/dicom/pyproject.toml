@@ -17,7 +17,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = ["monailabel-core==1.0.0rc1", "numpy>=2,<3", "pydicom>=3.0.2,<4", "httpx>=0.28,<1"]
+dependencies = ["monailabel-core==1.0.0rc1", "numpy>=2,<3", "pydicom>=3.0.2,<4", "highdicom>=0.29.1,<0.30", "httpx>=0.28,<1"]
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]

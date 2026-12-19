@@ -47,6 +47,8 @@ async function end(id) {
 
 function report(error) {
   const message = document.querySelector("#error");
+  status.textContent = "";
+  document.querySelector("header").hidden = false;
   message.textContent = error.message;
   message.hidden = false;
 }
@@ -85,15 +87,19 @@ async function start() {
     document.querySelector("header").hidden = false;
     document.querySelector("#sessions").hidden = false;
     const sessions = await request("");
-    if (!sessions.length)
-      status.textContent =
-        "No running sessions. Open Slicer or QuPath from Datasets.";
+    status.textContent = sessions.length
+      ? ""
+      : "No running sessions. Open Slicer or QuPath from Datasets.";
     for (const session of sessions) {
       const row = document.createElement("div");
       row.className = "session";
       const link = document.createElement(session.url ? "a" : "span");
       if (session.url) link.href = session.url;
-      link.textContent = `${names[session.viewer]} · ${session.name} · ${session.mode}`;
+      const sample = document.createElement("strong");
+      sample.textContent = session.name;
+      const details = document.createElement("small");
+      details.textContent = `${names[session.viewer]} · ${session.mode}`;
+      link.append(sample, details);
       const button = document.createElement("button");
       button.textContent = "End session";
       button.onclick = () => end(session.id).catch(report);

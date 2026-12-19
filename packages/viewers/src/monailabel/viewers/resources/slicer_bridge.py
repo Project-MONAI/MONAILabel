@@ -39,11 +39,13 @@ import vtk
 sys.path.insert(0, str(Path(__file__).parent))
 import geometry  # noqa: E402
 import spatial_hints  # noqa: E402
+import volume_drafts  # noqa: E402
 import volume_files  # noqa: E402
 
 # Re-executing this bridge upgrades an open scene, including its geometry helpers.
 geometry = importlib.reload(geometry)
 volume_files = importlib.reload(volume_files)
+volume_drafts = importlib.reload(volume_drafts)
 spatial_hints = importlib.reload(spatial_hints)
 merge_proposal, roi_geometry, source_slice = (
     geometry.merge_proposal,
@@ -56,6 +58,7 @@ class AnnotationDock:
     review_mode = False
     shared_filesystem = False
     loading = False
+    recovery = None
 
     def __init__(self, settings):
         self.url = settings["url"].rstrip("/")
@@ -102,8 +105,19 @@ class AnnotationDock:
         container.setMinimumWidth(340)
         self.layout = qt.QVBoxLayout(container)
         self.title = qt.QLabel("Connecting to project…")
+        self.title.setTextFormat(qt.Qt.PlainText)
         self.title.setWordWrap(True)
         self.layout.addWidget(self.title)
+        self.guide_button = qt.QPushButton("Annotation guide")
+        self.guide_button.setCheckable(True)
+        self.guide_button.hide()
+        self.guide = qt.QPlainTextEdit()
+        self.guide.setReadOnly(True)
+        self.guide.setMaximumHeight(170)
+        self.guide.hide()
+        self.guide_button.toggled.connect(self.guide.setVisible)
+        self.layout.addWidget(self.guide_button)
+        self.layout.addWidget(self.guide)
 
         toolbar = qt.QHBoxLayout()
         self.edit_button = qt.QPushButton("Manual editing")
@@ -256,14 +270,15 @@ class AnnotationDock:
         self.shortcut = qt.QShortcut(qt.QKeySequence("Ctrl+Return"), self.prompt)
         self.shortcut.setContext(qt.Qt.WidgetShortcut)
         self.shortcut.activated.connect(self.send)
-        self.layout.addWidget(
-            qt.QLabel("Enter: new line · Ctrl+Enter: send · Drag divider to resize")
-        )
+        shortcuts = qt.QLabel("Ctrl+Enter to send · Enter for a new line")
+        shortcuts.setWordWrap(True)
+        shortcuts.setToolTip("Drag the divider above the input to resize the conversation.")
+        self.layout.addWidget(shortcuts)
         actions = qt.QHBoxLayout()
         self.send_button = qt.QPushButton("Send prompt")
         self.send_button.clicked.connect(self.send)
         actions.addWidget(self.send_button)
-        self.cancel_button = qt.QPushButton("Cancel annotation")
+        self.cancel_button = qt.QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
         self.cancel_button.clicked.connect(self.cancel)
         actions.addWidget(self.cancel_button)
@@ -287,7 +302,9 @@ class AnnotationDock:
         self.editor_dock.hide()
         self.edit_button.toggled.connect(self.editor_dock.setVisible)
         self.editor_dock.visibilityChanged.connect(self.edit_button.setChecked)
-        self.save_button = qt.QPushButton("Submit complete annotation for review")
+        self.add_draft_controls()
+        self.save_button = qt.QPushButton("Submit for review")
+        self.save_button.setToolTip("Submit the complete annotation for review")
         self.save_button.clicked.connect(self.save)
         self.layout.addWidget(self.save_button)
         self.review_comment = qt.QLineEdit()
@@ -295,17 +312,16 @@ class AnnotationDock:
         self.review_comment.setObjectName("monailabel-review-comment")
         self.layout.addWidget(self.review_comment)
         review_row = qt.QHBoxLayout()
-        self.good_button = qt.QPushButton("Good")
-        self.bad_button = qt.QPushButton("Bad / needs changes")
-        self.corrected_button = qt.QPushButton("Good with corrections")
+        self.good_button = qt.QPushButton("Accept current mask")
+        self.bad_button = qt.QPushButton("Request changes")
+        self.good_button.setToolTip("Accept the segmentation, including your corrections")
+        self.bad_button.setToolTip("Return the annotation without submitting local edits")
         self.good_button.setObjectName("monailabel-review-good")
         self.bad_button.setObjectName("monailabel-review-bad")
-        self.corrected_button.setObjectName("monailabel-review-corrected")
         self.good_button.clicked.connect(lambda: self.review_decision("accepted"))
         self.bad_button.clicked.connect(lambda: self.review_decision("changes_requested"))
-        self.corrected_button.clicked.connect(lambda: self.review_decision("accepted"))
-        for button in (self.good_button, self.bad_button, self.corrected_button):
-            review_row.addWidget(button)
+        review_row.addWidget(self.good_button)
+        review_row.addWidget(self.bad_button)
         self.layout.addLayout(review_row)
 
         self.dock.setWidget(container)
@@ -319,9 +335,9 @@ class AnnotationDock:
     def show_welcome(self):
         """Give an empty conversation a starting point without replacing chat history."""
         self.prompt.setPlaceholderText(
-            "Ask about your review…\nFor example: accept my corrected segmentation"
+            "Ask about your review…\nTry “Accept my corrected segmentation”"
             if self.review_mode
-            else "Describe your annotation…\nFor example: annotate spleen on this slice"
+            else "Describe your annotation…\nTry “Annotate spleen on this slice”"
         )
         if self.history.toPlainText().strip():
             return
@@ -329,8 +345,8 @@ class AnnotationDock:
             guidance = (
                 "<p>You’re in <b>review mode</b>. Inspect the segmentation and use "
                 "<b>Manual editing</b> to make any corrections.</p>"
-                "<p>When ready, choose <b>Good</b>, <b>Good with corrections</b>, "
-                "or <b>Bad / needs changes</b> below.</p>"
+                "<p><b>Accept current mask</b> saves your corrections. "
+                "<b>Request changes</b> returns the submission with your feedback.</p>"
                 "<p><b>Try a review prompt</b></p>"
                 "<ul><li>Accept my corrected segmentation</li>"
                 "<li>Mark this annotation as needs changes</li></ul>"
@@ -371,6 +387,15 @@ class AnnotationDock:
             self.dock.resize(560, 800)
         self.dock.show()
         self.prompt.setFocus()
+
+    def add_draft_controls(self):
+        self.draft_status = qt.QLabel("")
+        self.draft_status.setWordWrap(True)
+        self.layout.addWidget(self.draft_status)
+        self.restore_button = qt.QPushButton("Restore draft")
+        self.restore_button.hide()
+        self.restore_button.clicked.connect(lambda: self.recovery.restore())
+        self.layout.addWidget(self.restore_button)
 
     def request(self, path, body=None, raw=False, headers=None):
         binary = isinstance(body, bytes)
@@ -439,15 +464,14 @@ class AnnotationDock:
         self.views.setEnabled(not busy)
         for button in self.hint_buttons.values():
             button.setEnabled(hint_ready)
+        self.restore_button.setEnabled(not busy)
         self.save_button.setEnabled(not busy and self.can_annotate)
         self.save_button.setVisible(self.can_annotate and not self.review_mode)
-        review_ready = (
-            not busy and self.can_review and bool(self.asset and self.asset.get("annotation_id"))
-        )
-        for button in (self.good_button, self.bad_button, self.corrected_button):
-            button.setEnabled(review_ready)
-            button.setVisible(self.can_review)
-        self.review_comment.setVisible(self.can_review)
+        reviewable = self.can_review and bool(self.asset and self.asset.get("annotation_id"))
+        for widget in (self.good_button, self.bad_button, self.review_comment):
+            widget.setEnabled(not busy and reviewable)
+            widget.setVisible(reviewable)
+        self.cancel_button.setVisible(bool(self.job_id))
         self.cancel_button.setEnabled(bool(self.job_id) and not self.cancel_requested)
 
     def tick(self):
@@ -481,6 +505,11 @@ class AnnotationDock:
                 )
             else:
                 self.run(lambda: self.request(f"/api/jobs/{self.job_id}"), self.job_updated)
+        if self.recovery and not (self.future or self.job_id or self.loading):
+            try:
+                self.recovery.tick()
+            except Exception as error:
+                self.draft_status.setText(f"Draft not synced. {error}")
 
     def refresh(self):
         if self.future or self.job_id:
@@ -506,6 +535,16 @@ class AnnotationDock:
         self.editor.setEnabled(self.can_annotate or self.can_review)
         mode = "Review" if self.review_mode else "Annotation"
         self.title.setText(f"{self.project['name']} · {mode} · {user['username']}")
+        notes = self.project.get("structure_guide", {})
+        guidance = [self.project.get("instructions", "")]
+        for label in self.project["labels"]:
+            if note := notes.get(str(label["id"])):
+                guidance.append(f"{label['name']}\n{note}")
+        text = "\n\n".join(filter(None, guidance))
+        self.guide.setPlainText(text)
+        self.guide_button.setVisible(bool(text))
+        if not text:
+            self.guide_button.setChecked(False)
         selected_asset = self.assets.currentData
         selected_model = self.models.currentData
         self.assets.clear()
@@ -644,6 +683,12 @@ class AnnotationDock:
         slicer.util.resetSliceViews()
         self.context["asset_id"] = self.asset["id"]
         self.proposal_id = None
+        self.restore_button.hide()
+        self.draft_status.setText("")
+        self.recovery = None
+        can_edit = self.can_review if self.review_mode else self.can_annotate
+        if can_edit:
+            self.recovery = volume_drafts.VolumeDraft(self, mask)
         self.sample_name.setText(f"{name} · revision {self.asset['revision']}")
         self.configure_interaction()
 
@@ -1403,6 +1448,12 @@ class AnnotationDock:
         )
         self.append_message("Assistant", text)
 
+    def submit_mask(self, path, payload, headers=None):
+        annotation = self.request(path, payload, headers=headers)
+        if self.recovery:
+            self.recovery.submitted(payload)
+        return annotation
+
     def review_decision(self, verdict, comment=None):
         if not self.can_review or not self.asset or not self.asset.get("annotation_id"):
             return
@@ -1417,7 +1468,7 @@ class AnnotationDock:
                 }
                 payload = self.current_mask().tobytes()
                 self.run(
-                    lambda: self.request(
+                    lambda: self.submit_mask(
                         f"/api/assets/{identifier}/review-complete",
                         payload,
                         headers={"X-MONAILABEL-REVIEW": json.dumps(metadata)},
@@ -1452,7 +1503,9 @@ class AnnotationDock:
 
     def save(self):
         if self.review_mode:
-            self.report_error("Use Good or Needs changes to submit your review and corrections.")
+            self.report_error(
+                "Choose Accept current mask or Request changes to submit your review."
+            )
             return
         if not self.asset:
             return
@@ -1467,7 +1520,7 @@ class AnnotationDock:
             query = urllib.parse.urlencode(params, doseq=True)
             identifier = self.asset["id"]
             self.run(
-                lambda: self.request(f"/api/assets/{identifier}/review-mask?{query}", payload),
+                lambda: self.submit_mask(f"/api/assets/{identifier}/review-mask?{query}", payload),
                 self.saved,
             )
         except Exception as error:
@@ -1484,6 +1537,8 @@ class AnnotationDock:
 
     def submission_complete(self, title, text):
         """Offer to exit only after the server has persisted the submission."""
+        if self.recovery:
+            self.recovery.show_status()
         self.append_message("Assistant", text)
         dialog = qt.QMessageBox(slicer.util.mainWindow())
         dialog.setWindowTitle(title)
@@ -1520,6 +1575,13 @@ def start():
                 "Wait for the current assistant operation before updating the bridge."
             )
         existing.__class__ = AnnotationDock
+        if not hasattr(existing, "restore_button"):
+            existing.add_draft_controls()
+        if hasattr(existing, "corrected_button"):
+            # Older panels used two buttons for the same acceptance operation.
+            existing.corrected_button.hide()
+            existing.good_button.setText("Accept current mask")
+            existing.bad_button.setText("Request changes")
         existing.editor.setUndoEnabled(True)
         existing.editor.setMaximumNumberOfUndoStates(5)
         existing.show_welcome()
@@ -1540,6 +1602,7 @@ def start():
     # Retain the dock and timer for the lifetime of this Slicer process.
     slicer.monailabelAssistant = AnnotationDock(json.loads(config.read_text()))
     config.unlink(missing_ok=True)
+    slicer.util.mainWindow().showMaximized()
 
 
 start()

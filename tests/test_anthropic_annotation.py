@@ -31,6 +31,10 @@ LABELS = [Label(id=0, name="Background"), Label(id=1, name="Tool")]
 
 @pytest.fixture
 def endpoint(monkeypatch):
+    monkeypatch.setenv(
+        "MONAILABEL_MODEL_KEY_ENDPOINTS",
+        '{"CUSTOM_CLAUDE_KEY": "https://api.anthropic.com/v1/messages"}',
+    )
     calls = []
     responses = []
 

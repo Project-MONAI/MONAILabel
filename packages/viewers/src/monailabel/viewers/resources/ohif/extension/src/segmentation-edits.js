@@ -48,3 +48,30 @@ export function clearMask(current, action, shape) {
   }
   return result;
 }
+
+export function mergeMask(current, prediction, proposal, shape) {
+  if (current.length !== prediction.length)
+    throw new Error("Mask dimensions differ.");
+  const result = current.slice(),
+    labels = new Set(proposal.label_ids);
+  const [width, height, depth] = shape;
+  for (let i = 0; i < width; i++)
+    for (let j = 0; j < height; j++)
+      for (let k = 0; k < depth; k++) {
+        if (
+          proposal.slice &&
+          [i, j, k][proposal.slice.axis] !== proposal.slice.index
+        )
+          continue;
+        const n = (i * height + j) * depth + k;
+        if (labels.has(result[n])) result[n] = 0;
+        if (labels.has(prediction[n])) {
+          if (result[n])
+            throw new Error(
+              "Prediction overlaps another locally edited structure.",
+            );
+          result[n] = prediction[n];
+        }
+      }
+  return result;
+}

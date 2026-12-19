@@ -17,6 +17,17 @@ from numpy.typing import NDArray
 from monailabel.core.models import ImageRegion, PlaneOrientation
 
 
+def label_counts(mask: NDArray[np.uint8]) -> NDArray[np.int64]:
+    """Count project label IDs with bounded scratch space for large source grids."""
+    counts = np.zeros(256, dtype=np.int64)
+    # bincount converts each input to machine-size integers first.
+    flat = mask.ravel(order="K")
+    block = 1024 * 1024
+    for start in range(0, flat.size, block):
+        counts += np.bincount(flat[start : start + block], minlength=256)
+    return counts
+
+
 def region_slice(region: ImageRegion) -> tuple[slice, slice]:
     """Select a region's bounding rectangle on an H×W source grid."""
     return slice(region.y, region.y + region.height), slice(region.x, region.x + region.width)

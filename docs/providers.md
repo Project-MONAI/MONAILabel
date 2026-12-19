@@ -2,7 +2,7 @@
 
 ## Bring your own vision model
 
-In **Models → Add model → Use a hosted vision model**, choose a service, load its compatible models, select one and give it a project name.
+In **Models → Annotation**, expand **Details** on a hosted model to see the model ID and **Inference URL**. To connect another model, open **Add model → Use a hosted vision model**, choose a service, load its compatible models, select one and give it a project name.
 
 | Service | Adapter | Server key variable |
 | --- | --- | --- |
@@ -11,9 +11,11 @@ In **Models → Add model → Use a hosted vision model**, choose a service, loa
 | Gemini | `openai-chat-polygons` | `GEMINI_API_KEY` |
 | NVIDIA | Responses or Chat Completions, from catalog mode | `NV_INFERENCE_API_KEY` |
 
+For the NVIDIA gateway, select **NVIDIA gateway → Open NVIDIA Inference Hub** in the model form or [open Inference Hub](https://inference.nvidia.com/) directly. Sign in with NVIDIA SSO. MONAI Label uses `https://inference-api.nvidia.com/v1/models` to list models available to the key.
+
 Alternatively, save an encrypted project key in the import form. Rotate it under **Models → API keys**. Imported models retain their endpoint and credential reference. Names must be unique within the project; duplicate connections are marked **Already added**.
 
-Discovery requires image input and structured annotation output. NVIDIA shows the two newest versions per family, keeping hosting routes separate. For other services, use **Connect another vision API** with an explicit endpoint and model ID. Annotation models are independent of the [conversation coordinator](coordinator.md).
+Discovery requires image input and structured annotation output. NVIDIA shows the two newest versions per family, keeping hosting routes separate. Project managers can import from the catalog. A workspace administrator can use **Connect another vision API** with an explicit endpoint and model ID or connect a segmentation service. Annotation models are independent of the [conversation coordinator](coordinator.md).
 
 ### Hosted presets
 
@@ -21,15 +23,25 @@ Discovery requires image input and structured annotation output. NVIDIA shows th
 
 VISTA3D weights and derivatives are restricted to noncommercial research/evaluation. MedSAM2 weights are restricted to research/education. nnInteractive weights use CC BY-NC-SA 4.0 (noncommercial, attribution and share-alike). See [model licenses and citations](../THIRD_PARTY_NOTICES.md#downloaded-model-weights).
 
-GPT-6 Astra, Claude Opus 5 and Gemini 3.8 Flash use fixed model identities. Automatic connection selection prefers NVIDIA, then the corresponding direct provider. Unavailable presets are hidden.
+All projects, including the synthetic demo, get the six local presets by default. Weights download on first use. Server API keys can also enable [GPT Astra](https://developers.openai.com/api/docs/models), [Claude Fable](https://platform.claude.com/docs/en/models/overview) and [Gemini](https://ai.google.dev/gemini-api/docs/models). Set the key variables listed above before starting the server. A provider must list a compatible model for that account. A key alone does not guarantee access.
 
-Use **Change provider** on a preset to select another available connection. The choice persists for that project and requires an idle project. **Automatic · NVIDIA first** restores automatic selection. Imported connections have fixed providers. Inference errors do not switch accounts or models.
+At startup MONAI Label lists models without running inference. For each family, it chooses the newest compatible standard release across the configured gateway and direct providers. For the same release it prefers NVIDIA. For Gemini releases with the same version it prefers Carbon, Neon, Pro and Flash in that order. Preview and specialized variants are excluded. Opus connections in older projects keep their own identity. They are never substituted for Fable.
 
-New projects use GPT-6 Astra as the annotation default when its connection is available; otherwise they start with local VISTA3D. Naming a model in a prompt overrides the default. Existing project and structure choices are preserved. See [manual connection examples](../examples/models).
+Use **Change provider** on a preset to pin that version to another available connection. The choice persists for that project and requires an idle project. **Automatic · Latest compatible** restores automatic selection. Automatic upgrades keep the old connection on historical predictions. Imported connections have fixed providers. Inference errors do not switch accounts or models.
+
+New projects use GPT Astra as the annotation default when available and local VISTA3D otherwise. When annotating in a viewer, the selected model takes priority over the project default. Name another model in the prompt to use it for that request only. For example, “segment spleen” keeps the selection and “segment spleen using GPT Astra” explicitly requests Astra. The synthetic demo starts with local VISTA3D. Existing project and structure choices are preserved. See [manual connection examples](../examples/models).
 
 ## Credentials and configuration
 
-Use `token_env` or `credential_id`, never a raw key. Credentials are resolved per invocation, so key rotation requires no restart.
+Use `token_env` or `credential_id`, never a raw key. Rotate a saved project key in **Models → API keys**. The new value applies on the next invocation. Saved DICOM sign-ins are reserved for their archive connections.
+
+Each built-in server key works with the corresponding catalog inference URLs. For a custom service, the operator can bind a dedicated environment variable name to the exact URL in the server environment before starting MONAI Label. The mapping contains names and URLs only. Supply the key separately through the server's secret store or environment.
+
+```bash
+export MONAILABEL_MODEL_KEY_ENDPOINTS='{"MY_MODEL_API_KEY":"http://127.0.0.1:9000/predict"}'
+```
+
+The server checks the URL when registering the model and on every prediction. When upgrading, add mappings for existing custom `token_env` models before using them. Use HTTPS for remote services. This example connects to a local server.
 
 ```json
 {

@@ -77,7 +77,11 @@ def test_unet_trains_multiclass_checkpoints_and_preserves_source_shape(tmp_path)
     assert progress == sorted(progress)
     model = ModelRecord(name="Test U-Net", provider="monai-unet", label_ids=[0, 3, 7])
     original = image.copy()
-    first = UNetSegmenter(state, artifacts).predict(image, [], "", model).mask
+    segmenter = UNetSegmenter(state, artifacts)
+    entropy = segmenter.regional_entropy(image, None, model)
+    assert set(entropy) == {0, 3, 7}
+    assert all(np.isfinite(score) and 0 <= index < shape[-1] for score, index in entropy.values())
+    first = segmenter.predict(image, [], "", model).mask
     second = UNetSegmenter(state, artifacts).predict(image, [], "", model).mask
     assert first.shape == shape
     assert set(np.unique(first)) <= {0, 3, 7}

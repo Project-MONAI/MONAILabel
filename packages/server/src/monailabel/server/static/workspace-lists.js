@@ -12,12 +12,13 @@ limitations under the License.
 */
 
 import { videoButtons } from "./videos.js";
-import { paginationButton } from "./icons.js";
-import { reviewDecisionControl } from "./review-controls.js";
+import { icon, paginationButton } from "./icons.js";
+import { mayReview, reviewDecisionControl } from "./review-controls.js";
 import { reviewItems, reviewSummary } from "./review-items.js";
 // Compact project lists. Page/search/filter state stays with the application controller.
 import {
   escapeHTML as esc,
+  agentOutcome,
   badge,
   button,
   jobName,
@@ -30,7 +31,10 @@ const matches = (value, query) =>
 export function pageSlice(items, state, key) {
   const pageSize = PAGE_SIZES[key];
   const count = Math.max(1, Math.ceil(items.length / pageSize));
-  state.pages[key] = Math.max(1, Math.min(state.pages[key], count));
+  state.pages[key] =
+    state.pages[key] === "last"
+      ? count
+      : Math.max(1, Math.min(state.pages[key], count));
   return items.slice(
     (state.pages[key] - 1) * pageSize,
     state.pages[key] * pageSize,
@@ -40,15 +44,17 @@ function pagination(items, state, key) {
   const pageSize = PAGE_SIZES[key];
   const page = state.pages[key];
   const pages = Math.max(1, Math.ceil(items.length / pageSize));
+  if (pages === 1)
+    return `<div class="pagination" role="status">${items.length ? `1–${items.length} of ${items.length}` : "0 results"}</div>`;
   return `<div class="pagination"><span>${items.length ? `${(page - 1) * pageSize + 1}–${Math.min(page * pageSize, items.length)} of ${items.length}` : "0 results"}</span><div>${paginationButton("left", `data-action="page" data-id="${page - 1}" ${page === 1 ? "disabled" : ""}`)}<span>Page ${page} of ${pages}</span>${paginationButton("right", `data-action="page" data-id="${page + 1}" ${page === pages ? "disabled" : ""}`)}</div></div>`;
 }
 function filters(state, key, options, value, hint) {
-  return `<div class="list-filters"><label class="search-field"><span class="sr-only">Search ${key}</span><input type="search" data-search="${key}" placeholder="${hint}" value="${esc(state.searches[key])}"></label><label><span class="sr-only">Filter ${key}</span><select id="${key === "datasets" ? "dataset" : key}-filter" aria-label="Filter ${key}">${options.map(([id, label]) => `<option value="${esc(id)}" ${value === id ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label></div>`;
+  return `<div class="list-filters"><label class="search-field">${icon("search")}<span class="sr-only">Search ${key}</span><input type="search" data-search="${key}" placeholder="${hint}" value="${esc(state.searches[key])}"></label><label><span class="sr-only">Filter ${key}</span><select id="${key === "datasets" ? "dataset" : key}-filter" aria-label="Filter ${key}">${options.map(([id, label]) => `<option value="${esc(id)}" ${value === id ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label></div>`;
 }
 const table = (headings, rows) =>
   `<div class="table-wrap"><table class="compact-table"><thead><tr>${headings.map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
 const empty = (text, reset = false) =>
-  `<div class="empty"><p>${text}</p>${reset ? button("Reset filters", "reset-filters") : ""}</div>`;
+  `<div class="empty">${icon(reset ? "search" : "layers")}<p>${text}</p>${reset ? button("Reset filters", "reset-filters") : ""}</div>`;
 export const samples = (state) =>
   [...state.assets, ...(state.videos || [])].sort((a, b) =>
     (a.created_at || "").localeCompare(b.created_at || ""),
@@ -61,10 +67,18 @@ export const sampleDimensions = (a) =>
     : a.spatial_shape.join(" × ");
 export const sampleUse = (a) =>
   a.split === "validation" ? "Evaluation only" : "Annotation & training";
-const viewerButtons = (state, a) =>
+export const viewerButtons = (state, a) =>
   a.kind === "video"
     ? videoButtons(state, a)
-    : `<div class="row-actions">${button(a.kind === "volume3d" ? "Slicer" : "QuPath", "viewer", a.id)}${a.kind === "volume3d" ? button("OHIF", "ohif", a.id) : ""}</div>`;
+    : `<div class="row-actions viewer-actions">${button(a.kind === "volume3d" ? "Slicer" : "QuPath", "viewer", a.id)}${a.kind === "volume3d" ? button("OHIF", "ohif", a.id) : ""}</div>`;
+export function reviewButtons(state, a) {
+  if (a.unit_id) return button("Inspect", "review-unit", a.unit_id);
+  if (a.kind !== "video") return viewerButtons(state, a);
+  if (!mayReview(state)) return "";
+  return state.videoCapabilities?.cvat
+    ? button("Inspect in CVAT", "video-inspect", a.id)
+    : '<span class="muted">CVAT unavailable</span>';
+}
 const sampleActions = (asset) =>
   `<button class="sample-actions" data-action="sample-details" data-id="${esc(asset.id)}" type="button" title="Sample actions" aria-haspopup="dialog" aria-label="Actions for ${esc(asset.name)}"><span aria-hidden="true">⋯</span></button>`;
 export function visibleAssets(state, statusOf) {
@@ -88,7 +102,7 @@ export function datasets(state, manage, statusOf) {
   const rows = pageSlice(items, state, "datasets");
   const options = [
     ["all", "All samples"],
-    ["shared", "Annotation"],
+    ["shared", "Annotation & training"],
     ["validation", "Evaluation only"],
     ["unannotated", "Not submitted"],
     ["pending", "Pending review"],
@@ -105,7 +119,7 @@ export function datasets(state, manage, statusOf) {
   );
   const selected = state.selectedFiles.size;
   return (
-    `<div class="section-heading"><p class="muted">Import samples, annotate them in a viewer, and review the results. Evaluation-only data stays separate from training.</p><div class="toolbar">${manage ? button("Sample datasets", "dataset-template") + button("Import from DICOM server", "dicom") + button("Import video", "video-import") + button("Import files", "dataset", "", "primary") : ""}</div></div>` +
+    `${manage ? `<div class="toolbar import-tools">${button("Import files", "dataset", "", "primary")}${button("Import video", "video-import")}${button("Import from DICOM server", "dicom")}${button("Sample datasets", "dataset-template")}</div>` : ""}` +
     filters(
       state,
       "datasets",
@@ -114,20 +128,19 @@ export function datasets(state, manage, statusOf) {
       "Search samples, patients, slides or procedures",
     ) +
     (all.length
-      ? `<div class="selection-bar"><span>${selected ? `${selected} selected` : `${items.length} ${items.length === 1 ? "sample" : "samples"}`}</span>${selected ? button("Clear selection", "clear-selection") : ""}${items.length > PAGE_SIZES.datasets ? button(`Select all ${items.length} matching`, "select-filtered") : ""}${selected ? button("Export selected", "export-dataset") : ""}${selected && manage ? button("Delete selected files", "delete-files", "", "danger") : ""}</div>`
+      ? `<div class="selection-bar"><span>${selected ? `${selected} selected` : `${items.length} ${items.length === 1 ? "sample" : "samples"}`}</span>${selected ? button("Clear selection", "clear-selection") : ""}${items.length > PAGE_SIZES.datasets ? button(`Select all ${items.length} matching`, "select-filtered") : ""}${selected ? button("Export selected", "export-dataset") : ""}${selected && manage ? button("Assign work", "work-assign") : ""}${selected && manage ? button("Delete selected files", "delete-files", "", "danger") : ""}</div>`
       : "") +
     (rows.length
       ? table(
           [
             '<input type="checkbox" id="select-all-files" aria-label="Select files on this page">',
             "Sample",
-            "Type",
             "Status",
             "Actions",
           ],
           rows.map(
             (a) =>
-              `<tr class="${a.id === state.context.asset_id ? "row-selected" : ""}"><td class="check-cell"><input type="checkbox" data-file-selection="${a.id}" aria-label="Select ${esc(a.name)}" ${state.selectedFiles.has(a.id) ? "checked" : ""}></td><td class="sample-cell">${button(esc(a.name), a.kind === "video" ? "sample-details" : "select", a.id, "link-button")}<small>${esc(sampleDimensions(a))} · Revision ${a.revision}</small></td><td>${esc(sampleType(a))}</td><td>${badge(sampleUse(a))} ${badge(statusOf(a))}</td><td><div class="row-actions">${viewerButtons(state, a)}${sampleActions(a)}</div></td></tr>`,
+              `<tr class="${a.id === state.context.asset_id ? "row-selected" : ""}"><td class="check-cell"><input type="checkbox" data-file-selection="${a.id}" aria-label="Select ${esc(a.name)}" ${state.selectedFiles.has(a.id) ? "checked" : ""}></td><td class="sample-cell">${button(esc(a.name), a.kind === "video" ? "sample-details" : "select", a.id, "link-button")}<small>${esc(sampleType(a))} · ${esc(sampleDimensions(a))} · Revision ${a.revision}</small></td><td>${badge(statusOf(a))}<small class="sample-use">${esc(sampleUse(a))}</small></td><td><div class="row-actions">${viewerButtons(state, a)}${sampleActions(a)}</div></td></tr>`,
           ),
         )
       : empty(
@@ -139,37 +152,38 @@ export function datasets(state, manage, statusOf) {
     pagination(items, state, "datasets")
   );
 }
-export function visibleReviews(state, statusOf) {
-  return reviewItems(state).filter(
+export function visibleReviews(
+  state,
+  statusOf,
+  submitted = reviewItems(state),
+) {
+  return submitted.filter(
     (a) =>
-      a.annotation_id &&
       (state.reviewFilter === "all" || statusOf(a) === state.reviewFilter) &&
-      matches(a.name, state.searches.review),
+      matches(`${a.name} ${a.group_id}`, state.searches.review),
   );
 }
 export function reviewQueue(state, statusOf, latestDecision) {
-  const canReview = state.roles.includes("reviewer");
+  const canReview = mayReview(state);
   const selected = state.selectedReviews || new Set();
-  const pending = reviewItems(state).filter(
-    (a) => a.annotation_id && statusOf(a) === "pending",
-  );
   const submitted = reviewItems(state);
-  const items = visibleReviews(state, statusOf);
+  const items = visibleReviews(state, statusOf, submitted);
+  const counts = {
+    pending: 0,
+    accepted: 0,
+    changes_requested: 0,
+    all: submitted.length,
+  };
+  for (const a of submitted) counts[statusOf(a)]++;
   const rows = pageSlice(items, state, "review");
   const options = [
     ["pending", "Pending review"],
     ["accepted", "Accepted"],
     ["changes_requested", "Needs changes"],
     ["all", "All reviews"],
-  ].map(([id, label]) => [
-    id,
-    `${label} (${submitted.filter((a) => id === "all" || statusOf(a) === id).length})`,
-  ]);
+  ].map(([id, label]) => [id, `${label} (${counts[id]})`]);
   return (
-    `<p class="muted">Accept saved annotations here, or open a viewer to inspect and correct them.</p>` +
-    (canReview && (items.length || selected.size)
-      ? `<div class="selection-bar"><span>${selected.size} selected · ${pending.length} pending</span>${selected.size ? reviewDecisionControl() + button("Clear selection", "clear-review-selection") : ""}${items.length > PAGE_SIZES.review ? button(`Select all ${items.length} matching`, "select-filtered-reviews") : ""}</div>`
-      : "") +
+    `<p class="muted">${canReview ? "Inspect annotations in a viewer, then select rows to record a decision." : "Open submitted annotations to inspect them in a viewer."}</p>` +
     filters(
       state,
       "review",
@@ -177,6 +191,9 @@ export function reviewQueue(state, statusOf, latestDecision) {
       state.reviewFilter,
       "Search review samples",
     ) +
+    (canReview && (items.length || selected.size)
+      ? `<div class="selection-bar"><span>${selected.size} selected · ${counts.pending} pending</span>${selected.size ? reviewDecisionControl() + button("Clear selection", "clear-review-selection") : ""}${items.length > PAGE_SIZES.review ? button(`Select all ${items.length} matching`, "select-filtered-reviews") : ""}</div>`
+      : "") +
     (rows.length
       ? table(
           [
@@ -191,7 +208,7 @@ export function reviewQueue(state, statusOf, latestDecision) {
           ],
           rows.map(
             (a) =>
-              `<tr>${canReview ? `<td class="check-cell">${`<input type="checkbox" data-review-selection="${a.annotation_id}" aria-label="Select ${esc(a.name)}" ${selected.has(a.annotation_id) ? "checked" : ""}>`}</td>` : ""}<td class="sample-cell">${esc(a.source_name || a.name)}<small>${a.unit_id ? esc(a.scope.kind === "region" ? `Region ${a.scope.region.x}, ${a.scope.region.y} · ${a.scope.region.width} × ${a.scope.region.height}` : `Frames ${a.scope.start}–${a.scope.stop - 1}`) + " · " : ""}Revision ${a.revision}</small>${a.unit_id ? `<small>${esc(reviewSummary(state, { id: a.source_id }, latestDecision))}</small>` : ""}</td><td>${badge(statusOf(a))}${latestDecision(a)?.comment ? `<p class="cell-note" title="${esc(latestDecision(a).comment)}">${esc(latestDecision(a).comment)}</p>` : ""}</td><td><div class="row-actions">${a.unit_id ? button("Inspect", "review-unit", a.unit_id) : a.kind === "video" ? button("Inspect in CVAT", "video-inspect", a.id) : viewerButtons(state, a)}</div></td></tr>`,
+              `<tr>${canReview ? `<td class="check-cell">${`<input type="checkbox" data-review-selection="${a.annotation_id}" aria-label="Select ${esc(a.name)}" ${selected.has(a.annotation_id) ? "checked" : ""}>`}</td>` : ""}<td class="sample-cell">${esc(a.source_name || a.name)}<small>${a.unit_id ? esc(a.scope.kind === "region" ? `Region ${a.scope.region.x}, ${a.scope.region.y} · ${a.scope.region.width} × ${a.scope.region.height}` : `Frames ${a.scope.start}–${a.scope.stop - 1}`) + " · " : ""}Revision ${a.revision}</small>${a.unit_id ? `<small>${esc(reviewSummary(state, { id: a.source_id }, latestDecision))}</small>` : ""}</td><td>${badge(statusOf(a))}${latestDecision(a)?.comment ? `<p class="cell-note" title="${esc(latestDecision(a).comment)}">${esc(latestDecision(a).comment)}</p>` : ""}</td><td><div class="row-actions">${!a.unit_id && a.kind !== "video" ? button("Check mask", "quality-mask", a.annotation_id) : ""}${reviewButtons(state, a)}</div></td></tr>`,
           ),
         )
       : empty(
@@ -203,7 +220,10 @@ export function reviewQueue(state, statusOf, latestDecision) {
     pagination(items, state, "review")
   );
 }
-export function activity(state, canCancel) {
+export function activity(state) {
+  const canCancel = (kind) =>
+    state.roles.includes("manager") ||
+    state.cancellableAnnotationJobs.includes(kind);
   const items = [...state.jobs]
     .reverse()
     .filter(
@@ -221,6 +241,10 @@ export function activity(state, canCancel) {
     );
   const rows = pageSlice(items, state, "activity");
   const active = state.jobs.filter((j) => !jobFinished(j)).length;
+  const summary = (j) =>
+    esc(
+      j.error || (j.request?.plan ? agentOutcome(j) : j.progress_message || ""),
+    );
   return (
     `<div class="section-heading"><p class="muted">${active} active · ${state.jobs.length} total · Updates automatically</p></div>` +
     filters(
@@ -241,7 +265,7 @@ export function activity(state, canCancel) {
           ["Task", "Status", "Started", "Actions"],
           rows.map(
             (j) =>
-              `<tr><td class="task-cell"><strong>${esc(jobName(j.kind))}</strong><p class="cell-note" title="${esc(j.error || j.progress_message || "")}">${esc(j.error || j.progress_message || "")}</p></td><td>${badge(j.status)}${!jobFinished(j) ? `<progress value="${j.progress}" max="1" aria-label="${esc(jobName(j.kind))} progress"></progress><small>${Math.round(j.progress * 100)}%</small>` : ""}</td><td class="date-cell">${esc(new Date(j.created_at).toLocaleDateString())}<small>${esc(new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small></td><td><div class="row-actions">${button(["train", "evaluate", "training_report", "batch_annotate"].includes(j.kind) ? (jobFinished(j) ? "Results" : "View logs") : "Details", "job-details", j.id)}${canCancel && !jobFinished(j) ? button("Cancel", "cancel", j.id) : ""}</div></td></tr>`,
+              `<tr><td class="task-cell"><strong>${esc(jobName(j.kind))}</strong><p class="cell-note" title="${summary(j)}">${summary(j)}</p></td><td>${badge(j.status)}${!jobFinished(j) ? `<progress value="${j.progress}" max="1" aria-label="${esc(jobName(j.kind))} progress"></progress><small>${Math.round(j.progress * 100)}%</small>` : ""}</td><td class="date-cell">${esc(new Date(j.created_at).toLocaleDateString())}<small>${esc(new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small></td><td><div class="row-actions">${button(["train", "evaluate", "training_report", "batch_annotate"].includes(j.kind) ? (jobFinished(j) ? "Results" : "View logs") : "Details", "job-details", j.id)}${canCancel(j.kind) && !jobFinished(j) ? button("Cancel", "cancel", j.id) : ""}</div></td></tr>`,
           ),
         )
       : empty(
@@ -259,16 +283,16 @@ export function team(state, manage) {
     (manage
       ? state.members.length
         ? table(
-            ["Member", "Roles", ""],
+            ["Member", "Roles", "Actions"],
             state.members.map(
               (m) =>
-                `<tr><td>${esc(m.username)}${m.active === false ? ` ${badge("Inactive")}` : ""}</td><td>${m.roles.map((r) => badge(r[0].toUpperCase() + r.slice(1))).join(" ")}</td><td>${button("Edit roles", "member", m.user_id)}</td></tr>`,
+                `<tr><td><span class="member-initial" aria-hidden="true">${esc(Array.from(m.username)[0]?.toUpperCase())}</span><strong>${esc(m.username)}</strong>${m.active === false ? ` ${badge("Inactive")}` : ""}</td><td>${m.roles.map((r) => badge(r[0].toUpperCase() + r.slice(1))).join(" ")}</td><td><div class="row-actions">${button("Edit roles", "member", m.user_id)}${m.is_admin || m.user_id === state.user.id ? "" : button("Remove access", "remove-member", m.id, "danger")}</div></td></tr>`,
             ),
           )
         : empty(
             "No project members assigned. Administrators already have access.",
           )
       : "") +
-    `<details class="card"><summary>About project roles</summary><dl class="details-list"><dt>Manager</dt><dd>Manage data, models, team and training; annotate and review.</dd><dt>Annotator</dt><dd>Generate, edit and submit annotations.</dd><dt>Reviewer</dt><dd>Review in the viewer, accept corrections or request changes.</dd></dl><p class="muted">Administrators have access to every project. Managers may also review their own work.</p></details>`
+    `<details class="card" ${manage && state.members.length ? "" : "open"}><summary>About project roles</summary><dl class="details-list"><dt>Manager</dt><dd>Manage data, models, team and training. Annotate and review.</dd><dt>Annotator</dt><dd>Generate, edit and submit annotations.</dd><dt>Reviewer</dt><dd>Review in the viewer, accept corrections or request changes.</dd></dl><p class="muted">Administrators have access to every project and can add DICOM servers and custom model endpoints. Managers may review their own work.</p></details>`
   );
 }

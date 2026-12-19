@@ -1,0 +1,69 @@
+[
+  {
+    "id": "agent-rank",
+    "context": "web",
+    "prompt": "Preview ranking three cases by disagreement and diversity.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "rank",
+      "strategy": "hybrid",
+      "limit": 3
+    }
+  },
+  {
+    "id": "agent-prepare",
+    "context": "web",
+    "prompt": "Generate masks for two cases. Let me choose the model before running.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "prepare",
+      "limit": 2
+    }
+  },
+  {
+    "id": "agent-compare",
+    "context": "web",
+    "prompt": "Preview a second read of submitted masks.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "compare"
+    }
+  },
+  {
+    "id": "agent-correct",
+    "context": "web",
+    "prompt": "Suggest edits on nearby slices using my saved changes.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "correct"
+    }
+  },
+  {
+    "id": "agent-learn",
+    "context": "web",
+    "prompt": "Check whether we are ready to train.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "learn"
+    }
+  },
+  {
+    "id": "agent-release",
+    "context": "web",
+    "prompt": "Show me which reviewed cases are ready to release.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "release"
+    }
+  },
+  {
+    "id": "agent-acquire",
+    "context": "web",
+    "prompt": "Help me find CT series to import from our DICOM archive.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "acquire",
+      "modality": "CT"
+    }
+  }
+]

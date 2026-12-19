@@ -33,6 +33,18 @@ limitations under the License.
   min-width: 0;
   max-width: 100%;
 }
+.monailabel-guide summary {
+  cursor: pointer;
+  color: #93c5fd;
+}
+.monailabel-guide > div {
+  max-height: 28vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  margin-top: 6px;
+  line-height: 1.5;
+}
 .monailabel-panel-heading {
   display: flex;
   justify-content: space-between;

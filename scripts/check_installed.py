@@ -56,9 +56,20 @@ def main():
 
     assert monailabel.__file__ is None, "The shared namespace must not have an __init__.py"
     for package, paths in {
-        "monailabel.server": ["static/index.html", "resources/assistant/AGENTS.md"],
+        "monailabel.server": [
+            "static/index.html",
+            "static/work.js",
+            "static/annotation-work.js",
+            "static/corrections.js",
+            "static/viewer-launch.js",
+            "static/readiness.js",
+            "resources/assistant/AGENTS.md",
+        ],
         "monailabel.viewers": [
             "resources/slicer_bridge.py",
+            "resources/volume_drafts.py",
+            "resources/qupath/DraftGuard.groovy",
+            "resources/ohif/extension/src/drafts.js",
             "resources/qupath/Backend.groovy",
             "resources/ohif/extension/src/speech.js",
             "resources/cvat/compose.yaml",
@@ -110,6 +121,8 @@ def main():
             assert http.get("/").status_code == 200
             assert http.get("/static/app.js").status_code == 200
             assert http.get("/static/speech.js").status_code == 200
+            assert http.get("/annotate").status_code == 404
+            assert http.get("/static/editor/app.js").status_code == 404
             assert http.get("/api/auth/status").json() == {"setup_required": True}
             assert (
                 http.post(
@@ -150,7 +163,11 @@ def main():
                     ).status_code
                     == 200
                 )
-                assert http.get(f"/api/projects/{pid}/permissions").json() == {"roles": [role]}
+                permissions = http.get(f"/api/projects/{pid}/permissions").json()
+                assert permissions["roles"] == [role]
+                cancellable = permissions["cancellable_annotation_jobs"]
+                assert ("annotate" in cancellable) == (role == "annotator")
+                assert "train" not in cancellable
                 assert (
                     http.post(
                         "/api/auth/users", json={"username": "denied", "password": password}

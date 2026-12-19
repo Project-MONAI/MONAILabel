@@ -20,7 +20,30 @@ from test_model_splits import add_cases, setup, train
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Job, ModelRecord, Project, Snapshot, Split
-from monailabel.server.assistant_tools.base import ToolContext
+from monailabel.server.assistant_tools.base import ToolContext, require_review
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("This segmentation looks good. Accept it.", "accepted"),
+        ("Accept my corrected segmentation", "accepted"),
+        ("Mark this annotation bad; the spleen boundary is incomplete.", "changes_requested"),
+        ("Request changes", "changes_requested"),
+        ("Reset to pending", "pending"),
+        ("Do not accept this annotation", None),
+        ("Leave it for another reviewer", None),
+        ("Accept all pending reviews", None),
+        ("Submit this annotation for review", None),
+    ],
+)
+def test_single_review_requires_the_requested_decision(message, expected):
+    for verdict in ("accepted", "changes_requested", "pending"):
+        if verdict == expected:
+            require_review(message, verdict)
+        else:
+            with pytest.raises(DomainError, match="review controls"):
+                require_review(message, verdict)
 
 
 def test_exact_spleen_golden_workflow():
@@ -63,7 +86,9 @@ def test_evaluation_review_scope_does_not_accept_annotation_samples(client, http
             ],
         )
     ]
-    client.post(prefix + "/assistant", {"message": "Mark evaluation reviews as good"})
+    reply = client.post(prefix + "/assistant", {"message": "Mark evaluation reviews as good"})
+    assert not client.get(prefix + "/decisions")
+    client.post(prefix + "/review-decisions", reply["data"]["review_preview"])
     assert {d["asset_id"] for d in client.get(prefix + "/decisions")} == {
         a["id"] for a in assets[:2]
     }
