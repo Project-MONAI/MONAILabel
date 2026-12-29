@@ -12,7 +12,6 @@
 """Bounded SAM 2 propagation from tool boxes or masks on source frames."""
 
 import io
-import os
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -22,11 +21,28 @@ import torch
 from PIL import Image as PILImage
 from PIL import ImageDraw
 
+from monailabel.core import gpu
+from monailabel.core.cancellation import turn
 from monailabel.core.errors import DomainError
 from monailabel.core.ports import Progress, VideoTrackingResult
-from monailabel.core.video import PolygonKeyframe, TrackKeyframe, VideoKeyframe
+from monailabel.core.video import (
+    PolygonKeyframe,
+    TrackingLoss,
+    TrackingMonitor,
+    TrackKeyframe,
+    VideoKeyframe,
+)
 from monailabel.providers.video_geometry import mask_png, polygon_from_mask
-from monailabel.sam.runtime import _LOCK, _network
+from monailabel.sam.runtime import _LOCK, WAIT, _network
+
+# SAM 2 predicts on every frame whether the object is visible and blanks the mask when that
+# logit is not positive. On synthetic clips with known visibility, SAM 2.1 (Hiera tiny) scored
+# tracked frames 0.4 to 7.9 and frames without a mask -1.2 to -7.1, so the model's own
+# boundary separates them and no stricter value is needed.
+OBJECT_SCORE_THRESHOLD = 0.0
+# Frames decoded and propagated together. Longer than the tracking patience, so a chunk
+# restarted at the last frame with the target always reaches new frames.
+CHUNK_FRAMES = 64
 
 
 class SamVideoTracker:
@@ -41,7 +57,7 @@ class SamVideoTracker:
         output: str = "box",
         seed_mask: bytes | None = None,
     ) -> VideoTrackingResult:
-        device = os.environ.get("MONAILABEL_SAM_DEVICE", "cuda")
+        device = str(gpu.device())
         result: list[VideoKeyframe] = []
         masks: dict[int, bytes] = {}
         complex_frames = 0
@@ -58,7 +74,10 @@ class SamVideoTracker:
                 list(zip(seed.points[::2], seed.points[1::2], strict=True)), fill=1
             )
             carry = np.asarray(image) > 0
-        with _LOCK, torch.inference_mode():
+        monitor = TrackingMonitor()
+        # Frames since the target was last seen; they become outside keyframes if it returns.
+        missed: list[int] = []
+        with turn(_LOCK, WAIT), torch.inference_mode():
             progress(0.01)
             network = _network("sam2", True, device)
             size = network.image_size
@@ -66,10 +85,13 @@ class SamVideoTracker:
             std = torch.tensor([0.229, 0.224, 0.225])[:, None, None]
             last: VideoKeyframe = seed
             end = seed.frame + frame_count
+            # The last frame with the target starts each chunk and carries its exact mask,
+            # so an absence at a chunk boundary cannot seed the next chunk with nothing.
             chunk_start = seed.frame
-            while chunk_start < end:
-                # Overlap one frame and carry its exact mask to preserve the same target.
-                count = min(64, end - chunk_start)
+            pending = seed.frame
+            while pending < end and not monitor.lost:
+                first = chunk_start
+                count = min(CHUNK_FRAMES, end - first)
                 frames = torch.empty((count, 3, size, size), dtype=torch.float32)
                 command = [
                     "ffmpeg",
@@ -77,13 +99,17 @@ class SamVideoTracker:
                     "error",
                     "-fflags",
                     "+genpts",
+                    # Match import probing: a crafted container must not open other inputs.
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-format_whitelist",
+                    "mov,matroska,webm,avi",
                     "-i",
                     str(source),
                     "-map",
                     "0:v:0",
                     "-vf",
-                    f"select=between(n\\,{chunk_start}\\,{chunk_start + count - 1}),"
-                    f"scale={size}:{size}",
+                    f"select=between(n\\,{first}\\,{first + count - 1}),scale={size}:{size}",
                     "-frames:v",
                     str(count),
                     "-fps_mode",
@@ -111,7 +137,7 @@ class SamVideoTracker:
                             frames[index] = (
                                 torch.from_numpy(pixels).permute(2, 0, 1) / 255 - mean
                             ) / std
-                            progress(0.01 + 0.98 * len(result) / frame_count)
+                            progress(0.01 + 0.98 * (pending - seed.frame) / frame_count)
                         if process.wait(timeout=30):
                             raise DomainError("Could not decode the requested source video frames.")
                     finally:
@@ -123,8 +149,12 @@ class SamVideoTracker:
                     else nullcontext()
                 )
                 with precision:
+                    # Tracking state stays on the device: the runtime reads its CPU copies
+                    # before their asynchronous transfer completes, which now and then turns
+                    # a frame's mask into an empty one and loses the object. A chunk's state
+                    # is small.
                     state = network.init_state(
-                        frames, height, width, offload_video_to_cpu=True, offload_state_to_cpu=True
+                        frames, height, width, offload_video_to_cpu=True, offload_state_to_cpu=False
                     )
                     try:
                         if carry is not None:
@@ -139,73 +169,100 @@ class SamVideoTracker:
                         for index, _, logits in network.propagate_in_video(
                             state, start_frame_idx=0
                         ):
-                            if chunk_start != seed.frame and index == 0:
+                            number = first + index
+                            if number < pending:
                                 continue
-                            number = chunk_start + index
+                            pending = number + 1
                             binary = (logits[0, 0] > 0).cpu().numpy().astype(np.uint8)
-                            # Keep a supplied segmentation exact on the first frame.
-                            if number == seed.frame and carry is not None:
-                                binary = carry.astype(np.uint8)
-                            carry = binary > 0
+                            if number == seed.frame:
+                                # Keep a supplied segmentation exact on the first frame.
+                                if carry is not None:
+                                    binary = carry.astype(np.uint8)
+                                if binary.any():
+                                    monitor.observe(int(binary.sum()))
+                            else:
+                                outputs = state["output_dict"]
+                                score = float(
+                                    outputs["non_cond_frame_outputs"][index]["object_score_logits"]
+                                    .float()
+                                    .max()
+                                )
+                                visible = score > OBJECT_SCORE_THRESHOLD
+                                if monitor.observe(int(binary.sum()) if visible else 0):
+                                    missed.append(number)
+                                    progress(0.01 + 0.98 * (pending - seed.frame) / frame_count)
+                                    if monitor.lost:
+                                        break
+                                    continue
                             ys, xs = np.where(binary)
+                            if len(xs):
+                                carry, chunk_start = binary > 0, number
                             key: VideoKeyframe
                             if output == "polygon":
-                                masks[number] = mask_png(binary)
                                 if len(xs):
-                                    last, complex_shape = polygon_from_mask(
+                                    outline, complex_shape = polygon_from_mask(
                                         binary, number, seed.occluded
                                     )
                                     complex_frames += complex_shape
-                                elif not isinstance(last, PolygonKeyframe):
+                                    key = outline
+                                else:
                                     raise DomainError(
                                         "SAM 2 could not segment the starting tool. Refine the box."
                                     )
-                                key = last.model_copy(
-                                    update={"frame": number, "outside": not len(xs)}
-                                )
-                                assert isinstance(key, PolygonKeyframe)
                                 if number == seed.frame and isinstance(seed, PolygonKeyframe):
                                     key = seed
+                            else:
+                                key = TrackKeyframe(
+                                    frame=number,
+                                    box=(
+                                        [
+                                            float(xs.min()),
+                                            float(ys.min()),
+                                            float(xs.max() + 1),
+                                            float(ys.max() + 1),
+                                        ]
+                                        if len(xs)
+                                        else last.box
+                                    ),
+                                    occluded=seed.occluded,
+                                )
+                                if number == seed.frame and isinstance(seed, TrackKeyframe):
+                                    key = seed
+                            # The target is back: the frames it was missing held no object.
+                            for frame in missed:
+                                gap = last.model_copy(update={"frame": frame, "outside": True})
+                                result.append(gap)
+                                if output == "polygon":
+                                    assert isinstance(gap, PolygonKeyframe)
+                                    masks[frame] = mask_png(np.zeros_like(binary))
+                                    points_total += len(gap.points)
+                            missed.clear()
+                            if isinstance(key, PolygonKeyframe):
+                                masks[number] = mask_png(binary)
                                 points_total += len(key.points)
                                 if points_total > 1_000_000:
                                     raise DomainError(
                                         "Polygon proposal exceeds the geometry limit. "
                                         "Use a shorter frame range."
                                     )
-                            else:
-                                box = (
-                                    [
-                                        float(xs.min()),
-                                        float(ys.min()),
-                                        float(xs.max() + 1),
-                                        float(ys.max() + 1),
-                                    ]
-                                    if len(xs)
-                                    else last.box
-                                )
-                                key = TrackKeyframe(
-                                    frame=number,
-                                    box=box,
-                                    outside=not len(xs),
-                                    occluded=seed.occluded,
-                                )
-                                if number == seed.frame and isinstance(seed, TrackKeyframe):
-                                    key = seed
                             last = key
                             result.append(key)
-                            progress(0.01 + 0.98 * len(result) / frame_count)
+                            progress(0.01 + 0.98 * (pending - seed.frame) / frame_count)
                     finally:
                         network.reset_state(state)
-                if chunk_start + count == end:
-                    break
-                chunk_start += count - 1
         warnings = (
             [
-                f"{complex_frames} frames contain holes or disconnected regions. "
-                "Polygons show the largest outer outline; "
+                ("1 frame contains" if complex_frames == 1 else f"{complex_frames} frames contain")
+                + " holes or disconnected regions. Polygons show the largest outer outline; "
                 "download the original masks for all pixels."
             ]
             if complex_frames
             else []
         )
-        return VideoTrackingResult(result, masks, warnings)
+        # Still missing after the patience window, or when the requested frames ran out.
+        loss = (
+            TrackingLoss(frame=missed[0], reason=monitor.reason or "absent", stop=end)
+            if missed
+            else None
+        )
+        return VideoTrackingResult(result, masks, warnings, loss)

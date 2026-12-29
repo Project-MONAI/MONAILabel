@@ -180,5 +180,64 @@ def test_sam_job_records_hints_and_missing_hints_never_call_provider(client, htt
         client.post(path, {"model_id": sam["id"], "label_ids": [1], "spatial_prompt": hints})["id"]
     )
     proposal = client.get("/api/proposals/" + result["proposal_id"])
-    assert proposal["spatial_prompt"] == hints and proposal["base_revision"] == 0
+    recorded = hints | {"scribbles": [], "lassos": []}
+    assert proposal["spatial_prompt"] == recorded and proposal["base_revision"] == 0
     assert proposal["model_ids"] == [sam["id"]]
+
+
+def test_volume_tracking_state_is_never_read_from_an_unfinished_copy(monkeypatch):
+    torch = pytest.importorskip("torch")
+    runtime = pytest.importorskip("monailabel.sam.runtime")
+
+    class Tracker:
+        """SAM 2's video predictor reduced to a record of how a volume drives it."""
+
+        image_size = 8
+
+        def __init__(self, device):
+            self.device, self.calls = torch.device(device), []
+
+        def init_state(self, frames, height, width, **options):
+            self.calls.append(options)
+            return {"count": len(frames), "shape": (height, width)}
+
+        def reset_state(self, state):
+            pass
+
+        def add_new_points_or_box(self, state, **prompt):
+            self.calls.append("prompt")
+
+        def propagate_in_video(self, state, start_frame_idx, reverse):
+            self.calls.append("track")
+            last = -1 if reverse else state["count"]
+            for index in range(start_frame_idx, last, -1 if reverse else 1):
+                yield index, [1], torch.ones((1, 1, *state["shape"]))
+
+    def calls(slices, device):
+        tracker = Tracker(device)
+        monkeypatch.setattr(
+            runtime.torch.cuda, "synchronize", lambda _: tracker.calls.append("wait")
+        )
+        mask = runtime.SamSegmenter._volume(
+            tracker,
+            np.zeros((2, 2, slices, 1), dtype=np.float32),
+            SliceScope(axis=2, index=1, window=[0, 1]),
+            None,
+            None,
+            np.array([0, 0, 1, 1], dtype=np.float32),
+            lambda _: None,
+        )
+        assert mask.shape == (2, 2, slices) and mask.all()
+        return tracker.calls
+
+    limit = runtime.DEVICE_STATE_SLICES
+    # State on the device is never copied, so there is no copy to wait for.
+    on_device = {"offload_video_to_cpu": True, "offload_state_to_cpu": False}
+    assert calls(limit, "cuda") == [on_device, "prompt", "track", "prompt", "track"]
+    # A longer volume bounds device memory with state on the CPU, and each prompt's copy
+    # is complete before tracking reads it.
+    on_cpu = {"offload_video_to_cpu": True, "offload_state_to_cpu": True}
+    waited = ["prompt", "wait", "track"]
+    assert calls(limit + 1, "cuda") == [on_cpu, *waited, *waited]
+    # Without a device there is no asynchronous copy.
+    assert calls(limit + 1, "cpu") == [on_cpu, "prompt", "track", "prompt", "track"]

@@ -13,20 +13,35 @@ limitations under the License.
 
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { settled } from "./drafts";
 import { returnToWorkspace } from "./return-to-workspace";
 
-export default function SubmissionComplete({ completion, onKeepWorking }) {
+export default function SubmissionComplete({
+  completion,
+  onKeepWorking,
+  beforeReturn,
+  onNext,
+}) {
   const dialog = useRef(null);
   const returnButton = useRef(null);
+  const nextButton = useRef(null);
   const [returning, setReturning] = useState(false);
+  const [opening, setOpening] = useState(false);
+  // Why this sample stays open after "and next": nothing waits, or a failure.
+  const [note, setNote] = useState(completion.note || "");
+  const [exhausted, setExhausted] = useState(Boolean(completion.exhausted));
+  const leaving = returning || opening;
   const annotation = completion.kind === "annotation";
   const needsChanges = completion.kind === "changes_requested";
   useEffect(() => {
     const element = dialog.current;
     element.showModal();
-    returnButton.current.focus();
     return () => element.close();
   }, []);
+  useEffect(() => {
+    // The way on comes first; without one, the way back.
+    (exhausted ? returnButton : nextButton).current.focus();
+  }, [exhausted]);
 
   return createPortal(
     <dialog
@@ -39,12 +54,12 @@ export default function SubmissionComplete({ completion, onKeepWorking }) {
         event.stopPropagation();
         if (event.key === "Escape") {
           event.preventDefault();
-          if (!returning) onKeepWorking();
+          if (!leaving) onKeepWorking();
         }
       }}
       onCancel={(event) => {
         event.preventDefault();
-        if (!returning) onKeepWorking();
+        if (!leaving) onKeepWorking();
       }}
     >
       <svg
@@ -72,11 +87,14 @@ export default function SubmissionComplete({ completion, onKeepWorking }) {
               ? "Your review is saved as Needs changes. This sample has been returned for correction."
               : "Your review is saved as Good, including any segmentation corrections."}
         </p>
-        <p>
-          {annotation
-            ? "Return to Datasets to choose your next sample."
-            : "Return to Reviews to choose the next pending case."}
-        </p>
+        {!exhausted && (
+          <p>
+            {annotation
+              ? "Open the next sample, or return to Datasets to choose one."
+              : "Open the next pending case, or return to Reviews to choose one."}
+          </p>
+        )}
+        <p role="status">{note}</p>
         {(needsChanges || completion.hasLocalEdits) && (
           <p className="monailabel-complete-note">
             {needsChanges
@@ -86,23 +104,53 @@ export default function SubmissionComplete({ completion, onKeepWorking }) {
         )}
       </div>
       <div className="monailabel-complete-actions">
-        <button disabled={returning} onClick={onKeepWorking}>
+        <button disabled={leaving} onClick={onKeepWorking}>
           Keep working
         </button>
         <button
           ref={returnButton}
-          className="monailabel-complete-primary"
-          disabled={returning}
+          className={exhausted ? "monailabel-complete-primary" : undefined}
+          disabled={leaving}
           onClick={async () => {
             setReturning(true);
+            // Save edits made since the submission before leaving this viewer.
+            await settled(beforeReturn?.(), 10000);
             await returnToWorkspace(
               completion.projectId,
               annotation ? "datasets" : "review",
             );
+            // A declined leave prompt keeps this page open. Offer the choice again.
+            setTimeout(() => setReturning(false), 2000);
           }}
         >
           {returning ? "Returning…" : "Return to workspace"}
         </button>
+        {!exhausted && (
+          <button
+            ref={nextButton}
+            className="monailabel-complete-primary"
+            disabled={leaving}
+            onClick={async () => {
+              setOpening(true);
+              setNote("");
+              try {
+                const result = await onNext();
+                if (!result.opened) {
+                  setExhausted(true);
+                  setNote(result.message);
+                }
+              } catch (error) {
+                setNote(
+                  "The next sample could not be opened. " + error.message,
+                );
+              } finally {
+                setOpening(false);
+              }
+            }}
+          >
+            {opening ? "Opening…" : "Next sample"}
+          </button>
+        )}
       </div>
     </dialog>,
     document.body,

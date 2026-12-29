@@ -15,15 +15,16 @@ import socketserver
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import Request, WebSocketDisconnect
+from volume_fixture import reference_mask, small_project
 
-from monailabel.core.errors import DomainError
-from monailabel.core.models import Job, Role
+from monailabel.core.errors import DomainError, NotFound
+from monailabel.core.models import Job, Role, User
 from monailabel.server.auth import LoginSession
 from monailabel.server.console_api import desktop_backend_url, local_desktop
 from monailabel.server.desktops.models import DesktopSession
@@ -144,7 +145,7 @@ def test_remote_launch_reuses_only_same_account_asset_and_mode(client, http, see
         f"/api/assets/{asset['id']}/review",
         {
             "base_revision": 0,
-            "mask": client.get(f"/api/assets/{asset['id']}/fixture")["mask"],
+            "mask": reference_mask(asset["id"]),
             "covered_labels": [0, 1, 2],
         },
     )
@@ -410,11 +411,59 @@ def test_revoked_bridge_cannot_be_renewed_or_destroy_a_draft(client, http, seede
     service = http.app.state.services
     token = runtime.calls[0][2]["token"]
     service.auth.revoke(token)
-    service.desktops.renew(service.store.get(DesktopSession, identifier))
+    service.desktops.renew(
+        service.store.get(DesktopSession, identifier), http.cookies["monailabel_session"]
+    )
     with pytest.raises(DomainError):
         service.auth.authenticate(token)
     assert launch(client, asset) != identifier
     assert runtime.running(identifier)
+
+
+def deleted_credential(service, identifier):
+    """Leave a desktop as two days without a reconnect do: its session is deleted."""
+    desktop = service.store.get(DesktopSession, identifier)
+    with service.store.transaction() as session:
+        credential = session.get(LoginSession, desktop.credential_id)
+        session.update(
+            credential.model_copy(update={"expires_at": datetime.now(UTC) - timedelta(days=2)})
+        )
+    # Every sign-in deletes the sessions that expired more than a day ago.
+    service.auth.issue(service.store.get(User, desktop.user_id))
+    with pytest.raises(NotFound):
+        service.store.get(LoginSession, desktop.credential_id)
+    return desktop
+
+
+def test_deleted_bridge_credential_is_not_restored_and_its_sample_reopens(
+    client, http, seeded, runtime
+):
+    asset = seeded[1][0]
+    identifier = launch(client, asset)
+    service = http.app.state.services
+    token = runtime.calls[0][2]["token"]
+    desktop = deleted_credential(service, identifier)
+    # It may have been revoked before it was deleted, so a reconnect restores nothing.
+    service.desktops.renew(desktop, http.cookies["monailabel_session"])
+    with pytest.raises(DomainError):
+        service.auth.authenticate(token)
+    with pytest.raises(NotFound):
+        service.store.get(LoginSession, desktop.credential_id)
+    assert launch(client, asset) != identifier
+    assert runtime.running(identifier)
+
+
+@pytest.mark.parametrize("ending", ["owner", "account"])
+def test_desktop_ends_after_its_credential_was_deleted(client, http, seeded, runtime, ending):
+    identifier = launch(client, seeded[1][0])
+    service = http.app.state.services
+    desktop = deleted_credential(service, identifier)
+    if ending == "owner":
+        assert http.delete(f"/api/desktops/{identifier}").status_code == 204
+    else:
+        service.desktops.end_for_user(desktop.user_id)
+    assert service.store.get(DesktopSession, identifier).ended
+    assert not runtime.running(identifier)
 
 
 def test_session_limit_preserves_existing_drafts(client, http, seeded, runtime, monkeypatch):
@@ -434,6 +483,146 @@ def test_exited_desktops_release_slots_without_replacing_running_drafts(
     identifier = launch(client, seeded[1][0])
     runtime.stop(identifier)
     assert launch(client, seeded[1][1]) != identifier
+
+
+def sign_in(http, username):
+    service = http.app.state.services
+    user = next((u for u in service.store.list(User) if u.username == username), None)
+    user = user or service.auth.create_user(username, "a-different-password")
+    http.cookies.clear()
+    response = http.post(
+        "/api/auth/login",
+        json={
+            "username": username,
+            "password": "test-password-1234" if username == "owner" else "a-different-password",
+        },
+    )
+    assert response.status_code == 200, response.text
+    return user
+
+
+def test_account_limit_leaves_slots_for_other_accounts(client, http, seeded, runtime, monkeypatch):
+    monkeypatch.setenv("MONAILABEL_DESKTOP_LIMIT", "2")
+    monkeypatch.setenv("MONAILABEL_DESKTOP_USER_LIMIT", "1")
+    service = http.app.state.services
+    member = sign_in(http, "member")
+    service.auth.add_member(seeded[0]["project_id"], member.id, [Role.REVIEWER])
+    identifier = launch(client, seeded[1][0])
+    job = client.post(f"/api/assets/{seeded[1][1]['id']}/viewer")
+    with pytest.raises(RuntimeError, match="reached its desktop limit"):
+        client.wait(job["id"])
+    assert runtime.running(identifier)
+    sign_in(http, "owner")
+    assert launch(client, seeded[1][0]) != identifier
+
+
+def test_managers_and_administrators_list_and_end_other_accounts_desktops(
+    client, http, seeded, runtime
+):
+    service = http.app.state.services
+    project = seeded[0]["project_id"]
+    asset = seeded[1][0]
+    elsewhere = small_project(client)["project_id"]
+    member = sign_in(http, "member")
+    service.auth.add_member(project, member.id, [Role.REVIEWER])
+    service.auth.add_member(elsewhere, sign_in(http, "outsider").id, [Role.MANAGER])
+    service.auth.add_member(project, sign_in(http, "manager").id, [Role.MANAGER])
+    for username in ("manager", "owner"):
+        sign_in(http, "member")
+        identifier = launch(client, asset)
+        token = runtime.calls[-1][2]["token"]
+        sign_in(http, "outsider")
+        assert http.get("/api/desktops").json() == []
+        assert http.delete(f"/api/desktops/{identifier}").status_code == 403
+        sign_in(http, username)
+        (listed,) = http.get("/api/desktops").json()
+        assert (listed["id"], listed["owner"], listed["url"]) == (identifier, "member", None)
+        # Ending a desktop never grants access to another account's display.
+        assert http.get(f"/desktop/{identifier}").status_code == 403
+        assert http.get(f"/api/desktops/{identifier}").status_code == 403
+        assert http.delete(f"/api/desktops/{identifier}").status_code == 204
+        assert not runtime.running(identifier)
+        assert http.get("/api/desktops").json() == []
+        with pytest.raises(DomainError):
+            service.auth.authenticate(token)
+    sign_in(http, "owner")
+    assert http.delete(f"/api/assets/{asset['id']}").status_code == 200
+
+
+def test_ending_an_accounts_desktops_releases_slots_and_tokens(
+    client, http, seeded, runtime, monkeypatch
+):
+    service = http.app.state.services
+    project = seeded[0]["project_id"]
+    member = sign_in(http, "member")
+    service.auth.add_member(project, member.id, [Role.REVIEWER])
+    identifiers = [launch(client, asset) for asset in seeded[1][:2]]
+    tokens = [call[2]["token"] for call in runtime.calls]
+    service.desktops.end_for_user(member.id, "another-project")
+    service.desktops.end_for_user("another-account", project)
+    assert all(runtime.running(identifier) for identifier in identifiers)
+    stop = runtime.stop
+
+    def unavailable(identifier):
+        raise DomainError("Docker is temporarily unavailable.", status=503)
+
+    # The account change must succeed, and the bridge tokens must stop working.
+    monkeypatch.setattr(runtime, "stop", unavailable)
+    service.desktops.end_for_user(member.id, project)
+    for token in tokens:
+        with pytest.raises(DomainError):
+            service.auth.authenticate(token)
+    assert not any(service.store.get(DesktopSession, i).ended for i in identifiers)
+    monkeypatch.setattr(runtime, "stop", stop)
+    service.desktops.end_for_user(member.id)
+    assert all(service.store.get(DesktopSession, i).ended for i in identifiers)
+    assert not any(runtime.running(identifier) for identifier in identifiers)
+    sign_in(http, "owner")
+    assert http.delete(f"/api/assets/{seeded[1][0]['id']}").status_code == 200
+
+
+@pytest.mark.parametrize("change", ["disabled", "removed"])
+def test_launch_reclaims_slots_of_disabled_or_removed_accounts(
+    client, http, seeded, runtime, monkeypatch, change
+):
+    monkeypatch.setenv("MONAILABEL_DESKTOP_LIMIT", "1")
+    service = http.app.state.services
+    member = sign_in(http, "member")
+    membership = service.auth.add_member(seeded[0]["project_id"], member.id, [Role.REVIEWER])
+    identifier = launch(client, seeded[1][0])
+    owner = sign_in(http, "owner")
+    # Bypass the account routes: the launch itself must not depend on their cleanup.
+    if change == "disabled":
+        with service.store.transaction() as session:
+            session.update(member.model_copy(update={"active": False}))
+    else:
+        service.auth.remove_member(seeded[0]["project_id"], membership.id, owner)
+    assert launch(client, seeded[1][1]) != identifier
+    assert not runtime.running(identifier)
+    assert service.store.get(DesktopSession, identifier).ended
+
+
+def test_zero_limit_turns_browser_desktops_off(client, http, seeded, runtime, monkeypatch):
+    identifier = launch(client, seeded[1][0])
+    monkeypatch.setenv("MONAILABEL_DESKTOP_LIMIT", "0")
+    job = client.post(f"/api/assets/{seeded[1][1]['id']}/viewer")
+    with pytest.raises(RuntimeError, match="turned off"):
+        client.wait(job["id"])
+    assert len(runtime.calls) == 1
+    for path in (f"/api/desktops/{identifier}", f"/desktop/{identifier}"):
+        assert http.get(path).status_code == 403
+    with (
+        pytest.raises(WebSocketDisconnect),
+        http.websocket_connect(
+            f"/desktop/{identifier}/socket", headers={"origin": "http://testserver"}
+        ),
+    ):
+        pass
+    # A desktop started before the change can still be ended.
+    (listed,) = http.get("/api/desktops").json()
+    assert (listed["id"], listed["url"]) == (identifier, None)
+    assert http.delete(f"/api/desktops/{identifier}").status_code == 204
+    assert not runtime.running(identifier)
 
 
 def test_secure_display_policy(http, client, seeded, runtime):
@@ -477,6 +666,37 @@ def test_websocket_streams_bytes_and_rechecks_access(client, http, seeded, runti
                     http.post("/api/auth/logout")
                     with pytest.raises(WebSocketDisconnect):
                         websocket.receive_bytes()
+            finally:
+                server.shutdown()
+                worker.join()
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o755])
+def test_display_requires_a_private_socket_directory(client, http, seeded, runtime, mode):
+    class Greeting(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(b"RFB 003.008\n")
+
+    identifier = launch(client, seeded[1][0])
+    with tempfile.TemporaryDirectory(prefix="monai-rfb-") as directory:
+        runtime.sockets = Path(directory)
+        runtime.sockets.chmod(mode)
+        runtime.socket(identifier).parent.mkdir(mode=0o700)
+        with socketserver.ThreadingUnixStreamServer(
+            str(runtime.socket(identifier)), Greeting
+        ) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                connection = http.websocket_connect(
+                    f"/desktop/{identifier}/socket", headers={"origin": "http://testserver"}
+                )
+                if mode == 0o700:
+                    with connection as websocket:
+                        assert websocket.receive_bytes() == b"RFB 003.008\n"
+                else:
+                    with pytest.raises(WebSocketDisconnect), connection:
+                        pass
             finally:
                 server.shutdown()
                 worker.join()

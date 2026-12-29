@@ -23,7 +23,7 @@ from PIL import Image
 
 from monailabel.core.errors import DomainError
 from monailabel.core.ports import VideoTrackingResult
-from monailabel.core.video import TrackDocument, VideoAsset
+from monailabel.core.video import MaskKeyframe, TrackDocument, VideoAsset, mask_pixels
 from monailabel.viewers.cvat import CvatClient, decode_tracks, encode_tracks
 
 
@@ -544,6 +544,34 @@ def test_reserved_video_procedure_cannot_enter_image_training(http, client, clip
     )
 
 
+@pytest.mark.parametrize("use", ["train", "validation"])
+def test_clips_follow_a_procedure_divided_by_a_percentage_set(http, client, clip, use):
+    pid = client.post("/api/projects", {"name": "Divided procedures"})["id"]
+    for number in range(5):
+        stream = io.BytesIO()
+        Image.fromarray(np.full((4, 5, 3), number, dtype=np.uint8)).save(stream, format="PNG")
+        response = http.post(
+            f"/api/projects/{pid}/assets/upload",
+            params={"name": f"frame-{number}.png", "group_id": f"procedure-{number}"},
+            content=stream.getvalue(),
+        )
+        assert response.status_code == 201, response.text
+    client.post(f"/api/projects/{pid}/evaluation-sets", {"name": "Eval", "percentage": 20})
+    uses = {a["group_id"]: a["split"] for a in client.get(f"/api/projects/{pid}/assets")}
+    assert sorted(uses.values()) == ["train"] * 4 + ["validation"]
+    group = next(g for g, split in uses.items() if split == use)
+    path = f"/api/projects/{pid}/videos/upload"
+    # An explicit request for the other use is still refused.
+    other = "validation" if use == "train" else "train"
+    params = {"name": "clip.mp4", "group_id": group}
+    response = http.post(path, params=params | {"split": other}, content=clip)
+    assert response.status_code == 409, response.text
+    # The set chose the procedure's use, so a later clip joins it instead of being refused.
+    response = http.post(path, params=params, content=clip)
+    assert response.status_code == 201, response.text
+    assert response.json()["split"] == use
+
+
 def test_upload_limits_and_invalid_video(http, video, monkeypatch):
     path = f"/api/projects/{video['project_id']}/videos/upload"
     params = {"name": "bad.mp4", "group_id": "other"}
@@ -866,14 +894,16 @@ def test_tracking_proposal_does_not_change_draft_and_rejects_stale_revision(
     assert http.post(f"/api/videos/{video['id']}/track", json=request).status_code == 409
 
 
-def tracking_chat(http, project_id, context=None):
+def tracking_chat(http, project_id, context=None, frames=3):
     from monailabel.core.chat import ChatMessage, ToolCall
 
     http.app.state.services.assistants.provider.queue.append(
         ChatMessage(
             role="assistant",
             tool_calls=[
-                ToolCall(id="track", name="track_selected_video_tool", arguments={"frame_count": 3})
+                ToolCall(
+                    id="track", name="track_selected_video_tool", arguments={"frame_count": frames}
+                )
             ],
         )
     )
@@ -892,8 +922,11 @@ def test_workspace_tracking_chat_opens_the_only_clip_without_running_inference(h
     assert opened["video_id"] == video["id"]
     assert "choose Track" in first["message"]
     assert "Tracking has not started" in first["message"]
+    assert 'Then ask "Track this tool for 3 frames" in the CVAT Assistant. ' in first["message"]
     before = copy.deepcopy(tasks)
-    again = tracking_chat(http, video["project_id"])
+    again = tracking_chat(http, video["project_id"], frames=1)
+    # One frame is asked for as one frame.
+    assert 'Then ask "Track this tool for 1 frame" in the CVAT Assistant. ' in again["message"]
     resumed = wait(http, {"id": again["job_id"]})
     assert resumed["editor_id"] == opened["editor_id"]
     assert tasks == before and writes == [1]
@@ -1065,6 +1098,46 @@ def test_find_tracking_without_rectangle_and_with_model_provenance(
     assert len(calls) == 2
 
 
+def test_locating_a_tool_with_a_hosted_model_is_counted_before_the_frame_leaves(
+    http, video, find_tracking
+):
+    from monailabel.core.video import ToolDetection
+    from monailabel.server.hosted_use import HostedLedger
+
+    request, _ = find_tracking
+    service = http.app.state.services
+
+    def counted():
+        with service.store.reading() as session:
+            return HostedLedger.of(session, video["project_id"])
+
+    held = []
+
+    class Detector:
+        def locate(self, image, label, prompt, chosen):
+            held.append([(use.images, use.requests) for use in counted()])
+            return ToolDetection(status="found", box=[1.5, 2, 20, 30])
+
+    service.video_tracking.detector = Detector()
+    response = http.post(f"/api/videos/{video['id']}/find-and-track", json=request)
+    wait(http, response.json())
+    # One frame, one request, counted when the detector was asked and not again after.
+    assert held == [[(1, 1)]]
+    (use,) = counted()
+    assert (use.purpose, use.job_kind, use.label_ids, use.images, use.requests) == (
+        "locate",
+        "video_find_tracking",
+        [1],
+        1,
+        1,
+    )
+    assert (use.model_id, use.model_ref, use.destination) == (
+        request["model_id"],
+        "sol-fixture",
+        "unused.test",
+    )
+
+
 @pytest.mark.parametrize(
     "status,box", [("not_found", None), ("ambiguous", None), ("found", [1, 2, 100, 30])]
 )
@@ -1190,7 +1263,7 @@ def test_find_tracking_chat_honors_named_model_and_selected_label(
         ("track_selected_video_tool", "only_label"),
     ],
 )
-def test_video_chat_automatically_uses_astra_without_a_model_or_track(
+def test_video_chat_uses_the_selected_hosted_model_without_a_track(
     http, video, find_tracking, hosted_presets, tool, label_source
 ):
     from monailabel.core.chat import ChatMessage, ToolCall
@@ -1213,28 +1286,34 @@ def test_video_chat_automatically_uses_astra_without_a_model_or_track(
     arguments = {"frame_count": 3}
     if label_source == "named":
         arguments["label_name"] = "Grasper"
-    service.assistants.provider.queue.append(
-        ChatMessage(
-            role="assistant",
-            tool_calls=[ToolCall(id="automatic", name=tool, arguments=arguments)],
-        )
+    planned = ChatMessage(
+        role="assistant",
+        tool_calls=[ToolCall(id="automatic", name=tool, arguments=arguments)],
     )
-    response = http.post(
-        f"/api/projects/{video['project_id']}/assistant",
-        json={
-            "message": "Locate tool and track for 3 frames",
-            "context": {
-                "base_revision": 0,
-                "label_ids": [1] if label_source == "selected" else [],
-                "video": {
-                    "video_id": video["id"],
-                    "editor_id": request["editor_id"],
-                    "frame": 2,
-                    "draft_signature": request["draft_signature"],
-                },
+    body = {
+        "message": "Locate tool and track for 3 frames",
+        "context": {
+            "base_revision": 0,
+            "label_ids": [1] if label_source == "selected" else [],
+            "video": {
+                "video_id": video["id"],
+                "editor_id": request["editor_id"],
+                "frame": 2,
+                "draft_signature": request["draft_signature"],
             },
         },
-    )
+    }
+    # Nobody selected or named a model: a hosted one is not chosen for the person, no
+    # frame is sent and the refusal does not name it.
+    service.assistants.provider.queue.append(planned)
+    refused = http.post(f"/api/projects/{video['project_id']}/assistant", json=body)
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["code"] == "model_choice_required" and "Astra" not in refused.text
+    assert calls == []
+    # Selected in the page, it is used without being named.
+    body["context"]["model_id"] = astra.id
+    service.assistants.provider.queue.append(planned)
+    response = http.post(f"/api/projects/{video['project_id']}/assistant", json=body)
     assert response.status_code == 200, response.text
     assert "GPT-6 Astra" in response.json()["message"]
     result = wait(http, {"id": response.json()["job_id"]})
@@ -1440,7 +1519,7 @@ def test_single_frame_segmentation_uses_chosen_model_and_preserves_masks(
     request = {**request, "model_id": model.json()["id"]}
     mask = np.zeros((48, 64), np.uint8)
     mask[4:30, 8:40] = 1
-    mask[10:20, 15:25] = 0  # A hole must be disclosed, and the exact mask retained.
+    mask[10:20, 15:25] = 0  # An outline cannot show the hole: the result stays a pixel mask.
 
     class Segmenter:
         def predict(self, image, labels, prompt, model):
@@ -1456,11 +1535,18 @@ def test_single_frame_segmentation_uses_chosen_model_and_preserves_masks(
     result = wait(http, response.json())
     path = f"/api/videos/{video['id']}/tracking-proposals/{result['video_proposal_id']}"
     proposal = http.get(path).json()
-    assert proposal["request"]["output"] == output
+    assert proposal["request"]["output"] == ("mask" if output == "polygon" else output)
     assert proposal["provider"] == provider
     if output == "polygon":
-        assert "points" in proposal["keyframes"][0] and "box" not in proposal["keyframes"][0]
-        assert proposal["warnings"] and proposal["masks_key"]
+        (key,) = proposal["keyframes"]
+        assert np.array_equal(mask_pixels(MaskKeyframe.model_validate(key), 64, 48), mask > 0), (
+            "the proposed mask is the model's own, hole included"
+        )
+        assert proposal["warnings"] == [
+            "1 frame has holes or several parts that an outline cannot show, so the result is "
+            "a pixel mask on every frame. Correct it with CVAT's brush and eraser."
+        ]
+        assert proposal["masks_key"]
         assert calls == []  # Neither the box detector nor SAM is invoked.
         with zipfile.ZipFile(io.BytesIO(http.get(path + "/masks").content)) as bundle:
             original = np.asarray(Image.open(io.BytesIO(bundle.read("000002.png"))))

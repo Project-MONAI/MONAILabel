@@ -27,8 +27,9 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import JsonValue
 
-from monailabel.core.errors import NotFound
+from monailabel.core.errors import DomainError, NotFound
 from monailabel.core.models import Record
+from monailabel.server.slides import WHOLE_IMAGE
 
 T = TypeVar("T", bound=Record)
 
@@ -147,7 +148,7 @@ class Store:
                 )
 
     def change_version(self, project_id: str) -> int:
-        with self.transaction() as session:
+        with self.reading() as session:
             row = session.connection.execute(
                 "SELECT version FROM project_changes WHERE project_id=?", (project_id,)
             ).fetchone()
@@ -167,19 +168,29 @@ class Store:
         finally:
             connection.close()
 
+    @contextmanager
+    def reading(self) -> Iterator[Session]:
+        """One-statement reads of committed state; in WAL they never wait behind a writer."""
+        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        try:
+            yield Session(connection)
+        finally:
+            connection.close()
+
     def get(self, model: type[T], identifier: str) -> T:
-        with self.transaction() as session:
+        with self.reading() as session:
             return session.get(model, identifier)
 
     def list(self, model: type[T], project_id: str | None = None) -> list[T]:
-        with self.transaction() as session:
+        with self.reading() as session:
             return session.list(model, project_id)
 
 
 class Artifacts:
     def __init__(self, root: Path):
         self.root = root
-        root.mkdir(parents=True, exist_ok=True)
+        # Source images and masks; private even inside a workspace that others can list.
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
 
     def path(self, key: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{64}\.(npy|json|bin)", key):
@@ -226,6 +237,19 @@ class Artifacts:
                 Path(name).unlink(missing_ok=True)
         return key
 
+    def adopt(self, temporary: Path, digest: str) -> str:
+        """Move a streamed upload, hashed while it was received, into immutable storage."""
+        key = f"{digest}.bin"
+        target = self.path(key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            temporary.unlink()
+        else:
+            with temporary.open("rb") as stream:
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        return key
+
     def put_array(self, array: NDArray[Any]) -> str:
         # Write and hash incrementally; a CT volume should not need another full byte copy.
         fd, name = tempfile.mkstemp(dir=self.root)
@@ -248,6 +272,9 @@ class Artifacts:
 
     def array(self, key: str) -> NDArray[Any]:
         path = self.path(key)
+        if not key.endswith(".npy"):
+            # A whole slide is kept as its source file. Nothing may load it as one array.
+            raise DomainError(WHOLE_IMAGE, code="slide_region_required")
         if not path.is_file():
             raise NotFound("Artifact", key)
         # Read-only mapping preserves immutability and loads just the requested slice.

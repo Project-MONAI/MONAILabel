@@ -23,6 +23,26 @@ from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 from monailabel.core.errors import DomainError
 
 LPS_RAS = np.diag([-1.0, -1.0, 1.0, 1.0])
+REQUIRED = (
+    "Modality",
+    "Rows",
+    "Columns",
+    "SamplesPerPixel",
+    "PhotometricInterpretation",
+    "ImageOrientationPatient",
+    "ImagePositionPatient",
+    "PixelSpacing",
+    "StudyInstanceUID",
+    "SeriesInstanceUID",
+    "FrameOfReferenceUID",
+    "SOPInstanceUID",
+)
+
+
+def number(item: pydicom.Dataset, name: str, default: float) -> float:
+    """Optional attributes are often present but empty, especially after de-identification."""
+    value = item.get(name)
+    return default if value is None or value == "" else float(value)
 
 
 @dataclass(frozen=True)
@@ -43,6 +63,10 @@ def read_series(contents: list[bytes]) -> DicomVolume:
         raise DomainError("Choose a nonempty DICOM series below 256 MiB.")
     try:
         slices = [pydicom.dcmread(io.BytesIO(content)) for content in contents]
+        for item in slices:
+            for name in REQUIRED:
+                if item.get(name) is None or item.get(name) == "":
+                    raise DomainError(f"A DICOM image in this series has no {name}.")
         source_indices = {id(item): index for index, item in enumerate(slices)}
         first = slices[0]
         shape = (int(first.Columns), int(first.Rows), len(slices))
@@ -58,7 +82,7 @@ def read_series(contents: list[bytes]) -> DicomVolume:
         for item in slices:
             if (
                 str(item.Modality) not in {"CT", "MR"}
-                or int(item.get("NumberOfFrames", 1)) != 1
+                or number(item, "NumberOfFrames", 1) != 1
                 or int(item.SamplesPerPixel) != 1
                 or str(item.PhotometricInterpretation) != "MONOCHROME2"
                 or item.SeriesInstanceUID != first.SeriesInstanceUID
@@ -73,7 +97,7 @@ def read_series(contents: list[bytes]) -> DicomVolume:
         positions = np.asarray([item.ImagePositionPatient for item in slices], dtype=float)
         if not np.isfinite(positions).all():
             raise DomainError("DICOM slice positions must be finite.")
-        thickness = float(first.get("SliceThickness", 1))
+        thickness = number(first, "SliceThickness", 1)
         delta = normal * thickness if len(slices) == 1 else positions[1] - positions[0]
         if (
             not np.isfinite(delta).all()
@@ -87,8 +111,8 @@ def read_series(contents: list[bytes]) -> DicomVolume:
             raise DomainError("The series contains duplicate SOP instances.")
         image = np.stack(
             [
-                item.pixel_array.astype(np.float32).T * float(item.get("RescaleSlope", 1))
-                + float(item.get("RescaleIntercept", 0))
+                item.pixel_array.astype(np.float32).T * number(item, "RescaleSlope", 1)
+                + number(item, "RescaleIntercept", 0)
                 for item in slices
             ],
             axis=2,
@@ -114,8 +138,13 @@ def read_series(contents: list[bytes]) -> DicomVolume:
         raise
     except (
         ValueError,
+        TypeError,
         AttributeError,
         KeyError,
+        IndexError,
+        OverflowError,
+        EOFError,
+        OSError,
         RuntimeError,
         pydicom.errors.InvalidDicomError,
     ) as exc:

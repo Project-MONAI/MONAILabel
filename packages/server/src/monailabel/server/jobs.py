@@ -12,13 +12,18 @@
 """A local durable job ledger with cooperative cancellation and atomic publication."""
 
 import logging
+import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import JsonValue
 
+from monailabel.core.cancellation import cancellable
 from monailabel.core.errors import Cancelled, Conflict, DomainError, NotFound
 from monailabel.core.models import (
     TERMINAL_STATUSES,
@@ -28,11 +33,16 @@ from monailabel.core.models import (
     JobLogPage,
     JobStatus,
     Record,
+    User,
 )
 from monailabel.server.evaluation_sets import EvaluationSets
 from monailabel.server.storage import Session, Store
 
 logger = logging.getLogger(__name__)
+# The job whose work the current thread runs, for a service that sends that work elsewhere.
+_RUNNING: ContextVar[str | None] = ContextVar("monailabel_running_job", default=None)
+# The label whose New label run is taking a step by itself in this call.
+_LABEL_RUN: ContextVar[int | None] = ContextVar("monailabel_label_run", default=None)
 LOG_LIMIT = 1000
 LOGGED_JOBS = {
     "train": "Training",
@@ -41,7 +51,90 @@ LOGGED_JOBS = {
     "batch_annotate": "Batch segmentation",
     "select": "Case selection",
     "second_read": "Second reader",
+    "mask_check": "Mask check",
+    "label_compare": "Held-out comparison",
 }
+# One request on one sample, with a person waiting in a viewer or on a workspace page.
+# Every other kind is background work that can hold a worker for hours.
+INTERACTIVE_JOBS = frozenset(
+    {
+        "annotate",
+        "bounding_box",
+        "classify",
+        "model_comparison",
+        "roi",
+        "video_editor",
+        "video_find_tracking",
+        "video_interactive",
+        "video_tracking",
+        "viewer",
+    }
+)
+
+
+@contextmanager
+def label_run(label_id: int) -> Iterator[None]:
+    """Jobs submitted inside are kept as started by this label's New label run."""
+    token = _LABEL_RUN.set(label_id)
+    try:
+        yield
+    finally:
+        _LABEL_RUN.reset(token)
+
+
+def ended() -> dict[str, object]:
+    """What a job is updated with when it ends: the time, beside its last status."""
+    return {"finished_at": datetime.now(UTC)}
+
+
+def running_job() -> str | None:
+    return _RUNNING.get()
+
+
+def _capacity(name: str, default: int, minimum: int) -> int:
+    # An empty value, as a Compose file passes for an unset variable, keeps the default.
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return default
+    if not value.isdecimal() or int(value) < minimum:
+        raise ValueError(f"{name} must be a whole number of at least {minimum}.")
+    return int(value)
+
+
+def lane_capacity() -> tuple[int, int]:
+    """The server's background and interactive workers; an invalid setting stops it."""
+    return (
+        _capacity("MONAILABEL_BACKGROUND_JOBS", 2, 1),
+        _capacity("MONAILABEL_INTERACTIVE_JOBS", 2, 0),
+    )
+
+
+class Lanes:
+    """Job workers, some reserved for interactive kinds so background jobs never hold them."""
+
+    def __init__(self, background: int, interactive: int = 0):
+        self.background = ThreadPoolExecutor(
+            max_workers=background, thread_name_prefix="monailabel"
+        )
+        # Without reserved workers every kind shares the background pool.
+        self.interactive = (
+            ThreadPoolExecutor(max_workers=interactive, thread_name_prefix="monailabel-interactive")
+            if interactive
+            else None
+        )
+
+    def submit(self, kind: str, run: Callable[..., None], *args: object) -> None:
+        reserved = self.interactive if kind in INTERACTIVE_JOBS else None
+        (reserved or self.background).submit(run, *args)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        pools = [pool for pool in (self.background, self.interactive) if pool]
+        # Close both before waiting, so neither starts queued work while the other drains.
+        for pool in pools:
+            pool.shutdown(wait=False, cancel_futures=cancel_futures)
+        if wait:
+            for pool in pools:
+                pool.shutdown(wait=True)
 
 
 def append_log(
@@ -60,15 +153,41 @@ def append_log(
     return job
 
 
+def _username(session: Session, user_id: str) -> str | None:
+    try:
+        return session.get(User, user_id).username
+    except NotFound:
+        return None
+
+
 @dataclass
 class Outcome:
     result: dict[str, JsonValue]
     records: list[Record] = field(default_factory=list)
+    # Runs in the transaction that stores the records, to remove what they replace.
+    settle: Callable[[Session], None] | None = None
 
 
 class JobContext:
     def __init__(self, store: Store, job_id: str):
         self.store, self.job_id = store, job_id
+        self._own_message: str | None = None
+
+    def waiting(self, reason: str) -> None:
+        """Show what the work is queued behind; an empty reason restores the job's message."""
+        if not reason and self._own_message is None:
+            return
+        with self.store.transaction() as session:
+            job = session.get(Job, self.job_id)
+            if job.status in TERMINAL_STATUSES:
+                raise Cancelled()
+            if self._own_message is None:
+                self._own_message = job.progress_message
+            session.update(
+                job.model_copy(update={"progress_message": reason[:4000] or self._own_message})
+            )
+        if not reason:
+            self._own_message = None
 
     def check_cancelled(self) -> None:
         if self.store.get(Job, self.job_id).status in TERMINAL_STATUSES:
@@ -77,7 +196,7 @@ class JobContext:
     def progress(self, value: float, message: str | None = None) -> None:
         with self.store.transaction() as session:
             job = session.get(Job, self.job_id)
-            if job.status == JobStatus.CANCELLED:
+            if job.status in TERMINAL_STATUSES:
                 raise Cancelled()
             session.update(
                 job.model_copy(
@@ -98,10 +217,20 @@ class JobContext:
 
 
 class Jobs:
-    def __init__(self, store: Store, workers: int = 2):
+    def __init__(self, store: Store, workers: int = 2, interactive: int = 0):
+        """`interactive` reserves that many more workers for `INTERACTIVE_JOBS`."""
         self.store = store
-        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="monailabel")
-        with store.transaction() as session:
+        self.executor = Lanes(workers, interactive)
+        self.interrupt()
+
+    @classmethod
+    def from_env(cls, store: Store) -> "Jobs":
+        """The server's capacity: a reserved interactive lane beside the background workers."""
+        return cls(store, *lane_capacity())
+
+    def interrupt(self) -> None:
+        """No job outlives its server process: end every unfinished one."""
+        with self.store.transaction() as session:
             for job in session.list(Job):
                 if job.status not in TERMINAL_STATUSES:
                     if title := LOGGED_JOBS.get(job.kind):
@@ -114,6 +243,7 @@ class Jobs:
                                 "status": JobStatus.INTERRUPTED,
                                 "error": "Server restarted. Submit a new job to retry.",
                             }
+                            | ended()
                         )
                     )
 
@@ -126,7 +256,10 @@ class Jobs:
         key: str | None = None,
         *,
         guard: Callable[[Session], None] | None = None,
+        user_id: str | None = None,
     ) -> Job:
+        """`user_id` is the account that asked, where the request does not name it."""
+        asked = user_id or request.get("user_id")
         with self.store.transaction() as session:
             if key:
                 for old in session.list(Job, project_id):
@@ -138,32 +271,49 @@ class Jobs:
                         return old
             if guard:
                 guard(session)
-            job = Job(project_id=project_id, kind=kind, request=request, idempotency_key=key)
+            job = Job(
+                project_id=project_id,
+                kind=kind,
+                request=request,
+                idempotency_key=key,
+                started_by=_username(session, asked) if isinstance(asked, str) else None,
+                label_run=_LABEL_RUN.get(),
+            )
             session.insert(job)
             if title := LOGGED_JOBS.get(kind):
                 job = append_log(session, job, f"{title} queued.")
                 session.update(job)
-        self.executor.submit(self._run, job.id, work)
+        self.executor.submit(kind, self._run, job.id, work)
         return job
 
     def _run(self, identifier: str, work: Callable[[JobContext], Outcome]) -> None:
         try:
             with self.store.transaction() as session:
                 job = session.get(Job, identifier)
-                if job.status == JobStatus.CANCELLED:
+                if job.status in TERMINAL_STATUSES:
                     return
                 if title := LOGGED_JOBS.get(job.kind):
                     job = append_log(session, job, f"{title} started.")
                 session.update(job.model_copy(update={"status": JobStatus.RUNNING}))
-            outcome = work(JobContext(self.store, identifier))
+            context = JobContext(self.store, identifier)
+            # Inference queued behind a local training run polls this while it waits,
+            # and the job shows what it is waiting for.
+            running = _RUNNING.set(identifier)
+            try:
+                with cancellable(context.check_cancelled, context.waiting):
+                    outcome = work(context)
+            finally:
+                _RUNNING.reset(running)
             with self.store.transaction() as session:
                 job = session.get(Job, identifier)
-                if job.status == JobStatus.CANCELLED:
+                if job.status in TERMINAL_STATUSES:
                     return
                 for record in outcome.records:
                     session.insert(record)
                     if isinstance(record, Asset):
                         EvaluationSets.on_import(session, record, is_new=True)
+                if outcome.settle:
+                    outcome.settle(session)
                 if title := LOGGED_JOBS.get(job.kind):
                     suffix = (
                         " Model saved."
@@ -180,6 +330,7 @@ class Jobs:
                             "progress": 1.0,
                             "result": outcome.result,
                         }
+                        | ended()
                     )
                 )
         except Cancelled:
@@ -196,11 +347,13 @@ class Jobs:
                 except NotFound:
                     # A cancelled job's project/data may have been deleted while it unwound.
                     return
-                if job.status != JobStatus.CANCELLED:
+                if job.status not in TERMINAL_STATUSES:
                     if job.kind in LOGGED_JOBS:
                         job = append_log(session, job, message, "error")
                     session.update(
-                        job.model_copy(update={"status": JobStatus.FAILED, "error": message})
+                        job.model_copy(
+                            update={"status": JobStatus.FAILED, "error": message} | ended()
+                        )
                     )
 
     def cancel(self, identifier: str) -> Job:
@@ -209,7 +362,7 @@ class Jobs:
             if job.status not in TERMINAL_STATUSES:
                 if title := LOGGED_JOBS.get(job.kind):
                     job = append_log(session, job, f"{title} cancelled.")
-                job = job.model_copy(update={"status": JobStatus.CANCELLED})
+                job = job.model_copy(update={"status": JobStatus.CANCELLED} | ended())
                 session.update(job)
         return job
 
@@ -252,4 +405,9 @@ class Jobs:
                 yield f"{entry.created_at.isoformat()} {entry.level.upper()} {entry.message}\n"
 
     def close(self) -> None:
-        self.executor.shutdown(wait=True, cancel_futures=False)
+        # Leave what a restart would: queued jobs never start, and running work stops at
+        # its next cancellation check instead of holding the server open until it is done.
+        try:
+            self.interrupt()
+        finally:
+            self.executor.shutdown(wait=True, cancel_futures=True)

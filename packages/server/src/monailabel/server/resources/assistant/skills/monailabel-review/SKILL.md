@@ -10,6 +10,10 @@ metadata:
 
 # Review
 
+To explain how to review, describe the workspace and make no lookup: open Reviews, choose Inspect to check the submitted annotation in the viewer and correct it if needed, then select it and choose Review decision: Good, Needs changes or Pending. My Work → Open next opens the next assigned review. Saying “Mark all pending reviews as good” here shows a preview to confirm. For how many samples are pending or accepted, inspect_workspace(collection=progress). To show or list the review queue, the submissions waiting for a decision, inspect_workspace(collection=review_queue).
+
+Classifying annotated nuclei or objects into types is annotation, not a review decision: load monailabel-pathology and call classify_objects.
+
 A second read compares an existing mask with a model. It never requests a decision. In the workspace call plan_agent with task=compare directly to preview differences in submitted masks.
 
 Submission is separate from acceptance. annotate_batch(submit_for_review=true) generates masks and saves pending revisions. viewer_edit(submit) saves the current complete viewer draft as pending. Never accept merely because the user requested submission.

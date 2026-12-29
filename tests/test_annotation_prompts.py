@@ -141,6 +141,150 @@ def test_single_and_all_slice_prompts_preserve_geometry_and_other_labels(
     assert client.get(f"/api/assets/{asset['id']}")["revision"] == 1
 
 
+@pytest.mark.parametrize(
+    ("message", "expected_calls"),
+    [
+        ("segment spleen", 1),
+        ("annotate the spleen", 1),
+        ("segment spleen on this slice", 1),
+        ("segment spleen in the whole volume", 3),
+        ("segment spleen on all 3 slices", 3),
+        ("segment spleen in 3D", 3),
+    ],
+)
+def test_a_guessed_whole_volume_keeps_to_the_slice_in_view_for_a_slice_wise_model(
+    client, http, annotation_project, message, expected_calls
+):
+    """A planner that answers scope=full unasked must not send every slice to the model."""
+    project, asset = annotation_project
+    context = model_and_context(client, project, asset)
+    calls = []
+
+    class Segmenter:
+        def predict(self, image, labels, prompt, model):
+            calls.append(float(image[0, 0, 0]))
+            return Prediction(np.zeros(image.shape[:-1], dtype=np.uint8))
+
+    http.app.state.services.models.providers["openai-chat-polygons"] = Segmenter()
+    http.app.state.services.assistants.provider.queue = [
+        ChatMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(
+                    id="guess", name="annotate", arguments={"targets": ["spleen"], "scope": "full"}
+                )
+            ],
+        )
+    ]
+    reply = client.post(
+        f"/api/projects/{project['id']}/assistant", {"message": message, "context": context}
+    )
+    result = client.wait(reply["job_id"])
+    assert len(calls) == expected_calls
+    proposal = client.get(f"/api/proposals/{result['proposal_id']}")
+    if expected_calls == 1:
+        # The slice in view, and how to get the others unless the request named the slice.
+        assert calls == [0.5] and proposal["all_slices"] is False
+        assert reply["message"] == (
+            "Annotating the selected slice using 2D test model. You can cancel this job."
+            + (
+                ""
+                if "slice" in message
+                else " Ask for the whole volume to annotate all 3 slices, one request per slice."
+            )
+        )
+    else:
+        assert proposal["all_slices"] is True
+        assert reply["message"] == (
+            "Annotating all 3 slices, one request per slice using 2D test model. You can "
+            "cancel this job."
+        )
+
+
+@pytest.mark.parametrize(
+    ("scope", "said"),
+    [
+        (
+            None,
+            "the selected slice using Native network. You can cancel this job. Ask for the "
+            "whole volume to annotate all 3 slices.",
+        ),
+        ("full", "the full image/volume using Native network. You can cancel this job."),
+    ],
+)
+def test_a_model_that_reads_the_volume_keeps_the_scope_the_planner_gave(
+    client, http, annotation_project, monkeypatch, scope, said
+):
+    """Only a model that reads single slices is held to the slice in view."""
+    project, asset = annotation_project
+    service = http.app.state.services
+    model = ModelRecord(
+        project_id=project["id"], name="Native network", provider="monai-unet", label_ids=[0, 1]
+    )
+    with service.store.transaction() as session:
+        session.insert(model)
+    monkeypatch.setattr(
+        service.models,
+        "predict",
+        lambda project, model, image, prompt, affine=None: np.ones((4, 5, 3), dtype=np.uint8),
+    )
+    arguments = {"targets": ["spleen"]} | ({"scope": scope} if scope else {})
+    service.assistants.provider.queue = [
+        ChatMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="guess", name="annotate", arguments=arguments)],
+        )
+    ]
+    reply = client.post(
+        f"/api/projects/{project['id']}/assistant",
+        {
+            "message": "segment spleen",
+            "context": {
+                "asset_id": asset["id"],
+                "model_id": model.id,
+                "slice": {"axis": 2, "index": 1, "window": [0, 2]},
+            },
+        },
+    )
+    result = client.wait(reply["job_id"])
+    assert reply["message"] == f"Annotating {said}"
+    mask = np.frombuffer(
+        http.get(f"/api/proposals/{result['proposal_id']}/mask.bin").content, dtype=np.uint8
+    ).reshape((4, 5, 3))
+    assert mask.sum() == (60 if scope else 20)
+
+
+def test_all_slices_of_a_volume_with_one_slice_is_its_only_slice(client, http, annotation_project):
+    project, _ = annotation_project
+    thin = http.post(
+        f"/api/projects/{project['id']}/assets/upload",
+        params={"name": "thin.nii.gz", "group_id": "thin"},
+        content=gzip.compress(
+            nib.Nifti1Image(np.zeros((4, 5, 1), dtype=np.float32), np.eye(4)).to_bytes()
+        ),
+    ).json()
+    assert thin["kind"] == "volume3d" and thin["spatial_shape"] == [4, 5, 1]
+    context = model_and_context(client, project, thin)
+    context["slice"]["index"] = 0
+    calls = []
+
+    class Segmenter:
+        def predict(self, image, labels, prompt, model):
+            calls.append(image.shape)
+            return Prediction(np.zeros(image.shape[:-1], dtype=np.uint8))
+
+    http.app.state.services.models.providers["openai-chat-polygons"] = Segmenter()
+    reply = client.post(
+        f"/api/projects/{project['id']}/assistant",
+        {"message": "annotate all slices for spleen", "context": context},
+    )
+    client.wait(reply["job_id"])
+    assert reply["message"] == (
+        "Annotating the only slice using 2D test model. You can cancel this job."
+    )
+    assert len(calls) == 1
+
+
 def test_cancel_all_slices_stops_further_requests_and_publishes_no_proposal(
     client, http, annotation_project
 ):
@@ -325,12 +469,25 @@ def test_prompt_named_model_overrides_selection_and_default_through_provider_htt
     # Prompt-specific overrides are not saved as project defaults or sticky chat context.
     assert "model_id" not in reply["data"]
     assert client.get(f"/api/projects/{project['id']}")["defaults"] == default["defaults"]
-    reply = client.post(
-        f"/api/projects/{project['id']}/assistant",
-        {"message": "annotate this slice", "context": context},
-    )
-    client.wait(reply["job_id"])
-    assert calls == [chosen["config"]["model"], "switchyard/openai/gpt-5.6-sol"]
+    if selected:
+        # Without a name the model selected in the viewer is used.
+        reply = client.post(
+            f"/api/projects/{project['id']}/assistant",
+            {"message": "annotate this slice", "context": context},
+        )
+        client.wait(reply["job_id"])
+        assert calls == [chosen["config"]["model"], "switchyard/openai/gpt-5.6-sol"]
+    else:
+        # Without a name or a selection, the label's hosted default is not used for the
+        # person: nothing is sent, and the refusal does not name it.
+        refused = http.post(
+            f"/api/projects/{project['id']}/assistant",
+            json={"message": "annotate this slice", "context": context},
+        )
+        assert refused.status_code == 422
+        assert refused.json()["code"] == "model_choice_required" and "Sol" not in refused.text
+        assert calls == [chosen["config"]["model"]]
+    sent = len(calls)
     count = len(client.get(f"/api/projects/{project['id']}/jobs"))
     for message in ["using Missing model", "using GPT model"]:
         response = http.post(
@@ -339,7 +496,7 @@ def test_prompt_named_model_overrides_selection_and_default_through_provider_htt
         )
         assert response.status_code == 422
     assert len(client.get(f"/api/projects/{project['id']}/jobs")) == count
-    assert len(calls) == 2
+    assert len(calls) == sent
 
 
 @pytest.mark.parametrize("all_slices", [False, True])

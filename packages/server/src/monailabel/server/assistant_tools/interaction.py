@@ -15,21 +15,32 @@ from pydantic import Field
 
 from monailabel.core.errors import DomainError
 from monailabel.core.models import (
+    STROKE_INPUTS,
     AssistantReply,
     Contract,
     InteractionMode,
     SpatialInteractionAction,
 )
 from monailabel.providers.spatial import capabilities
+from monailabel.server.slides import require_bounded
 
 from .annotation import AnnotationArgs, annotate
 from .base import ToolContext, ToolRegistry
+
+# What a person calls each stroke tool; the mode carries the model input's name.
+STROKES = {
+    "positive_scribble": "include scribble",
+    "negative_scribble": "exclude scribble",
+    "lasso": "lasso",
+}
 
 
 class InteractionArgs(Contract):
     mode: InteractionMode | None = Field(
         default=None,
-        description="positive/negative points, box, or navigate. Omit for the model default.",
+        description="positive/negative points, box, or navigate. positive_scribble and "
+        "negative_scribble are freehand include and exclude scribbles; lasso outlines a "
+        "region to include. Omit for the model default.",
     )
     target: str | None = Field(default=None, min_length=1, max_length=80)
     model_name: str | None = Field(
@@ -45,6 +56,8 @@ def register(registry: ToolRegistry) -> None:
         "Start nnInteractive for spleen: mode=positive, target=Spleen, model_name=nnInteractive. "
         "Switch to negative points means mode=negative, retaining the current target and model. "
         "Draw a spleen box means mode=box, target=Spleen; no coordinates needed. "
+        "Scribble on the spleen means mode=positive_scribble; an exclude or negative scribble "
+        "means mode=negative_scribble; draw a lasso means mode=lasso. "
         "Stop interaction mode means mode=navigate. Does not run inference or clear hints/masks.",
         InteractionArgs,
         lambda args: set_mode(registry.context, args),
@@ -75,13 +88,16 @@ def set_mode(ctx: ToolContext, args: InteractionArgs) -> AssistantReply:
         spec = capabilities(model)
         if mode is None:
             mode = "positive" if spec and "positive_point" in spec.inputs else "box"
-        kind = "box" if mode == "box" else mode + "_point"
+        kind = mode if mode == "box" or mode in STROKE_INPUTS else mode + "_point"
         if (
             spec is None
             or kind not in spec.inputs
             or not ctx.service.models.compatible(model, asset)
         ):
-            raise DomainError(f"{model.name} does not support {mode} input.")
+            raise DomainError(f"{model.name} does not support {mode.replace('_', ' ')} input.")
+        if mode in STROKE_INPUTS and "stroke_prompts" not in context.viewer_actions:
+            # A viewer build without the stroke tools must not be sent a mode it cannot show.
+            raise DomainError("Open Slicer or OHIF to draw scribbles and lassos.")
     target = args.target.strip() if args.target else context.interaction_target
     action = SpatialInteractionAction(
         project_id=asset.project_id,
@@ -97,7 +113,7 @@ def set_mode(ctx: ToolContext, args: InteractionArgs) -> AssistantReply:
         assistant="viewer",
         message="Returning to navigation; hints and masks are kept."
         if mode == "navigate"
-        else f"Activating {mode} prompts{(' for ' + target) if target else ''}. "
+        else f"Activating {STROKES.get(mode, mode)} prompts{(' for ' + target) if target else ''}. "
         "Click or draw in the viewer, then press Update.",
         data=action.model_dump(mode="json"),
     )
@@ -107,8 +123,13 @@ def update(ctx: ToolContext, scope: str) -> AssistantReply:
     """The toolbar uses the same validated annotation action without calling a coordinator."""
     ctx.service.auth.require(ctx.user, ctx.project.id, "edit")
     context = ctx.context
-    if context.base_revision is None or not context.interaction_target.strip():
+    if context.image_region is None:
+        # Nothing on a whole slide is updated outside a selected region.
+        require_bounded(ctx.asset)
+    if not context.interaction_target.strip():
         raise DomainError("Choose or type a target label before updating the mask.")
+    if context.base_revision is None:
+        raise DomainError("Refresh the viewer to supply the current annotation revision.")
     if not context.model_id:
         raise DomainError("Select an annotation model first.")
     model = ctx.service.models.get(ctx.project.id, context.model_id)

@@ -40,6 +40,7 @@ from monailabel.core.models import (
 )
 from monailabel.server import mask_operations
 from monailabel.server.access import Principal, Service, authorize
+from monailabel.server.cell_type_uploads import read_classified_grid
 from monailabel.server.evaluation_sets import components, reserved
 from monailabel.server.learning_data.cases import cases
 from monailabel.server.uploads import read_grid
@@ -52,7 +53,7 @@ def parse[T: BaseModel](model: type[T], text: str) -> T:
     try:
         return model.model_validate_json(text)
     except ValidationError:
-        raise DomainError("Check the mask settings and selected structure.") from None
+        raise DomainError("Check the mask settings and the selected label.") from None
 
 
 @router.post("/assets/{asset_id}/mask-operation", response_model=None)
@@ -70,7 +71,7 @@ async def mask_operation(
         if edit.label_id not in {
             label.id for label in service.store.get(Project, asset.project_id).labels
         }:
-            raise DomainError("Choose a project structure.")
+            raise DomainError("Choose a label of the project.")
         if not _slot.acquire(timeout=1):
             raise DomainError("A mask operation is already running. Try again shortly.", status=429)
         try:
@@ -97,7 +98,7 @@ async def submit(
 ) -> Annotation:
     meta = parse(Inspection, x_edit)
     action = "review" if meta.accept or meta.pair_id else "annotate"
-    asset, data = await read_grid(
+    asset, data, cell_types = await read_classified_grid(
         request,
         service,
         user,
@@ -108,12 +109,13 @@ async def submit(
         draft_id=draft_id,
     )
     if len(meta.present) + len(meta.absent) > 31:
-        raise DomainError("Choose one status per project structure.")
+        raise DomainError("Choose one status for each label of the project.")
     body = ReviewRequest(
         base_revision=meta.base_revision,
         proposal_id=meta.proposal_id,
         covered_labels=[0, *meta.present, *meta.absent],
         reviewer=user.id,
+        cell_types=cell_types,
     )
     decision = DecisionRequest(verdict="accepted", comment=meta.comment) if meta.accept else None
     return await run_in_threadpool(

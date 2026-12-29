@@ -18,6 +18,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from PIL import Image
+from volume_fixture import reference_mask
 
 from monailabel.core.evaluation import ModelSplit
 from monailabel.core.inspection import MaskOperation
@@ -44,7 +45,7 @@ def test_inspection_status_controls_reviewed_training(http, client, seeded):
     base = "/api/assets/" + assets[0]["id"]
     route = base + "/inspections"
     prefix = "/api/projects/" + info["project_id"]
-    mask = np.asarray(client.get(base + "/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(base), dtype=np.uint8)
     assert http.get("/annotate").status_code == 404
     assert http.get("/static/editor/app.js").status_code == 404
     assert http.get(base + "/pixels").status_code == 404
@@ -80,6 +81,69 @@ def test_inspection_status_controls_reviewed_training(http, client, seeded):
     )
     assert explicit.json()["revision"] == 2
     assert len(client.post(prefix + "/snapshots", {"label_ids": [0, 2]})["samples"]) == 1
+
+
+def test_a_viewer_states_its_time_with_the_mask_on_every_route_that_saves_one(http, client, seeded):
+    info, assets = seeded
+    prefix = "/api/projects/" + info["project_id"]
+    base = "/api/assets/" + assets[0]["id"]
+    job = client.post(base + "/annotate", {"model_id": info["baseline_id"]})
+    proposal = client.wait(job["id"])["proposal_id"]
+    mask = np.frombuffer(
+        http.get(f"/api/proposals/{proposal}/mask.bin").content, dtype=np.uint8
+    ).copy()
+    mask[:4] = 1
+    query = (
+        f"base_revision=0&covered_labels=0&covered_labels=1&covered_labels=2&proposal_id={proposal}"
+    )
+    # A time or a count outside what a viewer can have measured is refused, and saves nothing.
+    for wrong in ("active_seconds=-1", "active_seconds=604801", "active_seconds=1.5", "edits=-1"):
+        refused = http.post(f"{base}/review-mask?{query}&{wrong}", content=mask.tobytes())
+        assert refused.status_code == 422, wrong
+    submitted = http.post(
+        f"{base}/review-mask?{query}&active_seconds=75&edits=6", content=mask.tobytes()
+    )
+    assert submitted.status_code == 201, submitted.text
+
+    def complete(mask, **stated):
+        seen = {"base_revision": 1, "covered_labels": [0, 1, 2], **stated}
+        return http.post(
+            f"{base}/review-complete",
+            content=mask.tobytes(),
+            headers={"X-MONAILABEL-REVIEW": json.dumps(seen)},
+        )
+
+    assert complete(mask, active_seconds=-1).status_code == 422
+    assert complete(mask, edits=1_000_001).status_code == 422
+    assert client.get(prefix + "/corrections")["cases"] == 0
+    # The reviewer corrects before accepting: both people's time is kept with the result.
+    mask[4:8] = 2
+    accepted = complete(mask, active_seconds=20, edits=2)
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["revision"] == 2
+    data = client.get(prefix + "/corrections")
+    assert (data["cases"], data["active_seconds"], data["edits"]) == (1, 95, 8)
+    assert data["models"][0]["active_seconds"] == 95
+
+    # The JSON route takes the same two numbers; a client that measures nothing sends none.
+    other = "/api/assets/" + assets[1]["id"]
+    job = client.post(other + "/annotate", {"model_id": info["baseline_id"]})
+    proposal = client.wait(job["id"])["proposal_id"]
+    shape = client.get(other)["spatial_shape"]
+    grid = np.frombuffer(
+        http.get(f"/api/proposals/{proposal}/mask.bin").content, dtype=np.uint8
+    ).reshape(shape)
+    body = {
+        "base_revision": 0,
+        "proposal_id": proposal,
+        "covered_labels": [0, 1, 2],
+        "mask": grid.tolist(),
+    }
+    assert http.post(other + "/review", json=body | {"active_seconds": "long"}).status_code == 422
+    saved = client.post(other + "/review", body | {"active_seconds": 33, "edits": 1})
+    client.post(f"/api/annotations/{saved['id']}/decision", {"verdict": "accepted"})
+    data = client.get(prefix + "/corrections")
+    assert (data["cases"], data["active_seconds"], data["edits"]) == (2, 128, 9)
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
@@ -118,6 +182,103 @@ def test_source_planes_connected_components_and_interpolation(axis):
         changed = np.moveaxis(transform(mask, operation(name, 1, 3), None), axis, 0)
         assert np.array_equal(changed[[0, 4]], source[[0, 4]])
         assert changed[1, 4, 6] == 2
+
+
+def slice_findings(areas, first=0, last=None, axis=2):
+    """What a check finds for a label that covers this many pixels on each slice.
+
+    Every slice holds one piece without a hole and under 90% of the slice, so only the
+    findings about areas and gaps can appear.
+    """
+    source = np.zeros((len(areas), 40, 40), np.uint8)
+    for plane, area in zip(source, areas, strict=True):
+        plane.flat[:area] = 1
+    edit = MaskOperation(
+        base_revision=0,
+        operation="check",
+        label_id=1,
+        axis=axis,
+        first=first,
+        last=len(areas) - 1 if last is None else last,
+    )
+    return [(f.index, f.text) for f in inspect(np.moveaxis(source, 0, axis), edit)]
+
+
+@pytest.mark.parametrize(
+    "areas",
+    [
+        # The first and last slices of expert spleen masks, where the area halves or more.
+        [0, 94, 692, 1400, 1380, 1390, 1030, 159, 0],
+        [0, 51, 983, 1300, 1420, 1399, 0],
+        [0, 439, 1101, 1350, 1378, 516, 28, 0],
+        # Thin slices: a long taper, steady in the middle.
+        [0, 3, 8, 20, 45, 100, 230, 500, 900, 1100, 1150, 1100, 700, 300, 120, 40, 9, 1, 0],
+    ],
+)
+def test_a_label_that_narrows_towards_its_ends_has_no_area_finding(areas):
+    for axis in (0, 1, 2):
+        assert slice_findings(areas, axis=axis) == []
+
+
+def test_a_slice_out_of_line_with_both_neighbors_is_found():
+    dropped = "Area at most half of both neighboring slices"
+    jumped = "Area at least twice both neighboring slices"
+    # Most of the label is missing on one slice between two full ones.
+    assert slice_findings([0, 100, 600, 1000, 100, 1000, 600, 100, 0]) == [(4, dropped)]
+    assert slice_findings([0, 100, 600, 1000, 500, 1000, 600, 100, 0]) == [(4, dropped)]
+    assert slice_findings([0, 100, 600, 1000, 501, 1000, 600, 100, 0]) == []
+    # One slice is twice the size of the slices around it, inside the label.
+    assert slice_findings([0, 100, 300, 400, 1000, 400, 300, 100, 0]) == [(4, jumped)]
+    assert slice_findings([0, 100, 300, 400, 1000, 500, 300, 100, 0]) == [(4, jumped)]
+    assert slice_findings([0, 100, 300, 400, 999, 500, 300, 100, 0]) == []
+    # A step that stays is in line with one neighbor: it may be the anatomy.
+    assert slice_findings([0, 100, 400, 400, 1000, 1000, 400, 400, 100, 0]) == []
+    # A slice without the label is a gap, as before, and the slices beside it are ends.
+    assert slice_findings([0, 100, 600, 1000, 0, 1000, 600, 100, 0]) == [
+        (4, "Gap between annotated slices")
+    ]
+    for axis in (0, 1):
+        assert slice_findings([0, 100, 600, 1000, 100, 1000, 600, 100, 0], axis=axis) == [
+            (4, dropped)
+        ]
+
+
+def test_a_label_on_a_few_slices_is_not_measured_against_its_first_and_last_slice():
+    assert slice_findings([0, 500, 0]) == []
+    assert slice_findings([0, 500, 100, 0]) == []
+    assert slice_findings([0, 100, 500, 0]) == []
+    # The middle of three or four slices is larger than the ends, as in any small object.
+    assert slice_findings([0, 100, 500, 100, 0]) == []
+    assert slice_findings([0, 100, 500, 450, 100, 0]) == []
+    # With a slice of the label on each side that is not an end, a jump is found.
+    assert slice_findings([0, 100, 250, 600, 250, 100, 0]) == [
+        (3, "Area at least twice both neighboring slices")
+    ]
+    # A slice smaller than both is never the taper, however short the label.
+    assert slice_findings([0, 500, 100, 500, 0]) == [
+        (2, "Area at most half of both neighboring slices")
+    ]
+
+
+def test_a_label_cut_off_by_the_first_or_last_slice_is_checked_the_same_way():
+    dropped = "Area at most half of both neighboring slices"
+    jumped = "Area at least twice both neighboring slices"
+    # The label is on every slice: it starts and ends where the volume does.
+    assert slice_findings([1000, 1000, 1000, 1000]) == []
+    assert slice_findings([400, 1000, 1000, 1000, 450]) == []
+    assert slice_findings([1000]) == []
+    assert slice_findings([1000, 400]) == []
+    # A dropout beside the first or last slice of the volume is still found.
+    assert slice_findings([1000, 100, 1000, 1000, 1000]) == [(1, dropped)]
+    assert slice_findings([1000, 1000, 1000, 100, 1000]) == [(3, dropped)]
+    # The first and last slices of the label are ends even there, and are not a measure.
+    assert slice_findings([300, 1000, 300, 300, 300]) == []
+    assert slice_findings([300, 300, 300, 1000, 300]) == []
+    assert slice_findings([300, 300, 1000, 300, 300]) == [(2, jumped)]
+    # A selected range is checked from what it holds; slices outside it are not used.
+    areas = [1000, 100, 1000, 1000, 100, 1000, 1000, 100, 1000]
+    assert slice_findings(areas) == [(1, dropped), (4, dropped), (7, dropped)]
+    assert slice_findings(areas, first=1, last=7) == [(4, dropped)]
 
 
 def test_2d_edit_draft_and_pin(http, client, seeded):
@@ -215,8 +376,17 @@ def test_viewer_export_requires_matching_geometry_and_label_ids(http, client, se
     shifted = affine.copy()
     shifted[0, 3] += 5.0
     assert submit(labels, shifted).status_code == 422
-    assert submit(labels[1:], affine).status_code == 422
-    assert submit(labels * 257, affine).status_code == 422
+    short = submit(labels[1:], affine)
+    assert short.status_code == 422
+    # Both sizes are said, where the answer used to be a rule about label IDs.
+    whole = source["spatial_shape"]
+    assert short.json()["detail"] == (
+        f"This label map is {' × '.join(map(str, [whole[0] - 1, *whole[1:]]))} and the image "
+        f"is {' × '.join(map(str, whole))}. Export it on the image's own grid."
+    )
+    large = submit(labels * 257, affine)
+    assert large.status_code == 422
+    assert large.json()["detail"] == "Use one 8-bit project label ID per source pixel or voxel."
     assert submit(labels * 3, affine).status_code == 422
     assert submit(labels / 2, affine).status_code == 422
     assert http.post(route + "&draft_id=unused", headers=headers).status_code == 422
@@ -240,7 +410,7 @@ def test_independent_readings_are_sealed_until_reconciliation(http, client, seed
     pair = client.post(prefix + "/pairs", payload)
     reads = base + "/pairs/" + pair["id"] + "/readings"
     assert http.post(prefix + "/pairs", json=payload).status_code == 409
-    mask = np.asarray(client.get(base + "/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(base), dtype=np.uint8)
     assert post(http, route, mask, present=[1, 2]).status_code == 409
     assert post(http, reads, mask, present=[1, 2]).status_code == 403
     with http.app.state.services.store.transaction() as db:

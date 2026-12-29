@@ -12,4 +12,4 @@ monailabel-client --help
 
 Login prompts for the password. For another server, put `--url https://your-server` before the command. From source, prefix commands with `uv run`.
 
-Python scripts use `Client` from `monailabel.client.client` with the saved login or `MONAILABEL_TOKEN`. See the server's `/docs` for API endpoints.
+Python scripts use `Client` from `monailabel.client.client` with the saved login or `MONAILABEL_TOKEN`. Sign in to the workspace and open the server's `/docs` for API endpoints.

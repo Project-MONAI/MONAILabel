@@ -40,7 +40,8 @@ from test_video_cvat import (
 from monailabel.core.chat import ChatMessage, Conversation, ToolCall
 from monailabel.core.models import ModelRecord, Project
 
-pytestmark = pytest.mark.video_e2e
+# These track with the real SAM 2.1 weights, on the product's own device rule.
+pytestmark = [pytest.mark.video_e2e, pytest.mark.usefixtures("device_rule")]
 
 
 @pytest.fixture(scope="module")
@@ -169,7 +170,16 @@ def test_managed_install_launch_and_track(
     assert document["document"]["tracks"][1]["keyframes"][0]["box"] == pytest.approx(
         [180, 50, 250, 130], abs=1
     )
-    page.locator("#review summary").click()
+    # The editor that was opened to annotate offers no decision, also after its submission.
+    expect(page.locator("#review")).to_be_hidden()
+    expect(page.locator("#aids")).to_be_hidden()
+    review = video_http.post(
+        f"/api/videos/{video['id']}/editor", json={"base_revision": 1, "mode": "review"}
+    )
+    review.raise_for_status()
+    page.goto(stack.url + wait_job(video_http, review.json()["id"])["url"])
+    expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
+    expect(page.locator("#aids")).to_be_visible()
     page.locator("#accept").click()
     expect(page.locator("#status")).to_contain_text("revision accepted")
     log_step(
@@ -667,7 +677,6 @@ def test_chat_clear_frames_preserves_tracks_and_supports_undo(
                     "steps_per_epoch": 16,
                     "patch_size": 16,
                     "channels": [4, 8, 16, 32],
-                    "device": "cpu",
                 },
             },
         )
@@ -701,7 +710,7 @@ def test_chat_clear_frames_preserves_tracks_and_supports_undo(
         ).json()
         assert proposal["detection"]["model_id"] == trained["model_id"]
         expect(page.locator("#status")).to_have_text(
-            "Annotation added to draft. Use CVAT Undo to revert.", timeout=30000
+            "Annotation added to draft. Use Undo proposal to take it back.", timeout=30000
         )
         assert not errors
         log_step(
@@ -842,9 +851,11 @@ def test_cvat_launch_failure_closed_tab_and_popup_fallback(
     assert len(pending) == 1
     pending[0].continue_()
     page.unroute(endpoint)
-    expect(page.get_by_role("link", name="Open CVAT annotation viewer")).to_be_visible(
-        timeout=120000
-    )
+    # The page notice and the assistant's message both offer the prepared viewer.
+    for place in ("#messages", "#notice"):
+        link = page.locator(place).get_by_role("link", name="Open CVAT annotation viewer")
+        expect(link).to_be_visible(timeout=120000)
+        assert "/cvat/editor/" in link.get_attribute("href")
     assert page.url == f"{stack.url}/datasets?project={project_id}"
 
     # Simulate a browser blocking new windows; the existing tab still opens the editor.
@@ -1028,6 +1039,7 @@ def test_polygon_annotation_and_whole_video_tracking(
     cvat_frame = page.frames[1]
     expect(page.locator("#options, #tracking-options")).to_have_count(0)
     expect(page.locator("#review")).to_be_hidden()
+    expect(page.locator("#aids")).to_be_hidden()
     expect(page.locator("#messages")).to_be_visible()
     for width, height in [(900, 720), (1600, 1100)]:
         page.set_viewport_size({"width": width, "height": height})
@@ -1172,6 +1184,9 @@ def test_polygon_annotation_and_whole_video_tracking(
     assert tracks[0]["keyframes"][0]["box"] == pytest.approx([180, 50, 250, 130], abs=1)
     assert tracks[1]["keyframes"][:3] == ranged["keyframes"]
     assert tracks[2]["keyframes"] == whole["keyframes"]
+    # The submission is decided in review mode, not from the editor that made it.
+    expect(page.locator("#review")).to_be_hidden()
+    expect(page.locator("#aids")).to_be_hidden()
     review = video_http.post(
         f"/api/videos/{video['id']}/editor", json={"base_revision": 1, "mode": "review"}
     )
@@ -1332,3 +1347,461 @@ def test_sam_interactive_toolbar(
         expect(native.locator(".cvat-objects-sidebar-state-item")).to_have_count(1)
         page.screenshot(path=stack.artifacts / "sam-toolbar-tracked.png")
     assert not errors
+
+
+class LosingTracker:
+    """SAM 2 replaced by a script: the target is followed up to a frame, then lost for good."""
+
+    def __init__(self, lost):
+        self.lost, self.calls = lost, []
+
+    def track(
+        self, source, width, height, seed, frame_count, progress, output="box", seed_mask=None
+    ):
+        from monailabel.core.ports import VideoTrackingResult
+        from monailabel.core.video import TrackingLoss
+
+        self.calls.append((seed.frame, frame_count))
+        stop = seed.frame + frame_count
+        keys = [
+            seed.model_copy(
+                update={
+                    "frame": number,
+                    "box": [value + 3 * (number - seed.frame) for value in seed.box],
+                }
+            )
+            for number in range(seed.frame, min(stop, self.lost))
+        ]
+        loss = (
+            TrackingLoss(frame=self.lost, reason="absent", stop=stop) if self.lost < stop else None
+        )
+        return VideoTrackingResult(keys, {}, [], loss)
+
+
+def test_a_lost_track_ends_in_cvat_and_continues_from_a_later_frame(
+    video_stack, browser_session, video_http, synthetic_clip
+):
+    stack = video_stack
+    context, errors = browser_session
+    page = context.new_page()
+    login_workspace(page, stack)
+    project = create_project(page, "Recover a lost track", labels=("Grasper", "Scissors"))
+    video = import_video(page, stack, project, synthetic_clip)
+    opened, page = open_editor(page, video_http, video["id"], keep_page=True)
+    native = page.frame_locator("#editor")
+    expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
+    cvat_frame = page.frames[1]
+    editor = video_http.get(f"/api/cvat/editors/{opened['editor_id']}").json()["editor"]
+    task_path = f"/cvat-api/jobs/{editor['job_id']}/annotations"
+    tracking = stack.app.state.services.video_tracking
+
+    def shapes(last=5):
+        page.locator("#save").click()
+        expect(page.locator("#status")).to_have_text("CVAT draft saved.")
+        (track,) = video_http.get(task_path).json()["tracks"]
+        keys = sorted(track["shapes"], key=lambda s: s["frame"])
+        return track["id"], [
+            {name: value for name, value in key.items() if name != "id"}
+            for key in keys
+            if key["frame"] <= last
+        ]
+
+    def visible(expected):
+        for number, count in enumerate(expected):
+            frame(cvat_frame, number)
+            expect(page.locator("#selection")).to_contain_text(f"Frame {number} of")
+            expect(native.locator(".cvat_canvas_shape:visible")).to_have_count(count)
+
+    # A box drawn once is held by CVAT to the end of the clip until it is tracked.
+    draw_rectangle(cvat_frame, "Grasper", [30, 40, 120, 150])
+    visible([1, 1, 1, 1, 1, 1])
+    frame(cvat_frame, 0)
+    expect(page.locator("#selection")).to_contain_text("Frame 0 of")
+    with patch.object(tracking, "provider", LosingTracker(3)):
+        reply = send_action(
+            page,
+            stack,
+            "Track this tool for 6 frames",
+            "track_selected_video_tool",
+            {"frame_count": 6},
+        )
+        result = wait_job(video_http, reply["job_id"])
+        loss = {"frame": 3, "reason": "absent", "stop": 6, "time": 0.5}
+        assert result["tracking_loss"] == loss
+        expect(page.locator("#status")).to_contain_text(
+            "Tracking lost the target at frame 3. The track ends at frame 2", timeout=10000
+        )
+    expect(page.locator("#messages")).to_contain_text(
+        "Bounding box updated in your draft on frames 0–2."
+    )
+    expect(page.locator("#messages")).to_contain_text(
+        "Tracking lost the target at frame 3 (0.50 s): it is hidden or has left the view."
+    )
+    # The track ends where the target was last seen; nothing is drawn on the frames after.
+    visible([1, 1, 1, 0, 0, 0])
+    identity, before = shapes(3)
+    assert [(key["frame"], key["outside"]) for key in before] == [
+        (0, False),
+        (1, False),
+        (2, False),
+        (3, True),
+    ]
+
+    # The control appears only where the track has ended.
+    frame(cvat_frame, 1)
+    expect(page.locator("#selection")).to_contain_text("Frame 1 of")
+    expect(page.locator("#resume")).to_be_hidden()
+    frame(cvat_frame, 4)
+    expect(page.locator("#selection")).to_contain_text("Frame 4 of")
+    expect(page.locator("#resume")).to_be_visible()
+    expect(page.locator("#resume-track option")).to_have_count(1)
+    expect(page.locator("#resume-track option")).to_contain_text("Grasper")
+    page.locator("#resume-here").click()
+    expect(page.locator("#status")).to_have_text(
+        "Track continued on this frame. Use CVAT Undo to revert."
+    )
+    expect(page.locator("#messages")).to_contain_text("is shown again on frame 4")
+    expect(page.locator("#resume")).to_be_hidden()
+    expect(page.locator("#selection")).to_contain_text("Grasper · track")
+    # Only this frame is revealed.
+    visible([1, 1, 1, 0, 1, 0])
+    assert shapes(3) == (identity, before)
+
+    frame(cvat_frame, 4)
+    expect(page.locator("#selection")).to_contain_text("Frame 4 of")
+    follower = LosingTracker(99)
+    with patch.object(tracking, "provider", follower):
+        reply = send_action(
+            page,
+            stack,
+            "Track this tool for 2 frames",
+            "track_selected_video_tool",
+            {"frame_count": 2},
+        )
+        result = wait_job(video_http, reply["job_id"])
+        assert "tracking_loss" not in result
+        expect(page.locator("#status")).to_contain_text("Annotation added to draft", timeout=10000)
+    # Tracking started at the correction: the frames before it were not tracked again.
+    assert follower.calls == [(4, 2)]
+    visible([1, 1, 1, 0, 1, 1])
+    same, after = shapes()
+    # The same native track, with every frame up to the loss exactly as it was.
+    assert same == identity and after[:4] == before
+    assert [(key["frame"], key["outside"]) for key in after[4:]] == [(4, False), (5, False)]
+    assert after[5]["points"] == pytest.approx([p + 3 for p in after[4]["points"]])
+
+    page.locator("#submit").click()
+    expect(page.locator("#status")).to_contain_text("Tracks submitted", timeout=20000)
+    saved = video_http.get(f"/api/videos/{video['id']}/tracks").json()
+    (track,) = saved["document"]["tracks"]
+    assert saved["base_revision"] == 1 and track["losses"] == [loss]
+    assert [(key["frame"], key["outside"]) for key in track["keyframes"]] == [
+        (0, False),
+        (1, False),
+        (2, False),
+        (3, True),
+        (4, False),
+        (5, False),
+    ]
+    # Review covers the frames with the target, and says why the first range ends.
+    units = video_http.get(f"/api/projects/{project}/review-units").json()
+    assert [(u["scope"]["start"], u["scope"]["stop"]) for u in units] == [(0, 3), (4, 6)]
+    events = video_http.get(
+        f"/api/review-units/{units[0]['id']}/timeline?base_revision={units[0]['revision']}"
+    ).json()["events"]
+    assert [(event["frame"], event["kind"]) for event in events] == [(0, "appears"), (2, "lost")]
+
+    # CVAT returns the absent frame, so the next revision opens with the loss still recorded.
+    page.goto(stack.url + f"/datasets?project={project}")
+    reopened, page = open_editor(page, video_http, video["id"], keep_page=True)
+    assert reopened["editor_id"] != opened["editor_id"]
+    native = page.frame_locator("#editor")
+    expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
+    cvat_frame = page.frames[1]
+    visible([1, 1, 1, 0, 1, 1])
+    page.locator("#submit").click()
+    expect(page.locator("#status")).to_contain_text("Tracks submitted", timeout=20000)
+    again = video_http.get(f"/api/videos/{video['id']}/tracks").json()
+    assert again["base_revision"] == 2 and again["document"] == saved["document"]
+    assert not errors
+    log_step(
+        stack,
+        "tracking loss ends the native track, Continue here extends the same track, "
+        "earlier keyframes unchanged, loss survives the CVAT round trip",
+    )
+
+
+def test_an_applied_proposal_is_undone_in_one_step(
+    video_stack, browser_session, video_http, synthetic_clip
+):
+    stack = video_stack
+    context, errors = browser_session
+    page = context.new_page()
+    login_workspace(page, stack)
+    project = create_project(page, "Undo a proposal", labels=("Grasper", "Scissors"))
+    video = import_video(page, stack, project, synthetic_clip)
+    opened, page = open_editor(page, video_http, video["id"], keep_page=True)
+    native = page.frame_locator("#editor")
+    expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
+    cvat_frame = page.frames[1]
+    editor = video_http.get(f"/api/cvat/editors/{opened['editor_id']}").json()["editor"]
+    task_path = f"/cvat-api/jobs/{editor['job_id']}/annotations"
+    tracking = stack.app.state.services.video_tracking
+    undo, status = page.locator("#undo-proposal"), page.locator("#status")
+
+    def saved():
+        """What CVAT stores: each track's server ID and its keyframes."""
+        page.locator("#save").click()
+        expect(status).to_have_text("CVAT draft saved.")
+        return [
+            (
+                track["id"],
+                track["label_id"],
+                [
+                    {name: value for name, value in key.items() if name != "id"}
+                    for key in sorted(track["shapes"], key=lambda s: s["frame"])
+                ],
+            )
+            for track in sorted(video_http.get(task_path).json()["tracks"], key=lambda t: t["id"])
+        ]
+
+    def visible(expected):
+        for number, count in enumerate(expected):
+            frame(cvat_frame, number)
+            expect(page.locator("#selection")).to_contain_text(f"Frame {number} of")
+            expect(native.locator(".cvat_canvas_shape:visible")).to_have_count(count)
+
+    def track_until_lost():
+        frame(cvat_frame, 0)
+        expect(page.locator("#selection")).to_contain_text("Frame 0 of")
+        with patch.object(tracking, "provider", LosingTracker(3)):
+            reply = send_action(
+                page,
+                stack,
+                "Track this tool for 6 frames",
+                "track_selected_video_tool",
+                {"frame_count": 6},
+            )
+            wait_job(video_http, reply["job_id"])
+            expect(status).to_contain_text("Tracking lost the target at frame 3", timeout=10000)
+        return reply["job_id"]
+
+    draw_rectangle(cvat_frame, "Grasper", [30, 40, 120, 150])
+    expect(undo).to_be_disabled()
+    before = saved()
+    assert len(before) == 1 and len(before[0][2]) == 1
+
+    # The proposal rewrites four keyframes of the drawn track and ends it.
+    track_until_lost()
+    visible([1, 1, 1, 0, 0, 0])
+    expect(undo).to_be_enabled()
+    # Saving the draft is not an edit: the proposal can still be taken back.
+    applied = saved()
+    assert applied[0][0] == before[0][0]
+    assert [(key["frame"], key["outside"]) for key in applied[0][2]][:4] == [
+        (0, False),
+        (1, False),
+        (2, False),
+        (3, True),
+    ]
+    undo.click()
+    expect(status).to_have_text("Proposal undone.")
+    expect(page.locator("#messages")).to_contain_text("Undid the last applied proposal.")
+    expect(undo).to_be_disabled()
+    visible([1, 1, 1, 1, 1, 1])
+    # The same CVAT track, with exactly the keyframes it had.
+    assert saved() == before
+
+    # Nothing is left to undo, in the proposal or in CVAT's own history.
+    send_action(page, stack, "Undo that.")
+    expect(status).to_have_text("There is nothing to undo. The draft was not changed.")
+    visible([1, 1, 1, 1, 1, 1])
+
+    # A proposal is not undone over a newer edit made by hand.
+    track_until_lost()
+    visible([1, 1, 1, 0, 0, 0])
+    draw_rectangle(cvat_frame, "Scissors", [180, 50, 250, 130])
+    undo.click()
+    expect(status).to_contain_text(
+        "The draft changed after the proposal was applied, so the proposal was not undone"
+    )
+    kept = saved()
+    assert len(kept) == 2 and kept[0] == applied[0]
+
+    # Only the proposal that stayed in the draft marks where its tracker lost the target.
+    page.locator("#submit").click()
+    expect(status).to_contain_text("Tracks submitted", timeout=20000)
+    tracks = video_http.get(f"/api/videos/{video['id']}/tracks").json()["document"]["tracks"]
+    assert [[loss["frame"] for loss in track["losses"]] for track in tracks] == [[3], []]
+    assert not errors
+    log_step(
+        stack,
+        "Undo proposal restores the same CVAT track and keyframes in one step, also after "
+        "a save; a second undo and an undo over a newer edit are refused",
+    )
+
+
+PROBE = """
+import socket, struct
+
+def ask(host, port, data):
+    with socket.create_connection((host, port), timeout=5) as connection:
+        connection.sendall(data)
+        return connection.recv(128)
+
+body = struct.pack("!I", 196608) + b"user\\0root\\0database\\0cvat\\0\\0"
+reply = ask("database", 5432, struct.pack("!I", len(body) + 4) + body)
+print(reply[:1].decode(), struct.unpack("!I", reply[5:9])[0])
+print(ask("redis", 6379, b"PING\\r\\n").decode().strip())
+print(ask("cache", 6666, b"PING\\r\\n").decode().strip())
+"""
+
+
+def test_managed_services_take_only_this_installations_passwords(video_stack):
+    import json
+    import stat
+
+    editors = video_stack.app.state.services.video_editors
+    # Starts the stack when this test runs on its own.
+    editors.configured()
+    manager = editors.manager
+    path = manager.root / "credentials.env"
+    details = path.stat()
+    assert stat.S_IMODE(details.st_mode) == 0o600 and details.st_uid == os.geteuid()
+    values = dict(line.split("=", 1) for line in path.read_text().splitlines())
+    assert len(values) == 3 and len(set(values.values())) == 3
+
+    def docker(*args, input=None):
+        return subprocess.run(
+            ["docker", *args], input=input, capture_output=True, text=True, timeout=120
+        )
+
+    names = docker(
+        "ps",
+        "--filter",
+        f"label=com.docker.compose.project={manager.project}",
+        "--format",
+        "{{.Names}}",
+    ).stdout.split()
+    assert len(names) == 8
+    shown = [subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout]
+    server = None
+    for name in names:
+        container = json.loads(docker("inspect", name).stdout)[0]
+        service = container["Config"]["Labels"]["com.docker.compose.service"]
+        server = name if service == "server" else server
+        # Only the API is published, and only to this machine.
+        bindings = [
+            binding
+            for port in (container["NetworkSettings"]["Ports"] or {}).values()
+            for binding in port or []
+        ]
+        assert all(binding["HostIp"] == "127.0.0.1" for binding in bindings), service
+        assert bool(bindings) == (service == "server"), service
+        shown.append(json.dumps([container["Path"], container["Args"]]))
+        logs = docker("logs", name)
+        shown += [logs.stdout, logs.stderr, docker("top", name, "-eo", "args").stdout]
+    # No process list and no service log holds a password.
+    assert not any(value in text for value in values.values() for text in shown)
+
+    # A caller inside the stack's own network is still asked for the password.
+    answers = docker("exec", "-i", server, "python", "-", input=PROBE)
+    assert answers.stdout.splitlines() == [
+        # PostgreSQL asks for SCRAM; 0 here would mean it let the caller in.
+        "R 10",
+        "-NOAUTH Authentication required.",
+        "-NOAUTH Authentication required.",
+    ], answers.stderr[-500:]
+    assert manager.health() == []
+    log_step(
+        video_stack,
+        "managed CVAT database, queue and cache refuse callers without the generated "
+        "passwords; none shows in a process list or a log; only the API is published, "
+        "on loopback",
+    )
+
+
+def test_cvat_keeps_its_own_controls_beside_the_panel_or_without_it(
+    video_stack, browser_session, video_http, synthetic_clip
+):
+    """CVAT's page does not shrink below about 1205 px: the panel gives way or is put away."""
+    stack = video_stack
+    context, _ = browser_session
+    page = context.new_page()
+    login_workspace(page, stack)
+    project = create_project(page, "Editor layout", labels=("Grasper", "Scissors"))
+    video = import_video(page, stack, project, synthetic_clip)
+    _, page = open_editor(page, video_http, video["id"], keep_page=True)
+    native = page.frame_locator("#editor")
+    panel = page.get_by_role("complementary", name="MONAI Label Assistant")
+    # The control furthest to the right in CVAT: it folds CVAT's own objects sidebar.
+    furthest = native.locator(".cvat-objects-sidebar-sider")
+
+    def loaded():
+        expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
+        expect(native.locator(".cvat-spinner")).to_have_count(0)
+
+    def overflows(expected):
+        """Whether CVAT's page reaches past its frame, given a moment to be laid out again."""
+        # Read from here: CVAT's content policy refuses the evaluation wait_for_function repeats.
+        script = "(e => e.scrollWidth > e.clientWidth)(document.scrollingElement)"
+        deadline = time.monotonic() + 10
+        while (found := page.frames[1].evaluate(script)) != expected:
+            if time.monotonic() > deadline:
+                break
+            page.wait_for_timeout(100)
+        return found
+
+    def beside():
+        """The frame ends where the panel begins: neither lies over the other."""
+        frame_box, panel_box = page.locator("#editor").bounding_box(), panel.bounding_box()
+        return frame_box["x"] + frame_box["width"] <= panel_box["x"]
+
+    loaded()
+    # A 1920 px screen at 125 % scaling: both fit, the panel a little narrower.
+    page.set_viewport_size({"width": 1536, "height": 864})
+    assert not overflows(False)
+    expect(furthest).to_be_in_viewport(ratio=1)
+    expect(panel).to_be_visible()
+    assert beside() and panel.bounding_box()["width"] >= 320
+
+    # A laptop screen cannot hold both. CVAT's page is then wider than its frame,
+    # which scrolls sideways to the rest.
+    page.set_viewport_size({"width": 1366, "height": 768})
+    assert overflows(True) and beside()
+    page.frames[1].evaluate("scrollTo(document.scrollingElement.scrollWidth, 0)")
+    expect(furthest).to_be_in_viewport(ratio=1)
+    page.frames[1].evaluate("scrollTo(0, 0)")
+    # Putting the panel away with the keyboard gives CVAT the whole width.
+    page.get_by_role("button", name="Hide panel").focus()
+    page.keyboard.press("Enter")
+    shown = page.get_by_role("button", name="Show panel")
+    expect(shown).to_be_focused()
+    expect(shown).to_have_attribute("aria-expanded", "false")
+    expect(panel).to_be_hidden()
+    for width, height in ((1440, 900), (1366, 768), (1280, 720)):
+        page.set_viewport_size({"width": width, "height": height})
+        assert not overflows(False)
+        expect(furthest).to_be_in_viewport(ratio=1)
+        assert page.locator("#editor").bounding_box()["width"] == width
+
+    # The choice lasts for the session, and the panel comes back with every control.
+    page.reload()
+    loaded()
+    expect(panel).to_be_hidden()
+    assert not overflows(False)
+    page.get_by_role("button", name="Show panel").focus()
+    page.keyboard.press("Enter")
+    expect(page.get_by_role("button", name="Hide panel")).to_have_attribute("aria-expanded", "true")
+    expect(panel).to_be_visible()
+    assert beside()
+    for name in ("Undo proposal", "Save draft", "Submit for review", "▶ Update frame"):
+        expect(panel.get_by_role("button", name=name, exact=True)).to_be_visible()
+    expect(panel.get_by_label("Annotation model")).to_be_visible()
+    panel.get_by_label("Update options").click()
+    expect(panel.get_by_role("button", name="Track range")).to_be_visible()
+    log_step(
+        stack,
+        "CVAT keeps every control at 1536 px beside the panel and at 1440, 1366 and "
+        "1280 px with the panel put away by keyboard; the choice survives a reload",
+    )

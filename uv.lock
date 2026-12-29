@@ -2380,6 +2380,7 @@ dependencies = [
     { name = "monailabel-providers" },
     { name = "nnunetv2" },
     { name = "platformdirs" },
+    { name = "scipy" },
     { name = "torch" },
 ]
 
@@ -2392,6 +2393,7 @@ requires-dist = [
     { name = "monailabel-providers", editable = "packages/providers" },
     { name = "nnunetv2", specifier = "==2.6.4" },
     { name = "platformdirs", specifier = ">=4" },
+    { name = "scipy", specifier = ">=1.13,<2" },
     { name = "torch", specifier = ">=2.13,<2.14" },
 ]
 
@@ -2495,6 +2497,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "filelock" },
+    { name = "imagecodecs" },
     { name = "monailabel-core" },
     { name = "monailabel-dicom" },
     { name = "monailabel-monai" },
@@ -2516,6 +2519,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.1" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "filelock", specifier = ">=4.3,<5" },
+    { name = "imagecodecs", specifier = ">=2026.8.16" },
     { name = "monailabel-core", editable = "packages/core" },
     { name = "monailabel-dicom", editable = "packages/dicom" },
     { name = "monailabel-monai", editable = "packages/monai" },

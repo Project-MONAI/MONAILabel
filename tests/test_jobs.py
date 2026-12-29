@@ -15,8 +15,8 @@ import time
 import pytest
 
 from monailabel.core.errors import Conflict
-from monailabel.core.models import Job, JobStatus, ModelRecord
-from monailabel.server.jobs import Jobs, Outcome
+from monailabel.core.models import Job, JobStatus, ModelRecord, User
+from monailabel.server.jobs import Jobs, Outcome, label_run
 from monailabel.server.storage import Store
 
 
@@ -73,6 +73,9 @@ def test_restart_marks_interrupted_and_keeps_finished_jobs(tmp_path, kind):
     jobs.close()
     assert store.get(Job, running.id).status == JobStatus.INTERRUPTED
     assert store.get(Job, complete.id).status == JobStatus.SUCCEEDED
+    # The restart is when the interrupted job ended. One that had ended keeps what it had.
+    assert store.get(Job, running.id).finished_at is not None
+    assert store.get(Job, complete.id).finished_at is None
     title = "Training" if kind == "train" else "Evaluation"
     assert jobs.logs(running.id).entries[-1].message == f"{title} interrupted by server restart."
 
@@ -144,3 +147,37 @@ def test_log_tail_full_download_cursor_and_cancellation(tmp_path, monkeypatch):
         assert jobs.logs(job.id, page.next_cursor).entries[0].message == "Training cancelled."
     finally:
         jobs.close()
+
+
+def test_a_job_keeps_who_started_it_and_when_it_ended(tmp_path):
+    store = Store(tmp_path / "db.sqlite")
+    asked = User(username="ana")
+    with store.transaction() as session:
+        session.insert(asked)
+    jobs = Jobs(store)
+    held = threading.Event()
+
+    def work(context):
+        held.wait(5)
+        return Outcome({})
+
+    # The request names the account, or the caller does; a job without either has none.
+    named = jobs.submit("select", "p", {"user_id": asked.id}, work)
+    given = jobs.submit("select", "p", {}, work, user_id=asked.id)
+    unknown = jobs.submit("select", "p", {"user_id": "gone"}, work)
+    with label_run(3):
+        own = jobs.submit("train", "p", {}, work)
+    assert [job.started_by for job in (named, given, unknown, own)] == ["ana", "ana", None, None]
+    assert [job.label_run for job in (named, own)] == [None, 3]
+    assert named.finished_at is None
+    held.set()
+    done = wait(store, named.id)
+    assert done.status == JobStatus.SUCCEEDED and done.finished_at >= done.created_at
+    # A failed and a cancelled job say when they ended too.
+    failed = jobs.submit("select", "p", {}, lambda context: 1 / 0)
+    assert wait(store, failed.id).finished_at is not None
+    held.clear()
+    waiting = jobs.submit("select", "p", {}, work)
+    assert jobs.cancel(waiting.id).finished_at is not None
+    held.set()
+    jobs.close()

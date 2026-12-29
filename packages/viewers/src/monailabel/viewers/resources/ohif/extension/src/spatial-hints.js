@@ -21,6 +21,20 @@ import {
 } from "@cornerstonejs/tools";
 import { eventTarget } from "@cornerstonejs/core";
 import { mat4, vec3 } from "gl-matrix";
+import {
+  STROKE_TOOL,
+  STROKES,
+  drawingOrder,
+  strokeConfiguration,
+  strokeLimit,
+  strokeObject,
+} from "./stroke-hints";
+
+const HINT_TOOLS = ["RectangleROI", "Probe", STROKE_TOOL];
+
+// A model replays hints one by one, so each keeps the place it was drawn in.
+let sequence = 0;
+const placeOf = (item) => (item.data.monailabelOrder ??= ++sequence);
 
 function viewportFor(services) {
   return services.cornerstoneViewportService.getCornerstoneViewport(
@@ -44,7 +58,7 @@ export function navigateHints(services) {
     viewport.renderingEngineId,
   );
   const active = group?.getActivePrimaryMouseButtonTool();
-  if (["Probe", "RectangleROI"].includes(active)) group.setToolPassive(active);
+  if (HINT_TOOLS.includes(active)) group.setToolPassive(active);
   if (group?.hasTool("WindowLevel"))
     group.setToolActive("WindowLevel", {
       bindings: [{ mouseButton: Enums.MouseBindings.Primary }],
@@ -54,7 +68,7 @@ export function navigateHints(services) {
 export function showHintTarget(services, asset, target = null) {
   const viewport = viewportFor(services);
   if (!viewport || !asset) return;
-  for (const tool of ["RectangleROI", "Probe"]) {
+  for (const tool of HINT_TOOLS) {
     for (const item of annotation.state.getAnnotations(
       tool,
       viewport.element,
@@ -70,7 +84,18 @@ export function showHintTarget(services, asset, target = null) {
   viewport.render();
 }
 
-export function drawHint(services, tool, asset, positive = true, target = "") {
+/**
+ * Let the next drawn annotations of `tool` be hints of `target`. `stroke` is
+ * the interaction mode of a scribble or lasso, drawn with the freehand tool.
+ */
+export function drawHint(
+  services,
+  tool,
+  asset,
+  positive = true,
+  target = "",
+  stroke = null,
+) {
   const viewport = viewportFor(services);
   if (!viewport) throw new Error("Select the source viewport first.");
   const group = ToolGroupManager.getToolGroupForViewport(
@@ -89,24 +114,56 @@ export function drawHint(services, tool, asset, positive = true, target = "") {
     if (item.data.monailabelAsset) return; // Assistant-created hints already carry their own polarity.
     item.data.monailabelAsset = asset.id;
     item.data.monailabelTarget = target;
-    item.data.label =
-      tool === "Probe" ? (positive ? "positive" : "negative") : "box";
-    const color =
-      tool === "Probe" ? (positive ? "#4de666" : "#ff4d4d") : "#ffc757";
+    placeOf(item);
+    item.data.label = stroke
+      ? stroke.replace("_", " ")
+      : tool === "Probe"
+        ? positive
+          ? "positive"
+          : "negative"
+        : "box";
+    if (stroke) {
+      item.data.monailabelKind = STROKES[stroke].kind;
+      item.data.monailabelPositive = STROKES[stroke].positive;
+    }
+    const color = stroke
+      ? STROKES[stroke].color
+      : tool === "Probe"
+        ? positive
+          ? "#4de666"
+          : "#ff4d4d"
+        : "#ffc757";
     annotation.config.style.setAnnotationStyles(item.annotationUID, {
       color,
       colorHighlighted: color,
       colorSelected: color,
       textBoxVisibility: false,
+      // A prompt line must not be taken for the outline of a mask.
+      ...(stroke && {
+        lineWidth: "3",
+        lineDash: STROKES[stroke].kind === "lasso" ? "6,4" : "",
+      }),
     });
   };
   eventTarget.addEventListener(Enums.Events.ANNOTATION_ADDED, created);
-  placements.set(services, () =>
-    eventTarget.removeEventListener(Enums.Events.ANNOTATION_ADDED, created),
-  );
   const active = group.getActivePrimaryMouseButtonTool();
   if (active) group.setToolPassive(active);
   if (!group.hasTool(tool)) group.addTool(tool);
+  // The freehand tool is OHIF's own: it gets its settings back afterwards.
+  let restore = () => {};
+  if (stroke) {
+    const now = group.getToolInstance(tool).configuration;
+    const settings = strokeConfiguration(stroke);
+    const earlier = Object.fromEntries(
+      Object.keys(settings).map((name) => [name, now[name]]),
+    );
+    group.setToolConfiguration(tool, settings);
+    restore = () => group.setToolConfiguration(tool, earlier);
+  }
+  placements.set(services, () => {
+    eventTarget.removeEventListener(Enums.Events.ANNOTATION_ADDED, created);
+    restore();
+  });
   group.setToolActive(tool, {
     bindings: [{ mouseButton: Enums.MouseBindings.Primary }],
   });
@@ -120,7 +177,33 @@ export function spatialObjects(services, asset) {
   const inverse = mat4.invert(mat4.create(), matrix);
   if (!inverse) throw new Error("Invalid source affine.");
   const selected = new Set(annotation.selection.getAnnotationsSelected());
-  return ["RectangleROI", "Probe"]
+  const toSource = (point) =>
+    Array.from(vec3.transformMat4(vec3.create(), point, inverse));
+  // Only strokes drawn as prompts count: a freehand measurement is not one.
+  const drawn = (
+    annotation.state.getAnnotations(STROKE_TOOL, viewport.element) || []
+  ).filter(
+    (item) =>
+      item.data.monailabelAsset === asset.id &&
+      item.data.monailabelKind &&
+      item.data.contour?.polyline?.length,
+  );
+  const strokes = drawn.map((item) => ({
+    order: placeOf(item),
+    hint: strokeObject(
+      {
+        id: item.annotationUID,
+        target: item.data.monailabelTarget || "",
+        kind: item.data.monailabelKind,
+        positive: item.data.monailabelPositive !== false,
+        closed: Boolean(item.data.contour.closed),
+        selected: selected.has(item.annotationUID),
+      },
+      item.data.contour.polyline.map(toSource),
+      strokeLimit(drawn.length),
+    ),
+  }));
+  const hints = ["RectangleROI", "Probe"]
     .flatMap((tool) =>
       (annotation.state.getAnnotations(tool, viewport.element) || [])
         .filter(
@@ -140,20 +223,24 @@ export function spatialObjects(services, asset) {
           );
           const box = tool === "RectangleROI";
           return {
-            id: item.annotationUID,
-            target: item.data.monailabelTarget || "",
-            kind: box ? "box" : "point",
-            coordinates: box
-              ? [Math.min, Math.max].map((fn) =>
-                  [0, 1, 2].map((axis) => fn(...points.map((p) => p[axis]))),
-                )
-              : [points[0]],
-            positive: box || !/^(negative|-)/i.test(item.data.label || ""),
-            selected: selected.has(item.annotationUID),
+            order: placeOf(item),
+            hint: {
+              id: item.annotationUID,
+              target: item.data.monailabelTarget || "",
+              kind: box ? "box" : "point",
+              coordinates: box
+                ? [Math.min, Math.max].map((fn) =>
+                    [0, 1, 2].map((axis) => fn(...points.map((p) => p[axis]))),
+                  )
+                : [points[0]],
+              positive: box || !/^(negative|-)/i.test(item.data.label || ""),
+              selected: selected.has(item.annotationUID),
+            },
           };
         }),
     )
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .concat(strokes);
+  return drawingOrder(hints);
 }
 
 function sourceMatrix(asset) {
@@ -178,6 +265,8 @@ export function checkSpatial(services, asset, expected, scope, currentScope) {
 }
 
 function writeSpatial(services, asset, item, scope) {
+  // Strokes are drawn by hand only; an edit never creates or moves one.
+  if (!["point", "box"].includes(item.kind)) return;
   const viewport = viewportFor(services);
   const group = ToolGroupManager.getToolGroupForViewport(
     viewport.id,
@@ -241,6 +330,7 @@ function writeSpatial(services, asset, item, scope) {
       : "box ") + item.target;
   native.data.monailabelAsset = asset.id;
   native.data.monailabelTarget = item.target;
+  placeOf(native);
   native.invalidated = true;
   if (fresh) annotation.state.addAnnotation(native, viewport.element);
   const color =

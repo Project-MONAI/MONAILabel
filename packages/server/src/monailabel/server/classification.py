@@ -19,8 +19,10 @@ from monailabel.core.models import (
     Job,
     Project,
 )
+from monailabel.core.text import counted
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.models import Models
+from monailabel.server.slides import CELL_TYPES, require_bounded
 from monailabel.server.storage import Artifacts, Store
 
 
@@ -32,6 +34,7 @@ class Classifications:
         asset = self.store.get(Asset, asset_id)
         if asset.kind != "image2d":
             raise DomainError("Object classification currently requires a 2D image in QuPath.")
+        require_bounded(asset, CELL_TYPES)
         if asset.revision != request.base_revision:
             raise Conflict("Annotation revision changed. Reload before classification.")
         project = self.store.get(Project, asset.project_id)
@@ -72,7 +75,7 @@ class Classifications:
         ]
 
         def work(context: JobContext) -> Outcome:
-            context.progress(0, f"Classifying {len(local)} objects · {model.name}")
+            context.progress(0, f"Classifying {counted(len(local), 'object')} · {model.name}")
             image = self.artifacts.array(asset.image_key)[y:bottom, x:right]
             results = self.models.classifiers[model.provider].classify(
                 image, local, request.categories, request.prompt, model

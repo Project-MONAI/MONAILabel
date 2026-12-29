@@ -76,6 +76,72 @@ def test_worker_replays_hints_in_source_axes(tmp_path, monkeypatch):
     assert (tmp_path / "progress").read_text() == "1.0"
 
 
+def test_refinement_replays_each_mark_alone_with_its_own_prediction(tmp_path, monkeypatch):
+    calls = []
+    shape = (6, 8, 5)
+    seed, hints = np.zeros((2, *shape), dtype=np.uint8)
+    seed[0, 0, 0] = 1
+    hints[1, 1:4, 2] = hints[4, 5:7, 2] = 1  # two include scribbles that do not touch
+    hints[2:4, 5:7, 4] = 3  # an include lasso
+    hints[5, 0:2, 1] = 2  # an exclude scribble
+    hints[0, 6, 0] = hints[1, 7, 1] = 4  # one exclude lasso whose cells meet at a corner
+    np.save(tmp_path / "input.npy", np.stack([seed, hints]))
+    request = {"box": [[0, 0, 2], [5, 7, 2]], "points": [[2, 3, 2]], "negatives": [[4, 6, 2]]}
+    (tmp_path / "pending.json").write_text(json.dumps(request))
+    result = np.zeros(shape, dtype=np.uint8)
+
+    def cells(values):
+        return {tuple(map(int, cell)) for cell in np.argwhere(values)}
+
+    class Session:
+        # Only the starting mask is added without a prediction: the others take no such choice.
+        def add_initial_seg_interaction(self, initial, run_prediction):
+            calls.append(("seed", cells(initial), run_prediction))
+
+        def add_bbox_interaction(self, bounds, include_interaction):
+            calls.append(("box", bounds, include_interaction))
+
+        def add_point_interaction(self, coordinates, include_interaction):
+            calls.append(("point", coordinates, include_interaction))
+
+        def add_scribble_interaction(self, pixels, include_interaction):
+            calls.append(("scribble", cells(pixels), include_interaction))
+            result[pixels] = include_interaction
+
+        def add_lasso_interaction(self, pixels, include_interaction):
+            calls.append(("lasso", cells(pixels), include_interaction))
+            result[pixels] = include_interaction
+
+    class Waiting(Exception):
+        pass
+
+    def wait(seconds):
+        raise Waiting
+
+    monkeypatch.setitem(
+        sys.modules,
+        "nnInteractive.inference.inference_session",
+        SimpleNamespace(nnInteractiveInferenceSession=Session),
+    )
+    worker = runpy.run_path(str(Path(runtime.__file__).with_name("worker.py")))
+    monkeypatch.setattr(worker["time"], "sleep", wait)
+    with pytest.raises(Waiting):
+        worker["refine"](tmp_path, Session(), result)
+    assert calls == [
+        ("seed", {(0, 0, 0)}, False),
+        ("box", [[0, 6], [0, 8], [2, 3]], True),
+        ("point", (2, 3, 2), True),
+        ("scribble", {(1, 1, 2), (1, 2, 2), (1, 3, 2)}, True),
+        ("scribble", {(4, 5, 2), (4, 6, 2)}, True),
+        ("lasso", {(2, 5, 4), (2, 6, 4), (3, 5, 4), (3, 6, 4)}, True),
+        ("point", (4, 6, 2), False),
+        ("scribble", {(5, 0, 1), (5, 1, 1)}, False),
+        ("lasso", {(0, 6, 0), (1, 7, 1)}, False),
+    ]
+    assert not (tmp_path / "pending.json").exists()
+    np.testing.assert_array_equal(np.load(tmp_path / "mask.npy"), result)
+
+
 @pytest.mark.parametrize("full", [True, False])
 def test_result_uses_project_label_and_requested_scope(monkeypatch, tmp_path, full):
     image = np.arange(5 * 7 * 9, dtype=np.float32).reshape(5, 7, 9, 1) - 200

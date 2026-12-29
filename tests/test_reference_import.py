@@ -10,6 +10,7 @@
 # limitations under the License.
 
 import numpy as np
+from volume_fixture import reference_mask
 
 from monailabel.server.data import nifti_bytes
 
@@ -17,7 +18,7 @@ from monailabel.server.data import nifti_bytes
 def test_mask_import_geometry_and_review_boundary(client, http, seeded):
     setup, assets = seeded
     asset = assets[0]
-    mask = np.asarray(client.get(f"/api/assets/{asset['id']}/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(asset["id"]), dtype=np.uint8)
     path = f"/api/assets/{asset['id']}/mask-import"
     wrong = np.asarray(asset["affine"])
     wrong[0, 3] += 5

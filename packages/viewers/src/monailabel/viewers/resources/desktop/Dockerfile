@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        libqt5designer5; fi \
     && rm -rf /var/lib/apt/lists/*
 COPY entrypoint.py /opt/desktop.py
+COPY api_forward.py /opt/api_forward.py
 COPY rc.xml /etc/monailabel-openbox.xml
 ENV HOME=/session DISPLAY=:1 LIBGL_ALWAYS_SOFTWARE=1 \
     MONAILABEL_VIEWER_SESSION=/session/launch.json \

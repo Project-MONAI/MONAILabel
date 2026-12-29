@@ -19,7 +19,8 @@ from urllib.parse import urljoin
 
 import pytest
 
-pytestmark = pytest.mark.video_e2e
+# These track with the real SAM 2.1 weights, on the product's own device rule.
+pytestmark = [pytest.mark.video_e2e, pytest.mark.usefixtures("device_rule")]
 
 
 def expect(locator):

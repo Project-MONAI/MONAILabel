@@ -47,7 +47,7 @@ class LabelImportRequest(Contract):
             raise ValueError("Refresh the evaluation set before importing.")
         if any(k < 1 or k > 65535 or not v.strip() or len(v) > 80 for k, v in self.labels.items()):
             raise ValueError(
-                "Use foreground label values 1–65535 and structure names up to 80 characters."
+                "Use foreground label values 1–65535 and label names up to 80 characters."
             )
         return self
 

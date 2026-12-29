@@ -56,6 +56,18 @@ def filename(name: str) -> str:
     )
 
 
+# Written only into an export that holds cell types, so every other export stays as it was.
+CELL_TYPES = (
+    "A cell type names the object that holds the pixel at column x, row y of the image: "
+    "the pixels of label_id that touch it along an edge."
+)
+
+
+def stated(annotation: Annotation | TrackAnnotation | UnitAnnotation) -> set[str]:
+    """The optional fields a revision is exported with; one without cell types has none."""
+    return {"cell_types"} if getattr(annotation, "cell_types", None) else set()
+
+
 class DatasetExports:
     def __init__(self, store: Store, artifacts: Artifacts, jobs: Jobs):
         self.store, self.artifacts, self.jobs = store, artifacts, jobs
@@ -138,7 +150,12 @@ class DatasetExports:
                 "masks": "Class IDs; 0 is background. Missing masks mean no saved annotation.",
                 "volumes": "NIfTI masks use the source grid; affine maps IJK to RAS.",
                 "images": "PNG masks use rows, columns in the source image pixel grid.",
-                "video": "Track JSON uses zero-based frames and source pixel coordinates.",
+                "regions": "A review-unit mask with mask_extent 'region' holds only its region: "
+                "its first pixel is the region's x, y in the full-resolution grid of the "
+                "whole slide. Other masks have the size of the image.",
+                "video": "Track JSON uses zero-based frames and source pixel coordinates. "
+                "A mask keyframe's rle holds run lengths, row by row over its left, top, "
+                "width, height rectangle, starting with pixels outside the mask.",
                 "coverage": "Coverage is limited to covered_labels and specified regions/ranges.",
                 "versions": "Saved submissions at export start; excludes drafts and proposals.",
             },
@@ -160,7 +177,7 @@ class DatasetExports:
                     folder = f"samples/{asset.id}"
                     metadata = asset.model_dump(
                         mode="json",
-                        exclude={"image_key", "source_key", "fixture_key", "metadata_key"},
+                        exclude={"image_key", "source_key", "metadata_key"},
                     )
                     metadata["annotations"] = []
                     if asset.source_key:
@@ -200,7 +217,8 @@ class DatasetExports:
                         )
                         version = annotation.model_dump(
                             mode="json",
-                            exclude={"mask_key", "tracks_key", "project_id", "asset_id"},
+                            exclude={"mask_key", "tracks_key", "project_id", "asset_id"}
+                            | ({"cell_types"} - stated(annotation)),
                         )
                         version["review"] = self.review(snapshot, annotation.id)
                         if isinstance(annotation, TrackAnnotation):
@@ -234,6 +252,11 @@ class DatasetExports:
                         version["file"] = name
                         metadata["annotations"].append(version)
                     metadata["review_units"] = self.units(snapshot, asset, mode)
+                    if any(
+                        "cell_types" in entry
+                        for entry in (*metadata["annotations"], *metadata["review_units"])
+                    ):
+                        manifest["conventions"]["cell_types"] = CELL_TYPES
                     unit_records = {u.id: u for u in snapshot["unit_annotations"]}
                     for reference in metadata["review_units"]:
                         unit = unit_records[reference["id"]]
@@ -246,6 +269,9 @@ class DatasetExports:
                                 unit_path, format="PNG"
                             )
                             suffix = ".png"
+                            # A whole slide has no mask of the image for a region to be part of.
+                            slide = isinstance(asset, Asset) and asset.slide is not None
+                            reference["mask_extent"] = "region" if slide else "image"
                         reference["file"] = (
                             f"{folder}/review-units/{unit.unit_id}/revision-{unit.revision:06d}{suffix}"
                         )
@@ -306,7 +332,11 @@ class DatasetExports:
         return [
             {
                 **u.model_dump(
-                    mode="json", exclude={"image_key", "mask_key", "project_id", "asset_id"}
+                    mode="json",
+                    # A revision that corrects none is written as it always was.
+                    exclude={"image_key", "mask_key", "project_id", "asset_id"}
+                    | ({"corrects"} if u.corrects is None else set())
+                    | ({"cell_types"} - stated(u)),
                 ),
                 "name": units[u.unit_id].name,
                 "review": self.review(snapshot, u.id),

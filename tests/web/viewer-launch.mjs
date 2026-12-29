@@ -17,6 +17,7 @@ import {
   closePendingViewer,
   openPreparedViewer,
   desktopTarget,
+  viewerMode,
 } from "../../packages/server/src/monailabel/server/static/viewer-launch.js";
 
 globalThis.location = { origin: "http://workspace.test" };
@@ -96,4 +97,24 @@ test("prepared OHIF and CVAT viewers navigate an open reserved tab", () => {
     true,
   );
   assert.equal(navigated.length, 2);
+});
+
+test("the viewer mode follows the project role, not the page", () => {
+  // Reviews asks for review mode; the server allows it only with review access.
+  assert.equal(viewerMode(["annotator"], "review", true), "annotation");
+  assert.equal(viewerMode(["reviewer"], "review", true), "review");
+  assert.equal(viewerMode(["manager"], "review", true), "review");
+  assert.equal(viewerMode(["annotator", "reviewer"], "review", true), "review");
+  // Datasets and My Work ask for annotation mode; saving it needs annotation access.
+  assert.equal(viewerMode(["manager"], "annotation", false), "annotation");
+  assert.equal(viewerMode(["annotator"], "annotation", false), "annotation");
+  assert.equal(
+    viewerMode(["annotator", "reviewer"], undefined, true),
+    "annotation",
+  );
+  // A reviewer alone can only inspect a submitted annotation.
+  assert.equal(viewerMode(["reviewer"], "annotation", true), "review");
+  assert.equal(viewerMode(["reviewer"], "annotation", false), null);
+  assert.equal(viewerMode([], "review", true), null);
+  assert.equal(viewerMode(undefined, "annotation", true), null);
 });

@@ -61,19 +61,69 @@ def main():
             "static/work.js",
             "static/annotation-work.js",
             "static/corrections.js",
+            "static/mask-check.js",
+            "static/label-agent.js",
+            "static/agent-page.js",
             "static/viewer-launch.js",
             "static/readiness.js",
+            "static/accounts.js",
+            "static/workers.js",
+            "static/desktop-sessions.js",
+            "static/cvat-shortcuts.js",
+            "static/cvat-frame-keys.js",
+            "static/cvat-startup.js",
+            "static/cvat-next.js",
+            "static/cvat-review-aids.js",
+            "static/cvat-overlay.js",
+            "static/cvat-masks.js",
+            "static/api-docs.html",
+            "static/api-docs.js",
+            "static/api-redoc.html",
+            "static/vendor/swagger-ui-5.36.0/swagger-ui-bundle.js",
+            "static/vendor/swagger-ui-5.36.0/swagger-ui.css",
+            "static/vendor/redoc-2.5.4/redoc.standalone.js",
             "resources/assistant/AGENTS.md",
         ],
         "monailabel.viewers": [
             "resources/slicer_bridge.py",
             "resources/volume_drafts.py",
+            "resources/panel_shortcuts.py",
+            "resources/stroke_hints.py",
+            "resources/next_sample.py",
+            "resources/review_aids.py",
+            "resources/review_answers.py",
+            "resources/correction_time.py",
             "resources/qupath/DraftGuard.groovy",
+            "resources/qupath/NativeSave.groovy",
+            "resources/qupath/SlideServer.groovy",
+            "resources/qupath/SlideRegions.groovy",
+            "resources/qupath/RegionCorrections.groovy",
+            "resources/qupath/AreaAnnotation.groovy",
+            "resources/qupath/CellTypes.groovy",
+            "resources/qupath/CorrectionTime.groovy",
+            "resources/qupath/PanelShortcuts.groovy",
+            "resources/qupath/PanelLayout.groovy",
+            "resources/qupath/FittedView.groovy",
+            "resources/qupath/NextSample.groovy",
+            "resources/qupath/SampleProject.groovy",
+            "resources/qupath/ReviewAids.groovy",
+            "resources/qupath/ReviewOverlay.groovy",
             "resources/ohif/extension/src/drafts.js",
             "resources/qupath/Backend.groovy",
+            "resources/qupath/ReviewDecisions.groovy",
+            "resources/ohif/extension/src/review-decisions.js",
             "resources/ohif/extension/src/speech.js",
+            "resources/ohif/extension/src/shortcuts.js",
+            "resources/ohif/extension/src/next-sample.js",
+            "resources/ohif/extension/src/stroke-hints.js",
+            "resources/ohif/extension/src/review-aids.js",
+            "resources/ohif/extension/src/review-overlays.js",
+            "resources/ohif/extension/src/ReviewAids.tsx",
+            "resources/ohif/extension/src/segment-statistics.js",
+            "resources/ohif/extension/src/correction-time.js",
             "resources/cvat/compose.yaml",
             "resources/desktop/Dockerfile",
+            "resources/desktop/api_forward.py",
         ],
         "sam2": ["configs/sam2.1_hiera_t512.yaml", "upstream.json"],
         "monailabel.nninteractive": ["worker.py", "worker.py.lock"],
@@ -102,6 +152,12 @@ def main():
         del network
         gc.collect()
 
+    service(expected)
+    print(f"MONAI Label {expected}: installed resources, SAM runtimes, API and persistence passed")
+
+
+def service(expected: str) -> None:
+    """Create accounts, a project and members, then reopen them from a new service."""
     from fastapi.testclient import TestClient
 
     from monailabel.server.app import create_app
@@ -110,6 +166,8 @@ def main():
         def complete(self, *args, **kwargs):
             raise AssertionError("Installation checks must not invoke a model")
 
+    # The first administrator is created from the server's own machine.
+    local = ("127.0.0.1", 50000)
     with tempfile.TemporaryDirectory(prefix="monailabel-installed-") as directory:
         root = Path(directory)
         os.environ["MONAILABEL_PRELOAD_MODELS"] = "0"
@@ -117,7 +175,7 @@ def main():
         os.environ["MONAILABEL_TOOLS_DIR"] = str(root / "tools")
         os.environ["MONAILABEL_ALLOWED_HOSTS"] = "testserver,127.0.0.1"
         password = secrets.token_urlsafe(24)
-        with TestClient(create_app(root, chat_provider=NoChat())) as http:
+        with TestClient(create_app(root, chat_provider=NoChat()), client=local) as http:
             assert http.get("/").status_code == 200
             assert http.get("/static/app.js").status_code == 200
             assert http.get("/static/speech.js").status_code == 200
@@ -155,7 +213,7 @@ def main():
                 )
                 assert member.status_code == 200, member.text
         # A new process/service can reopen the same persisted accounts and roles.
-        with TestClient(create_app(root, chat_provider=NoChat())) as http:
+        with TestClient(create_app(root, chat_provider=NoChat()), client=local) as http:
             for role in ("reviewer", "annotator"):
                 assert (
                     http.post(
@@ -174,7 +232,6 @@ def main():
                     ).status_code
                     == 403
                 )
-    print(f"MONAI Label {expected}: installed resources, SAM runtimes, API and persistence passed")
 
 
 if __name__ == "__main__":

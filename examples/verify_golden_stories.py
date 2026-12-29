@@ -94,7 +94,12 @@ def run_story(name, coordinator="fixture"):
     provider = (
         FixtureCoordinator()
         if coordinator == "fixture"
-        else CoordinatorRuntime(CoordinatorConfig.from_env(variant=coordinator))
+        # Named local variants only: environment settings must not select a hosted model.
+        else CoordinatorRuntime(
+            CoordinatorConfig.from_env(
+                provider="local", variant=coordinator, model=None, base_url=None, key_env=None
+            )
+        )
     )
     if isinstance(provider, CoordinatorRuntime):
         # Runs synchronously in this standalone verifier, reusing a healthy runtime.
@@ -103,7 +108,11 @@ def run_story(name, coordinator="fixture"):
             raise RuntimeError(provider.detail)
     with (
         tempfile.TemporaryDirectory(prefix=f"monailabel-golden-{name}-") as directory,
-        TestClient(create_app(Path(directory), chat_provider=provider)) as http,
+        TestClient(
+            create_app(Path(directory), chat_provider=provider),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
+        ) as http,
     ):
         client = Client(http=http)
         client.post(
@@ -296,7 +305,6 @@ def run_story(name, coordinator="fixture"):
             "channels": [4, 8, 16, 32],
             "epochs": 1,
             "steps_per_epoch": 3,
-            "device": "cpu",
         }
         with service.store.transaction() as session:
             session.update(learner.model_copy(update={"config": config}))

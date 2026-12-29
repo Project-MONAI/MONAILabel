@@ -31,9 +31,17 @@ WEIGHT_URL = f"https://huggingface.co/MONAI/vista3d/resolve/{REVISION}/models/mo
 
 
 @cache
+def names() -> dict[str, int]:
+    """What the model segments, spelled as its label file spells it."""
+    data: dict[str, int] = json.loads(
+        files(__package__).joinpath("resources/vista3d_labels.json").read_text()
+    )
+    return data
+
+
+@cache
 def targets() -> dict[str, int]:
-    data = json.loads(files(__package__).joinpath("resources/vista3d_labels.json").read_text())
-    return {name.casefold(): index for name, index in data.items()}
+    return {name.casefold(): index for name, index in names().items()}
 
 
 def mapping(labels: list[Label]) -> dict[int, int]:

@@ -14,9 +14,25 @@
 import json
 import os
 import secrets
+import socket
 import subprocess
 import time
 from pathlib import Path
+
+
+def forward_api(port: int, path: str) -> subprocess.Popen[bytes]:
+    """Listen where the viewer expects the server and pass connections to its socket."""
+    forwarder = subprocess.Popen(["python3", "/opt/api_forward.py", str(port), path])
+    for _ in range(100):
+        if forwarder.poll() is not None:
+            break
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return forwarder
+        except OSError:
+            time.sleep(0.1)
+    forwarder.terminate()
+    raise RuntimeError("The connection to the server could not start.")
 
 
 def main() -> None:
@@ -25,8 +41,9 @@ def main() -> None:
     (session / "tmp").mkdir(exist_ok=True)
     Path("/tmp/.X11-unix").mkdir(mode=0o1777, exist_ok=True)
     settings = json.loads((session / "runtime.json").read_text())
-    # Host networking lets the bridge reach a backend bound to localhost. X requires
-    # a private cookie; VNC has no TCP listener and uses a private Unix socket only.
+    # X requires a private cookie; VNC has no TCP listener and uses a private Unix
+    # socket only. The container normally has no network: the forwarder below is then
+    # the viewer's one destination, the server's API.
     os.environ["DISPLAY"] = ":" + str(1000 + secrets.randbelow(59000))
     os.environ["XAUTHORITY"] = str(session / ".Xauthority")
     subprocess.run(["xauth", "add", os.environ["DISPLAY"], ".", secrets.token_hex(16)], check=True)
@@ -55,7 +72,10 @@ def main() -> None:
             "MONAI Label " + settings["viewer"],
         ]
     )
+    forwarder = None
     try:
+        if api := settings.get("api"):
+            forwarder = forward_api(int(api["port"]), api["socket"])
         for _ in range(100):
             if vnc.poll() is not None:
                 raise RuntimeError("The private display could not start.")
@@ -96,6 +116,11 @@ def main() -> None:
                     "META-INF/services/qupath.lib.gui.extensions.QuPathExtension",
                     "org.monailabel.qupath.MonaiLabelExtension\n",
                 )
+                # Lets QuPath reopen a saved project whose image is a streamed slide.
+                archive.writestr(
+                    "META-INF/services/qupath.lib.images.servers.ImageServerBuilder",
+                    "org.monailabel.qupath.SlideServerBuilder\n",
+                )
             subprocess.run(
                 [
                     executable,
@@ -120,11 +145,16 @@ def main() -> None:
             if vnc.poll() is not None:
                 viewer.terminate()
                 raise RuntimeError("The private display stopped.")
+            if forwarder is not None and forwarder.poll() is not None:
+                viewer.terminate()
+                raise RuntimeError("The connection to the server stopped.")
             time.sleep(1)
         if viewer.returncode:
             raise RuntimeError("The native viewer stopped unexpectedly.")
     finally:
         vnc.terminate()
+        if forwarder is not None:
+            forwarder.terminate()
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@
 from collections.abc import Callable
 
 import numpy as np
+from pydantic import JsonValue
 
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.geometry import (
@@ -37,17 +38,51 @@ from monailabel.core.models import (
 )
 from monailabel.core.ports import Mask
 from monailabel.core.tiling import image_tiles
+from monailabel.server import cell_types as cell_type_rules
 from monailabel.server import spatial_annotation
 from monailabel.server.data import validate_mask
-from monailabel.server.demo import imported_coverage
 from monailabel.server.image_annotation import annotate_tiles
 from monailabel.server.inspection import check_submission, save_effort
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.model_splits import refresh_percentage_sets
 from monailabel.server.models import Models
 from monailabel.server.review_units import ReviewUnits
-from monailabel.server.review_units.decisions import decide_source_units
-from monailabel.server.storage import Artifacts, Store
+from monailabel.server.review_units.decisions import (
+    check_reviewer,
+    check_seen,
+    decide_source_units,
+)
+from monailabel.server.slides import regions as slide_regions
+from monailabel.server.slides import require_bounded
+from monailabel.server.storage import Artifacts, Session, Store
+
+COMPARISONS = 3
+
+
+def trim_comparisons(session: Session, asset: Asset) -> None:
+    """Keep a sample's newest comparison prediction of each model, COMPARISONS at most.
+
+    Only the records of the others go. Their label maps are reclaimed with other unused
+    files at startup, the one time no request can be writing or reading one.
+    """
+    started = {
+        a.proposal_id for a in session.list(Annotation, asset.project_id) if a.asset_id == asset.id
+    }
+    kept: list[list[str]] = []
+    for proposal in reversed(session.list(Proposal, asset.project_id)):
+        # A proposal that was offered, applied or rejected is never one of these.
+        if (
+            proposal.asset_id != asset.id
+            or proposal.status != "comparison"
+            or proposal.id in started
+        ):
+            continue
+        if len(kept) < COMPARISONS and proposal.model_ids not in kept:
+            kept.append(proposal.model_ids)
+        else:
+            session.connection.execute(
+                "DELETE FROM records WHERE kind='Proposal' AND id=?", (proposal.id,)
+            )
 
 
 class Annotations:
@@ -65,12 +100,55 @@ class Annotations:
         payload = request.model_dump(mode="json") | {"asset_id": asset_id}
         return self.jobs.submit("annotate", asset.project_id, payload, work, key)
 
-    def prepare(self, asset_id: str, request: AnnotateRequest) -> Callable[[JobContext], Outcome]:
+    def compare(
+        self, asset_id: str, model_id: str, base_revision: int, user_id: str, key: str | None = None
+    ) -> Job:
+        """Run one model on a whole sample, to look at beside its annotation."""
+        asset = self.store.get(Asset, asset_id)
+        if asset.revision != base_revision:
+            raise Conflict("The annotation changed. Reload before comparing.")
+        project = self.store.get(Project, asset.project_id)
+        model = self.models.get(project.id, model_id)
+        if self.models.requires_spatial(model):
+            raise DomainError(
+                f"{model.name} needs points or a box. Choose a model that runs without prompts."
+            )
+        if self.models.requires_2d(model) and asset.kind == "volume3d":
+            raise DomainError(
+                f"{model.name} reads one slice at a time. Choose a model that reads the volume."
+            )
+        labels = sorted(self.models.supported_labels(project, model))
+        if not labels:
+            raise DomainError(f"{model.name} segments none of this project's labels.")
+        predict = self.prepare(
+            asset_id, AnnotateRequest(model_id=model.id, label_ids=labels), comparison=True
+        )
+
+        def work(context: JobContext) -> Outcome:
+            outcome = predict(context)
+            outcome.settle = lambda session: trim_comparisons(session, asset)
+            return outcome
+
+        payload: dict[str, JsonValue] = {
+            "asset_id": asset_id,
+            "model_id": model.id,
+            "base_revision": base_revision,
+            # Whoever asked may cancel the run, whatever their role.
+            "user_id": user_id,
+        }
+        return self.jobs.submit("model_comparison", project.id, payload, work, key)
+
+    def prepare(
+        self, asset_id: str, request: AnnotateRequest, *, comparison: bool = False
+    ) -> Callable[[JobContext], Outcome]:
         """Validate once and capture the source revision for single or batch execution."""
         asset = self.store.get(Asset, asset_id)
         project = self.store.get(Project, asset.project_id)
         scope = request.slice
         crop = request.image_region
+        if crop is None:
+            # A slide is annotated one selected region at a time, never as a whole.
+            require_bounded(asset)
         if request.image_tiling and asset.kind != "image2d":
             raise DomainError("Image tiling requires a 2D image.")
         if crop and (
@@ -79,6 +157,8 @@ class Annotations:
             or crop.y + crop.height > asset.spatial_shape[0]
         ):
             raise DomainError("Select a region inside the source 2D image.")
+        if asset.slide and crop:
+            slide_regions.check(self.store, asset, crop)
         if scope and (asset.kind != "volume3d" or scope.index >= asset.spatial_shape[scope.axis]):
             raise DomainError("Select a valid source-volume slice.")
         if (
@@ -89,7 +169,7 @@ class Annotations:
             raise DomainError("Slice window must contain finite increasing intensity bounds.")
         label_ids = request.label_ids or [x.id for x in project.labels if x.id]
         if not label_ids:
-            raise DomainError("Choose at least one structure to annotate.")
+            raise DomainError("Choose at least one label to annotate.")
         if len(set(label_ids)) != len(label_ids) or not set(label_ids) <= {
             x.id for x in project.labels if x.id
         }:
@@ -145,11 +225,22 @@ class Annotations:
             self.models.spatial_provider(spatial_models[0])
 
         def work(context: JobContext) -> Outcome:
-            image = self.artifacts.array(asset.image_key)
-            mask = np.zeros(asset.spatial_shape, dtype=np.uint8)
-            if asset.annotation_id:
-                previous = self.store.get(Annotation, asset.annotation_id)
-                mask = self.artifacts.array(previous.mask_key).copy()
+            # Where the selected region lies in `image` and `mask`.
+            window, hints, local, base = crop, spatial, request, asset.revision
+            if asset.slide and crop:
+                # Only the region is read, from the stored file at full resolution, and
+                # its label map has the size of the region.
+                image, mask, base = slide_regions.begin(self.store, self.artifacts, asset, crop)
+                window = slide_regions.at_origin(crop)
+                local = request.model_copy(update={"image_region": window})
+                hints = slide_regions.in_region(spatial, crop) if spatial else None
+            else:
+                image = self.artifacts.array(asset.image_key)
+                mask = np.zeros(asset.spatial_shape, dtype=np.uint8)
+                # A comparison holds the model's output alone, never the saved annotation.
+                if asset.annotation_id and not comparison:
+                    previous = self.store.get(Annotation, asset.annotation_id)
+                    mask = self.artifacts.array(previous.mask_key).copy()
             indices = (
                 range(asset.spatial_shape[scope.axis])
                 if request.all_slices and scope
@@ -158,15 +249,15 @@ class Annotations:
             steps = len(indices) * len(assignments)
             completed = 0
             volume_predictions: dict[str, Mask] = {}
-            if spatial:
+            if spatial and hints:
                 model = spatial_models[0]
                 mask = spatial_annotation.predict(
                     self.models.spatial_provider(model),
                     image,
                     mask,
                     model,
-                    request,
-                    spatial,
+                    local,
+                    hints,
                     label_ids[0],
                     lambda fraction: context.progress(fraction, model.name),
                 )
@@ -186,10 +277,10 @@ class Annotations:
                 region: list[slice | int] = [slice(None)] * len(asset.spatial_shape)
                 if scope:
                     region[scope.axis] = source_index
-                if crop:
+                if window:
                     region = [
-                        slice(crop.y, crop.y + crop.height),
-                        slice(crop.x, crop.x + crop.width),
+                        slice(window.y, window.y + window.height),
+                        slice(window.x, window.x + window.width),
                     ]
                 region_key = tuple(region)
                 target = mask[region_key]
@@ -255,7 +346,7 @@ class Annotations:
             proposal = Proposal(
                 project_id=project.id,
                 asset_id=asset.id,
-                base_revision=asset.revision,
+                base_revision=base,
                 model_ids=list(assignments),
                 label_ids=label_ids,
                 mask_key=self.artifacts.put_array(mask),
@@ -266,6 +357,7 @@ class Annotations:
                 image_region=crop,
                 image_tiling=request.image_tiling,
                 spatial_prompt=spatial,
+                status="comparison" if comparison else "pending",
             )
             return Outcome({"proposal_id": proposal.id}, [proposal])
 
@@ -307,6 +399,7 @@ class Annotations:
                 mask = validate_mask(self.artifacts.array(proposal.mask_key), asset, project)
             else:
                 raise DomainError("Provide a corrected mask or a pending proposal.")
+            covered = None
             if request.regions:
                 if asset.kind != "image2d":
                     raise DomainError("Region submission requires a 2D source image.")
@@ -324,17 +417,18 @@ class Annotations:
                     else np.zeros(asset.spatial_shape, dtype=np.uint8)
                 )
                 mask = np.where(covered, mask, saved).astype(np.uint8)
+            cell_types = cell_type_rules.resolve(
+                request.cell_types,
+                session.get(Annotation, asset.annotation_id).cell_types
+                if asset.annotation_id
+                else None,
+                mask,
+                covered,
+                {label.id: label.name for label in project.labels},
+            )
             pair = check_submission(session, asset, inspection, ids, mask)
             coverage = request.covered_labels
             all_labels = set(coverage) == ids
-            if (
-                project.is_demo
-                and not asset.fixture_key
-                and imported_mask is not None
-                and inspection is None
-                and all_labels
-            ):
-                coverage = imported_coverage(project, asset, coverage, mask, proposal)
             previous = None
             if decision is not None:
                 if decision.verdict != "accepted" or not asset.annotation_id:
@@ -345,7 +439,12 @@ class Annotations:
                     raise DomainError(
                         "Good review must cover the complete image and all project labels."
                     )
+                if not inspection:
+                    # An inspected acceptance has already named the decision it replaces.
+                    check_seen(session, project.id, asset.annotation_id, decision, request.reviewer)
                 previous = session.get(Annotation, asset.annotation_id).for_project(project)
+                # The revision under review is the one being corrected, not the correction.
+                check_reviewer(session, project.id, previous, request.reviewer)
                 if previous.regions is not None or request.regions is not None:
                     raise DomainError(
                         "Review each submitted region separately in the review queue."
@@ -357,6 +456,8 @@ class Annotations:
                 and set(previous.uncertain_labels)
                 == set(inspection.uncertain if inspection else [])
                 and np.array_equal(mask, self.artifacts.array(previous.mask_key))
+                # A changed cell type is a correction even where no pixel changed.
+                and cell_type_rules.same(cell_types, previous.cell_types, mask)
             )
             if unchanged and previous is not None:
                 annotation = previous
@@ -372,16 +473,26 @@ class Annotations:
                     reviewer=request.reviewer,
                     proposal_id=request.proposal_id,
                     regions=request.regions,
+                    cell_types=cell_types,
                 )
                 session.insert(annotation)
                 if pair:
                     session.update(pair.model_copy(update={"annotation_id": annotation.id}))
-                if not request.regions and (inspection or proposal or previous):
+                # A mask that a person drew from nothing and submitted plainly has no model
+                # and no coverage answer. The time and the edits it took are kept all the same.
+                measured = request.active_seconds or request.edits
+                if not request.regions and (inspection or proposal or previous or measured):
                     save_effort(
                         session,
                         self.artifacts,
                         annotation,
-                        inspection or Inspection(base_revision=asset.revision),
+                        # Without a coverage answer the viewer states its time with the mask.
+                        inspection
+                        or Inspection(
+                            base_revision=asset.revision,
+                            active_seconds=request.active_seconds,
+                            edits=request.edits,
+                        ),
                         proposal,
                         mask,
                         previous,
@@ -412,7 +523,8 @@ class Annotations:
                         annotation_id=annotation.id,
                         revision=annotation.revision,
                         reviewer_id=request.reviewer,
-                        **decision.model_dump(),
+                        verdict=decision.verdict,
+                        comment=decision.comment,
                     )
                 )
                 decide_source_units(session, project.id, asset.id, decision, request.reviewer)
@@ -436,6 +548,8 @@ class Annotations:
                 reviewer=request.reviewer,
                 restored_from=old.id,
                 regions=old.regions,
+                # They describe the mask that is restored with them.
+                cell_types=old.cell_types,
             )
             session.insert(restored)
             ReviewUnits(self.store, self.artifacts).reconcile_regions(session, asset, restored)

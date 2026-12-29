@@ -13,18 +13,18 @@ limitations under the License.
 
 import { icon } from "./icons.js";
 import {
+  agentLink,
   annotationGuide,
   button,
   escapeHTML as esc,
   jobFinished,
   jobName,
 } from "./ui.js";
-import {
-  agentHistory,
-  canPredict,
-  correctable,
-  generatedMasks,
-} from "./agents.js";
+import { generatedMasks } from "./agents.js";
+import { projectAgents, runningRows } from "./agent-page.js";
+import { runState } from "./agent-parts.js";
+import { agentEntry } from "./label-agent.js";
+import { labelsCard } from "./project-labels.js";
 
 const page = (name, text, attr = "", style = "primary") =>
   `<button class="${style}" data-page="${name}" ${attr}>${text}</button>`;
@@ -34,15 +34,22 @@ const option = (symbol, title, description, link) =>
   `<div class="agent-option"><span class="agent-icon">${icon(symbol)}</span><div><h3>${title}</h3><p>${description}</p></div>${link}</div>`;
 const plural = (n, s) => `${n} ${s}${n === 1 ? "" : "s"}`;
 
+// An account with no role in any project sees no project. Say how it gets one.
+const JOINING =
+  '<p class="muted joining">Expecting to work in someone else’s project? Ask its manager or an administrator to give you a role. The project then appears in the project menu.</p>';
+
 function onboarding(state) {
+  // The server refuses project creation for this account, so do not offer it.
+  if (!state.project && state.user?.can_create_projects === false)
+    return `<section class="card">${next("MONAI Label", "Ask an administrator for a project", "On this server an administrator creates projects. Ask one to create your project and give you a role in it; it then appears in the project menu.", "")}</section>`;
   if (!state.project)
-    return `<section class="card first-project">${next("MONAI Label", "Start an annotation project", "Name your project and choose the structures your team will annotate. You can add data from local files, a DICOM archive or a sample dataset.", button("Create project", "project", "", "primary"))}
-    ${option("layers", "Try a synthetic project", "Explore the annotation and review process with generated images.", button("Explore synthetic demo", "seed"))}</section>`;
+    return `<section class="card first-project">${next("MONAI Label", "Start an annotation project", "Name your project, then add data from local files, a DICOM archive or a sample dataset. Labels are named later, where masks are made.", button("Create project", "project", "", "primary"))}
+    ${option("library", "Sample datasets", "No data of your own at hand? A new project can import a public collection, with its labels, under Datasets.", "")}${state.user?.is_admin ? "" : JOINING}</section>`;
   if (!state.roles.includes("manager"))
     return `<section class="card">${next("Project setup", "Waiting for samples", "Your project manager can import the first samples. Project instructions will appear here when available.", page("team", "View team"))}</section>`;
   return `<section class="card first-project">${next("Project setup", "Add your first samples", "Use the same project for annotation, independent review and model training.", button("Import files", "dataset", "", "primary") + button("Import video", "video-import"))}
   ${option("server", "DICOM archive", "Find supported series and shortlist one scan per patient.", button("Find series", "agent-acquire"))}
-  ${option("library", "Sample datasets", "Choose a collection and select structures to annotate.", button("Sample datasets", "dataset-template"))}</section>`;
+  ${option("library", "Sample datasets", "Choose a collection and the labels to import with it.", button("Sample datasets", "dataset-template"))}</section>`;
 }
 
 function priority(state, count, groups) {
@@ -76,7 +83,7 @@ function priority(state, count, groups) {
     return next(
       "Annotation",
       "Resolve requested changes",
-      "Read the reviewer’s comments and update the requested structures.",
+      "Read the reviewer’s comments and update the requested labels.",
       page("review", "See changes", 'data-review-filter="changes_requested"'),
     );
   const generated = generatedMasks(state);
@@ -91,14 +98,14 @@ function priority(state, count, groups) {
     return next(
       "Review",
       `Review ${plural(pending, "submission")}`,
-      "Check structure coverage and inspect the mask before recording a decision.",
+      "Check which labels are covered and inspect the mask before recording a decision.",
       page("review", "Open review queue", 'data-review-filter="pending"'),
     );
   if (edit && unsubmitted)
     return next(
       "Annotation",
       accepted ? "Continue annotating" : "Start annotating",
-      "Open a sample in its viewer, check the structures and submit the mask for review.",
+      "Open a sample in its viewer, check the labels and submit the mask for review.",
       page("datasets", "Choose a sample", 'data-filter="unannotated"'),
     );
   if (accepted && !(pending + changes + unsubmitted))
@@ -130,73 +137,34 @@ function coverage(groups, total) {
   <div class="work-legend">${status.map(([filter, label], i) => page(i === 3 ? "datasets" : "review", `<span>${label}</span><strong>${groups[i]}</strong>`, `data-${i === 3 ? "" : "review-"}filter="${filter}"`, i === 3 ? "legend-link" : "stat")).join("")}</div></div>`;
 }
 
+// The project's agents in short: those that can be used here, in the order of the Agents
+// page, each with the button that opens its preview. A name opens the Agents page on
+// that agent, which shows where it stands and its runs. New label is one entry, with a
+// line for each label it was started for.
 function recommendations(state, accepted) {
-  const info = state.agents,
-    actions = [];
-  const add = (icon, title, desc, label, action) =>
-    actions.push(option(icon, title, desc, button(label, action)));
-  if (correctable(state).length)
-    add(
-      "segment",
-      "Correction assistant",
-      "Use a slice you edited to suggest similar changes on nearby slices.",
-      "Suggest slice edits",
-      "agent-correct",
-    );
-  if (info) {
-    if (canPredict(state, info.submitted))
-      add(
-        "compare",
-        "Second read",
-        "Compare submitted structures with an automatic prediction. Review the largest differences first.",
-        "Compare",
-        "agent-compare",
-      );
-    if (info.available.length > 1)
-      add(
-        "layers",
-        "Case selection",
-        `Rank ${plural(info.available.length, "eligible sample")} by diversity, model uncertainty or estimated effort.`,
-        "Rank cases",
-        "agent-rank",
-      );
-    if (canPredict(state, info.preparable))
-      add(
-        "scan",
-        "Batch segmentation",
-        "Generate masks for multiple cases and flag possible shape issues. Choose which masks to send to Reviews.",
-        "Generate masks",
-        "agent-prepare",
-      );
-    if (state.roles.includes("manager")) {
-      if (state.learners.some((l) => !l.archived))
-        add(
-          "network",
-          "Learning advisor",
-          "Check training groups, new references and results on held-out cases.",
-          "Check readiness",
-          "agent-learn",
-        );
-      else if (accepted)
-        add(
-          "network",
-          "Train a project model",
-          "Select a base model and define the structures to learn from accepted annotations.",
-          "Set up training",
-          "agent-learn",
-        );
-      if (info.archives)
-        add(
-          "server",
-          "Dataset discovery",
-          "Shortlist distinct patients from a saved DICOM archive.",
-          "Find series",
-          "agent-acquire",
-        );
-    }
-  }
-  return actions.length
-    ? `<section class="card agent-list"><h2>Project agents</h2>${actions.join("")}</section>`
+  const agents = projectAgents(state, accepted);
+  // The runs that are under way, as the Agents page shows them, in short.
+  const rows = runningRows(state, agents, true);
+  // A label with a row above is not said again under New label.
+  const ended = (state.labelAgents || []).filter(
+    (item) => runState(item).tone === "done",
+  );
+  const actions = agents
+    .map((agent) =>
+      agent.key === "label"
+        ? agentEntry(state, ended)
+        : agent.label || agent.reason
+          ? ""
+          : option(
+              agent.icon,
+              agentLink(agent.key, agent.title),
+              esc(agent.description),
+              button(agent.action[0], agent.action[1]),
+            ),
+    )
+    .filter(Boolean);
+  return actions.length || rows.length
+    ? `<section class="card agent-list"><div class="section-heading"><h2>Project agents</h2><button type="button" class="link-button" data-page="agents">All agents</button></div>${rows.length ? `<ul class="run-rows compact" aria-label="Running now">${rows.join("")}</ul>` : ""}${actions.join("")}</section>`
     : "";
 }
 
@@ -210,7 +178,9 @@ export function home(
 ) {
   const project = state.project;
   const protocol = annotationGuide(project);
-  if (!all.length) return onboarding(state) + protocol;
+  // A project can have labels before it has samples, for example one made through the API.
+  if (!all.length)
+    return onboarding(state) + (project ? labelsCard(state) : "") + protocol;
   const manager = state.roles.includes("manager");
   const running = state.jobs.filter((j) => !jobFinished(j));
   const active = running.length
@@ -219,8 +189,8 @@ export function home(
   return `<div class="work-summary">
     ${active}
     <section class="home-focus card">${priority(state, count, groups)}${coverage(groups, all.length)}</section>
+    ${labelsCard(state)}
     ${protocol}
-    ${agentHistory(state)}
     ${recommendations(state, groups[0])}
     ${hasMasks || manager || reports.trim() ? `<section class="card reports"><div class="section-heading"><h2>Project tools</h2><div class="toolbar">${groups[0] && groups[0] < all.length ? button("Check release", "reviewed-export") : ""}${manager ? button("Import files", "dataset") : ""}${hasMasks ? button("Check masks", "quality-all") : ""}${manager && hasMasks ? button("Correction analytics", "work-corrections") : ""}</div></div>${reports}</section>` : ""}
   </div>`;

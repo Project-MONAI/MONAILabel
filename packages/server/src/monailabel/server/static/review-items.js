@@ -24,6 +24,13 @@ export function reviewIndex(units = [], decisions = []) {
   };
 }
 
+// The decision a reviewer was shown for one saved revision. A whole-video
+// decision is also copied to its frame ranges under other annotation ids.
+export const seenDecision = (decisions, annotationId) =>
+  (annotationId &&
+    decisions.findLast((d) => d.annotation_id === annotationId)) ||
+  null;
+
 // Reviews belong to a complete source or to its independently submitted regions/ranges.
 export function reviewItems(state) {
   return [...state.assets, ...(state.videos || [])].flatMap((source) => {
@@ -81,7 +88,10 @@ export function reviewSummary(state, source, latestDecision) {
       const count = units.filter(
         (u) => unitStatus(u, latestDecision) === verdict,
       ).length;
-      return count ? `${count} ${name}` : "";
+      // One unit "needs changes"; the other words read the same for one and many.
+      return count
+        ? `${count} ${count === 1 ? name.replace("need ", "needs ") : name}`
+        : "";
     })
     .filter(Boolean)
     .join(" · ");

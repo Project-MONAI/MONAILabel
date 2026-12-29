@@ -23,12 +23,13 @@ from types import SimpleNamespace
 import httpx
 import numpy as np
 import pytest
+from volume_fixture import reference_mask
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
 from monailabel.viewers.manager import SLICER_LINUX, Installation, ViewerManager
 from monailabel.viewers.provisioning.desktop import DesktopProvisioner
-from monailabel.viewers.resources import volume_drafts
+from monailabel.viewers.resources import correction_time, volume_drafts
 from monailabel.viewers.resources.geometry import (
     clear_labels,
     merge_proposal,
@@ -277,7 +278,7 @@ def test_browser_launch_uses_current_user_and_sample(
             f"/api/assets/{assets[0]['id']}/review",
             {
                 "base_revision": 0,
-                "mask": client.get(f"/api/assets/{assets[0]['id']}/fixture")["mask"],
+                "mask": reference_mask(assets[0]["id"]),
                 "covered_labels": [0, 1, 2],
             },
         )
@@ -354,6 +355,9 @@ def test_slicer_autosave_keeps_toolbar_available_and_orders_submission(monkeypat
             current_mask=lambda: mask.copy(),
             draft_status=SimpleNamespace(setText=update_widget),
             restore_button=SimpleNamespace(setVisible=update_widget),
+            replace_button=SimpleNamespace(setVisible=update_widget),
+            proposal_id=None,
+            correction=correction_time.Clock(),
             request=request,
             run=lambda *args: pytest.fail("Autosave disabled the toolbar"),
             executor=worker,
@@ -373,7 +377,8 @@ def test_slicer_autosave_keeps_toolbar_available_and_orders_submission(monkeypat
         submitted.result(timeout=5)
         recovery.tick()
         assert calls == [
-            "/api/assets/source/mask-draft?mode=annotation&base_revision=1",
+            "/api/assets/source/mask-draft?mode=annotation&base_revision=1"
+            "&active_seconds=0&edits=0&proposal_id=",
             "/api/assets/source/drafts/saved-version/discard-draft?mode=annotation",
         ]
         assert recovery.draft is None and recovery.saving is None
@@ -566,5 +571,8 @@ def test_prepared_ohif_distribution_does_not_require_a_build(tmp_path, monkeypat
     (dist / "index.html").write_text("Prepared MONAI Label OHIF fixture")
     monkeypatch.setenv("MONAILABEL_OHIF_DIST", str(dist))
     monkeypatch.setattr("shutil.which", lambda _: None)
-    assert OhifManager(tmp_path / "empty-cache").ensure() == dist
+    messages: list[str] = []
+    assert OhifManager(tmp_path / "empty-cache").ensure(messages.append) == dist
     assert not (tmp_path / "empty-cache").exists()
+    # Project members read these on the Activity page.
+    assert messages == ["Reusing the configured OHIF distribution"]

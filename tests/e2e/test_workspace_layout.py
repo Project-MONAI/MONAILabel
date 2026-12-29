@@ -11,8 +11,10 @@
 
 """Sign-in, responsive workspace navigation and annotation controls."""
 
+import httpx
 import pytest
 from conftest import VideoStack
+from volume_fixture import small_project
 
 pytestmark = pytest.mark.browser_e2e
 
@@ -41,7 +43,10 @@ def test_setup_and_compact_workspace(tmp_path):
                 page.locator("#login-button").click()
                 expect(page.locator("#workspace")).to_be_visible()
 
-                project = page.request.post(stack.url + "/api/demo").json()["project_id"]
+                with httpx.Client(base_url=stack.url, timeout=30) as http:
+                    account = {"username": stack.username, "password": stack.password}
+                    assert http.post("/api/auth/login", json=account).is_success
+                    project = small_project(http)["project_id"]
                 prefix = f"{stack.url}/api/projects/{project}"
                 asset = page.request.get(prefix + "/assets").json()[0]
                 member = page.request.get(prefix + "/members").json()[0]

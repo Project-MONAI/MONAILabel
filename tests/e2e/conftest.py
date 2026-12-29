@@ -51,6 +51,8 @@ class VideoStack:
     username: str = field(default="e2e-user", repr=False)
     password: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     token: str = field(default="", repr=False)
+    # The Compose file has no service password of its own; these last as long as the stack.
+    credentials: dict = field(default_factory=dict, repr=False)
     api_port: int = field(default_factory=free_port)
     ui_port: int = field(default_factory=free_port)
     server: object = field(default=None, repr=False)
@@ -62,11 +64,13 @@ class VideoStack:
         return f"http://localhost:{self.ui_port}"
 
     def compose(self, *args, input=None, timeout=180, check=True):
-        from monailabel.viewers.cvat_runtime import image_environment
+        from monailabel.viewers.cvat_runtime import image_environment, new_credentials
 
+        self.credentials = self.credentials or new_credentials()
         env = (
             os.environ
             | image_environment()
+            | self.credentials
             | {
                 "MONAILABEL_CVAT_API_PORT": str(self.api_port),
                 "MONAILABEL_CVAT_UI_PORT": str(self.ui_port),
@@ -83,7 +87,7 @@ class VideoStack:
         if check and result.returncode:
             # Provisioning input can contain disposable secrets; never include it in failures.
             log = result.stdout + result.stderr
-            for value in (self.password, self.token):
+            for value in (self.password, self.token, *self.credentials.values()):
                 if value:
                     log = log.replace(value, "[redacted]")
             (self.artifacts / "compose-error.log").write_text(log)
@@ -153,7 +157,11 @@ class VideoStack:
             self.app.state.local_ca_certificate = certificate.authority.read_text()
             self.url = self.url.replace("http:", "https:")
         self.server = uvicorn.Server(
-            uvicorn.Config(self.app, access_log=False, log_level="error", **tls)
+            # As the launcher runs it: only the app's own trusted-proxy setting reads
+            # forwarding headers.
+            uvicorn.Config(
+                self.app, access_log=False, log_level="error", proxy_headers=False, **tls
+            )
         )
         self.thread = threading.Thread(target=lambda: self.server.run(sockets=sockets), daemon=True)
         self.thread.start()
@@ -176,7 +184,7 @@ class VideoStack:
     def save_logs(self):
         result = self.compose("logs", "--no-color", "--tail", "150", check=False)
         log = result.stdout + result.stderr
-        for value in (self.password, self.token):
+        for value in (self.password, self.token, *self.credentials.values()):
             if value:
                 log = log.replace(value, "[redacted]")
         (self.artifacts / "services.log").write_text(log)

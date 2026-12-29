@@ -326,6 +326,104 @@ def test_nifti_viewing_copy_preserves_geometry_and_intensity_with_bounded_roundi
         np.testing.assert_allclose(ds.ImageOrientationPatient, [1, 0, 0, 0, 1, 0])
 
 
+def opening_window(image):
+    """The values a viewing copy shows from black to white when it opens."""
+    image = np.asarray(image, dtype=np.float32)
+    contents = viewing_series(image, np.eye(4), "Window", "case-id", lambda part: None)
+    shown = set()
+    for index, content in enumerate(contents):
+        ds = pydicom.dcmread(io.BytesIO(content))
+        centre, width = float(ds.WindowCenter), float(ds.WindowWidth)
+        assert width >= 1
+        # DICOM's linear window function, which the viewers apply.
+        shown.add((centre - 0.5 - (width - 1) / 2, centre - 0.5 + (width - 1) / 2))
+        # The window is the only thing chosen from the data: the values are all there.
+        restored = ds.pixel_array.T * float(ds.RescaleSlope) + float(ds.RescaleIntercept)
+        np.testing.assert_allclose(
+            restored, image[:, :, index], atol=float(ds.RescaleSlope) / 2 + 1e-6
+        )
+    # One window for the whole series.
+    (window,) = shown
+    return window
+
+
+def body(air, tissue, bone, shape=(40, 40, 6)):
+    """A body of soft tissue with a bone in it, surrounded by air."""
+    volume = np.full(shape, air, dtype=np.float32)
+    volume[8:32, 8:32, :] = tissue + np.arange(24 * 24 * shape[2]).reshape(24, 24, -1) % 40
+    volume[18:22, 18:22, :] = bone
+    return volume
+
+
+def test_nifti_viewing_copy_of_a_ct_opens_in_the_soft_tissue_window():
+    # Hounsfield units, whole numbers: air at -1024, soft tissue near 40, bone at 1200.
+    assert opening_window(body(-1024, 20, 1200)) == (-160, 239)
+    # The padding some scanners write outside the field of view is below air.
+    padded = body(-1024, 20, 1200)
+    padded[:2] = -3024
+    assert opening_window(padded) == (-160, 239)
+    # The limits of the rule: air at -900 and something as dense as 200.
+    assert opening_window(body(-900, 20, 200)) == (-160, 239)
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        # A CT stored with an offset, so that air is 0: its values are not Hounsfield units.
+        body(0, 1044, 2224),
+        # Air and soft tissue only: nothing denser than 200.
+        body(-1024, 20, 199),
+        # No air around the body.
+        body(-899, 20, 1200),
+        # Hounsfield values that are not whole numbers, as after resampling.
+        body(-1024, 20, 1200) + 0.25,
+    ],
+    ids=["offset", "no-bone", "no-air", "resampled"],
+)
+def test_nifti_viewing_copy_that_is_no_hounsfield_ct_opens_on_its_own_values(volume):
+    low, high = (float(value) for value in np.percentile(volume, (0.5, 99.5)))
+    assert low < high
+    assert opening_window(volume) == pytest.approx((low, high), abs=1e-3)
+    assert opening_window(volume) != pytest.approx((-160, 239), abs=1)
+
+
+def test_nifti_viewing_copy_window_leaves_out_a_bright_outlier():
+    # An MRI whose tissue reaches 800, with one voxel a scanner artefact made far brighter.
+    volume = np.random.default_rng(3).integers(0, 801, (40, 40, 6)).astype(np.float32)
+    volume[5, 5, 2] = 30000
+    lower, upper = opening_window(volume)
+    assert (lower, upper) == pytest.approx(tuple(np.percentile(volume, (0.5, 99.5))), abs=1e-3)
+    assert 0 <= lower < 10 and 780 < upper <= 800
+
+
+def test_nifti_viewing_copy_window_of_values_that_are_not_whole_numbers():
+    # Intensities scaled to 0..1: the window is narrower than one unit and still shows them.
+    volume = np.random.default_rng(5).random((40, 40, 6), dtype=np.float32)
+    lower, upper = opening_window(volume)
+    assert (lower, upper) == pytest.approx(tuple(np.percentile(volume, (0.5, 99.5))), abs=1e-6)
+    assert 0 < lower < 0.01 and 0.99 < upper < 1
+    # A range of a thousandth.
+    tiny = volume / 1000
+    lower, upper = opening_window(tiny)
+    assert (lower, upper) == pytest.approx(tuple(np.percentile(tiny, (0.5, 99.5))), abs=1e-9)
+    assert upper - lower > 0.0009
+
+
+def test_nifti_viewing_copy_window_without_a_spread_of_values():
+    # Fewer than one voxel in two hundred differs: both percentiles are the same value,
+    # and the window is the full range.
+    sparse = np.zeros((40, 40, 6), dtype=np.float32)
+    sparse[3, 3, 3] = 100
+    assert opening_window(sparse) == (0, 100)
+    # Two values only, as in a mask opened as an image.
+    binary = np.zeros((40, 40, 6), dtype=np.float32)
+    binary[10:30, 10:30, :] = 1
+    assert opening_window(binary) == (0, 1)
+    # A constant volume has nothing to show; its window is still a valid one.
+    assert opening_window(np.full((5, 4, 3), 7, dtype=np.float32)) == (7, 7)
+    assert opening_window(np.zeros((5, 4, 3), dtype=np.float32)) == (0, 0)
+
+
 def test_nifti_ohif_cache_keeps_original_asset_and_reuses_dicom(client, http, monkeypatch):
     monkeypatch.setattr("monailabel.viewers.ohif.OhifManager.ensure", lambda *args: None)
     project = client.post("/api/projects", {"name": "NIfTI in OHIF"})

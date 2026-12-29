@@ -12,6 +12,7 @@
 """Viewer-independent invalidation follows committed project mutations."""
 
 import pytest
+from volume_fixture import reference_mask
 
 from monailabel.core.models import Asset
 
@@ -35,7 +36,7 @@ def test_project_change_counter_covers_submission_review_and_deletion(client, ht
         f"/api/assets/{asset['id']}/review",
         {
             "base_revision": 0,
-            "mask": client.get(f"/api/assets/{asset['id']}/fixture")["mask"],
+            "mask": reference_mask(asset["id"]),
             "covered_labels": [0, 1, 2],
         },
     )
@@ -77,7 +78,7 @@ def test_review_launch_requires_a_submitted_case_and_reviewer_role(client, http,
         f"/api/assets/{asset['id']}/review",
         {
             "base_revision": 0,
-            "mask": client.get(f"/api/assets/{asset['id']}/fixture")["mask"],
+            "mask": reference_mask(asset["id"]),
             "covered_labels": [0, 1, 2],
         },
     )

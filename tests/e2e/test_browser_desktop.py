@@ -11,6 +11,8 @@
 
 """Real native viewers, input streaming and reconnects from a browser-only client."""
 
+import contextlib
+import errno
 import gzip
 import hashlib
 import io
@@ -19,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import time
 
@@ -29,6 +32,7 @@ import pytest
 from conftest import ROOT, VideoStack
 from PIL import Image
 from test_video_cvat import login_workspace
+from volume_fixture import reference_mask, small_project
 
 from monailabel.client.client import Client
 from monailabel.core.chat import ChatMessage, ToolCall
@@ -170,6 +174,17 @@ QUPATH_PROBE = """
                 target_selector: center(panel.targetChoice.editor),
                 status: panel.status.text,
                 history: panel.history.text,
+                draft_proposal: panel.imageData.getProperty('MONAILabel.ProposalID'),
+                dialogs: javafx.stage.Window.windows.findAll {
+                    it.showing && it.scene?.root instanceof javafx.scene.control.DialogPane
+                }.collect { it.scene.root }.findAll { pane ->
+                    pane.buttonTypes.every { pane.lookupButton(it)?.localToScreen(0, 0) != null }
+                }.collect { pane ->
+                    [header: pane.headerText, content: pane.contentText,
+                     buttons: pane.buttonTypes.collectEntries { type ->
+                        [(type.text): center(pane.lookupButton(type))]
+                    }]
+                },
                 busy: panel.busy,
             ])
         } as javafx.event.EventHandler))
@@ -195,6 +210,9 @@ def desktop_stack(tmp_path, monkeypatch, request):
     extension.write_text(text)
     monkeypatch.setattr(browser_desktop, "RESOURCES", bridges)
     monkeypatch.setenv("MONAILABEL_TOOLS_DIR", str(ROOT / "workspace/.cache/tools"))
+    # These checks run desktops as a default installation does: without a network.
+    monkeypatch.delenv("MONAILABEL_DESKTOP_NETWORK", raising=False)
+    monkeypatch.delenv("MONAILABEL_DESKTOP_BACKEND_URL", raising=False)
     monkeypatch.setenv(
         "MONAILABEL_ALLOWED_HOSTS",
         "localhost,127.0.0.1,desktop.test," + os.environ.get("MONAILABEL_E2E_HOST", ""),
@@ -254,6 +272,48 @@ def observed(path, predicate, page, timeout=120):
     raise AssertionError(f"Native viewer did not reach the expected state: {path}\n{value}")
 
 
+def settled_dialog(state, header, timeout=30, closing=False):
+    """A QuPath dialog once its window has stopped moving: it is placed after it shows.
+
+    `state(predicate, timeout)` waits for what the viewer reports. A dialog that is `closing`
+    may be gone instead: None is returned then.
+    """
+    previous, since = None, time.monotonic()
+
+    def still(value):
+        nonlocal previous, since
+        found = [d for d in value["dialogs"] if d["header"] == header]
+        if found != previous:
+            previous, since = found, time.monotonic()
+        if closing and not found:
+            return True
+        return len(found) == 1 and time.monotonic() - since >= 1
+
+    value = state(still, timeout)
+    return next((d for d in value["dialogs"] if d["header"] == header), None)
+
+
+def answer_dialog(state, click, header, choice, notes=None):
+    """Answer a QuPath dialog by its button, as a person does."""
+    dialog = answered = settled_dialog(state, header)
+    for attempt in range(3):
+        click(dialog["buttons"][choice])
+        try:
+            state(lambda v: not any(d["header"] == header for d in v["dialogs"]), 10)
+            return answered
+        except AssertionError:
+            if attempt == 2:
+                raise
+            # Kept with the screenshots: a click that went to where the dialog was before.
+            if notes:
+                with notes.open("a") as lines:
+                    lines.write(f"{header}: click {attempt + 1} on {choice} did not close it.\n")
+        # A busy viewer closes a dialog later than that. It is clicked again only if it stays.
+        dialog = settled_dialog(state, header, closing=True)
+        if dialog is None:
+            return answered
+
+
 def fitted_desktop(page):
     from playwright.sync_api import expect
 
@@ -302,7 +362,7 @@ def test_generated_mask_opens_for_inspection(desktop_stack, install_test_model, 
     from playwright.sync_api import sync_playwright
 
     stack, client = desktop_stack
-    pid = client.post("/api/demo")["project_id"]
+    pid = small_project(client)["project_id"]
     model = install_test_model(
         stack.app.state.services, pid, channels=3 if viewer == "QuPath" else 1
     )
@@ -367,7 +427,7 @@ def test_browser_native_viewer(desktop_stack, viewer, mode, mobile, install_test
     from playwright.sync_api import expect, sync_playwright
 
     stack, client = desktop_stack
-    setup = client.post("/api/demo")
+    setup = small_project(client)
     project_id = setup["project_id"]
     install_test_model(stack.app.state.services, project_id)
     with stack.app.state.services.store.transaction() as session:
@@ -397,7 +457,7 @@ def test_browser_native_viewer(desktop_stack, viewer, mode, mobile, install_test
             for y in range(256)
         ]
     else:
-        mask = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
+        mask = reference_mask(asset["id"])
     client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "mask": mask, "covered_labels": [0, 1, 2]},
@@ -745,10 +805,10 @@ def test_slicer_submit_exit_closes_tab_and_returns_blocked_tab(desktop_stack):
     from playwright.sync_api import expect, sync_playwright
 
     stack, client = desktop_stack
-    setup = client.post("/api/demo")
+    setup = small_project(client)
     project_id = setup["project_id"]
     asset = client.get(f"/api/projects/{project_id}/assets")[0]
-    mask = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
+    mask = reference_mask(asset["id"])
     client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "mask": mask, "covered_labels": [0, 1, 2]},
@@ -810,6 +870,8 @@ def test_slicer_submit_exit_closes_tab_and_returns_blocked_tab(desktop_stack):
 
 
 def test_pathology_quickstart_region_annotation_and_submission(desktop_stack):
+    import fcntl
+
     from playwright.sync_api import sync_playwright
 
     stack, client = desktop_stack
@@ -913,7 +975,7 @@ def test_pathology_quickstart_region_annotation_and_submission(desktop_stack):
             )
             observed(
                 report,
-                lambda value: value["status"].startswith("Applied nuclei/structure labels"),
+                lambda value: value["status"].startswith("Applied the labels"),
                 desktop,
                 timeout=60,
             )
@@ -921,6 +983,77 @@ def test_pathology_quickstart_region_annotation_and_submission(desktop_stack):
             assert predictions[0][0] < asset["spatial_shape"][0]
             assert predictions[0][1] < asset["spatial_shape"][1]
             assert client.get(f"/api/assets/{asset['id']}")["revision"] == 0
+            # The draft's state is with the image before any save, for QuPath's own prompt on
+            # closing. QuPath's Save and Save As save the draft as the panel's button does.
+            observed(report, lambda value: value["draft_proposal"], desktop, timeout=15)
+            for count, keys in enumerate(["Control+s", "Control+Shift+s"], 1):
+                desktop.keyboard.press(keys)
+                observed(
+                    report,
+                    lambda value, count=count: (
+                        value["history"].count("Saved QuPath draft.") == count
+                        and value["status"].startswith("Saved QuPath draft.")
+                    ),
+                    desktop,
+                    timeout=15,
+                )
+            draft = next((report.parent / "projects").rglob("data.qpdata"))
+
+            def dialog(header):
+                value = observed(
+                    report,
+                    lambda value: any(shown["header"] == header for shown in value["dialogs"]),
+                    desktop,
+                    timeout=15,
+                )
+                return value, next(d for d in value["dialogs"] if d["header"] == header)
+
+            def choose(header, button):
+                answer_dialog(
+                    lambda predicate, timeout: observed(report, predicate, desktop, timeout),
+                    lambda at: desktop.mouse.click(*point(*at)),
+                    header,
+                    button,
+                )
+
+            # A copy saved by another window is replaced only when the person agrees, and a
+            # save that was refused is never shown as saved.
+            os.utime(draft)
+            kept = draft.stat().st_mtime_ns, draft.read_bytes()
+            desktop.keyboard.press("Control+s")
+            choose("Replace the saved QuPath draft?", "Cancel")
+            declined = "QuPath draft not saved. The copy saved outside this assistant was kept."
+            observed(
+                report,
+                lambda value: not value["dialogs"] and value["status"] == declined,
+                desktop,
+                timeout=15,
+            )
+            assert (draft.stat().st_mtime_ns, draft.read_bytes()) == kept
+            locked = (
+                "QuPath draft not saved. Another QuPath window is saving this project. Try again."
+            )
+            with (draft.parent / ".monailabel-save.lock").open("ab") as held:
+                fcntl.lockf(held, fcntl.LOCK_EX)
+                desktop.keyboard.press("Control+s")
+                choose("Replace the saved QuPath draft?", "OK")
+                # They were looking at the image, so QuPath's own Save also says it in a dialog.
+                value, shown = dialog("QuPath draft not saved")
+                assert shown["content"] == locked and value["status"] == locked
+                choose("QuPath draft not saved", "OK")
+                observed(report, lambda value: not value["dialogs"], desktop, timeout=15)
+            assert (draft.stat().st_mtime_ns, draft.read_bytes()) == kept
+            desktop.keyboard.press("Control+s")
+            choose("Replace the saved QuPath draft?", "OK")
+            observed(
+                report,
+                lambda value: (
+                    not value["dialogs"] and value["history"].count("Saved QuPath draft.") == 3
+                ),
+                desktop,
+                timeout=15,
+            )
+            assert draft.stat().st_mtime_ns != kept[0]
             prompt("Submit this annotation for review.", "viewer_edit", {"operation": "submit"})
             observed(report, lambda value: value["revision"] == 1, desktop, timeout=30)
             saved = client.get(f"/api/assets/{asset['id']}")
@@ -952,7 +1085,6 @@ def test_pathology_quickstart_region_annotation_and_submission(desktop_stack):
                         "steps_per_epoch": 2,
                         "patch_size": 16,
                         "channels": [4, 8, 16, 32],
-                        "device": "cpu",
                     },
                 },
             )
@@ -975,8 +1107,7 @@ def test_pathology_quickstart_region_annotation_and_submission(desktop_stack):
             observed(
                 report,
                 lambda value: (
-                    not value["busy"]
-                    and value["status"].startswith("Applied nuclei/structure labels")
+                    not value["busy"] and value["status"].startswith("Applied the labels")
                 ),
                 desktop,
                 timeout=60,
@@ -994,7 +1125,7 @@ def test_browser_native_voice_preserves_draft(desktop_stack, viewer, mobile):
     from playwright.sync_api import expect, sync_playwright
 
     stack, client = desktop_stack
-    project = client.post("/api/demo")["project_id"]
+    project = small_project(client)["project_id"]
     asset = client.get(f"/api/projects/{project}/assets")[0]
     if viewer == "qupath":
         image = io.BytesIO()
@@ -1081,3 +1212,175 @@ def test_browser_native_voice_preserves_draft(desktop_stack, viewer, mobile):
         finally:
             context.close()
             browser.close()
+
+
+# Runs inside a desktop, as the viewer's account, with what a viewer script could use.
+ISOLATION_PROBE = """
+import json, os, secrets, socket, ssl, sys, urllib.error, urllib.request
+
+targets, asset = json.loads(sys.argv[1]), sys.argv[2]
+report = {'interfaces': sorted(name for _, name in socket.if_nameindex()), 'errors': {}}
+for name, (host, port) in targets.items():
+    try:
+        socket.create_connection((host, port), timeout=5).close()
+        report['errors'][name] = None
+    except OSError as error:
+        report['errors'][name] = error.errno
+try:
+    socket.getaddrinfo('example.com', 443)
+    report['resolved'] = True
+except OSError:
+    report['resolved'] = False
+trust = None
+if settings['url'].startswith('https:'):
+    trust = ssl.create_default_context(cadata=settings['ca_certificate'])
+
+def call(path, body=None, headers=None):
+    request = urllib.request.Request(
+        settings['url'] + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={'Authorization': 'Bearer ' + settings['token'],
+                 'Content-Type': 'application/json', **(headers or {})},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30, context=trust) as response:
+            return [response.status, json.load(response)]
+    except urllib.error.HTTPError as error:
+        return [error.code, None]
+
+report['url'] = settings['url']
+report['account'] = call('/api/auth/me')
+local = {'X-Forwarded-For': '127.0.0.1', 'Forwarded': 'for=127.0.0.1', 'X-Real-IP': '127.0.0.1'}
+report['files'] = call('/api/assets/' + asset + '/viewer-files', headers=local)
+report['setup'] = call(
+    '/api/auth/setup',
+    {'username': 'intruder', 'password': secrets.token_urlsafe(32)},
+    local,
+)
+writes = {}
+for name, action in {
+    'create': lambda: open('/api/other', 'w'),
+    'remove': lambda: os.unlink('/api/api.sock'),
+    'replace': lambda: os.rename('/api/api.sock', '/api/moved'),
+}.items():
+    try:
+        action()
+        writes[name] = None
+    except OSError as error:
+        writes[name] = error.errno
+report['writes'] = writes
+print(json.dumps(report))
+"""
+
+
+@pytest.mark.parametrize(
+    "desktop_stack,viewer", [(False, "slicer"), (True, "qupath")], indirect=["desktop_stack"]
+)
+def test_desktop_reaches_only_the_server_api(desktop_stack, viewer, monkeypatch):
+    stack, client = desktop_stack
+    service = stack.app.state.services
+    runtime = service.desktops.runtime
+    start, settings = runtime.start, {}
+
+    def launch(identifier, name, configuration, progress):
+        # What the desktop is given as launch.json, which the viewer deletes once read.
+        settings.update(configuration)
+        return start(identifier, name, configuration, progress)
+
+    monkeypatch.setattr(runtime, "start", launch)
+    project = small_project(client)["project_id"]
+    asset = client.get(f"/api/projects/{project}/assets")[0]
+    if viewer == "qupath":
+        image = io.BytesIO()
+        Image.new("RGB", (256, 256), (220, 170, 190)).save(image, format="PNG")
+        reply = client.http.post(
+            f"/api/projects/{project}/assets/upload",
+            params={"name": "Isolated slide.png", "group_id": "isolated-slide"},
+            content=image.getvalue(),
+        )
+        reply.raise_for_status()
+        asset = reply.json()
+    targets = {}
+    with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as route:
+        # A service on the server's own computer, as a database or Docker's API would be.
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.setblocking(False)
+        port = listener.getsockname()[1]
+        targets["host loopback"] = ["127.0.0.1", port]
+        targets["internet"] = ["1.1.1.1", 443]
+        gateway = subprocess.run(
+            [
+                "docker",
+                "network",
+                "inspect",
+                "bridge",
+                "--format",
+                "{{range .IPAM.Config}}{{.Gateway}}{{end}}",
+            ],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if gateway:
+            targets["container gateway"] = [gateway, port]
+        try:
+            # Selects this computer's address on its network without sending anything.
+            route.connect(("192.0.2.1", 9))
+            targets["local network"] = [route.getsockname()[0], int(stack.url.rsplit(":", 1)[-1])]
+        except OSError:
+            pass
+        result = client.wait(
+            client.post(f"/api/assets/{asset['id']}/viewer?name={viewer}&target=browser")["id"],
+            timeout=240,
+        )
+        identifier = result["url"].rsplit("/", 1)[-1]
+        name = runtime.name(identifier)
+        api = runtime.api_socket(identifier)
+        inspected = json.loads(
+            subprocess.run(
+                ["docker", "inspect", name], capture_output=True, text=True, check=True
+            ).stdout
+        )[0]
+        assert inspected["HostConfig"]["NetworkMode"] == "none"
+        assert list(inspected["NetworkSettings"]["Networks"]) == ["none"]
+        (mount,) = [m for m in inspected["Mounts"] if m["Destination"] == "/api"]
+        assert mount["Source"] == str(api.parent) and mount["RW"] is False
+        probe = subprocess.run(
+            ["docker", "exec", "-i", name, "python3", "-", json.dumps(targets), asset["id"]],
+            # On standard input, so the session token never appears in a process list.
+            input=f"settings = {settings!r}\n" + ISOLATION_PROBE,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert probe.returncode == 0, probe.stderr[-2000:]
+        report = json.loads(probe.stdout)
+        # Nothing but the container's own loopback: no route leaves it.
+        assert report["interfaces"] == ["lo"]
+        assert report["errors"].pop("host loopback") == errno.ECONNREFUSED
+        assert set(report["errors"].values()) == {errno.ENETUNREACH}, report["errors"]
+        assert report["resolved"] is False
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+    # The one destination is the server, which answers as this user and nothing more:
+    # the request comes from this computer but is not a local one.
+    scheme = "https" if stack.https else "http"
+    assert report["url"] == f"{scheme}://127.0.0.1:{stack.url.rsplit(':', 1)[-1]}"
+    status, account = report["account"]
+    assert status == 200 and account["username"] == stack.username
+    assert report["files"][0] == 403 and report["setup"][0] == 403
+    assert set(report["writes"].values()) == {errno.EROFS}, report["writes"]
+    assert [user.username for user in service.store.list(User)] == [stack.username]
+    # The viewer works through the same path.
+    observation = runtime.root / identifier / "observed.json"
+    deadline = time.monotonic() + 180
+    loaded = None
+    while time.monotonic() < deadline and loaded != asset["id"]:
+        time.sleep(0.5)
+        with contextlib.suppress(FileNotFoundError, json.JSONDecodeError, KeyError):
+            loaded = json.loads(observation.read_text())["asset_id"]
+    assert loaded == asset["id"]
+    assert api.is_socket()
+    client.http.delete(f"/api/desktops/{identifier}").raise_for_status()
+    assert not runtime.running(identifier)
+    assert not api.parent.exists()

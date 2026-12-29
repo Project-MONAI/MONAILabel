@@ -15,6 +15,7 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
+from monailabel.core.gpu import without_device
 from monailabel.core.models import Contract
 
 
@@ -30,10 +31,17 @@ class UNetConfig(Contract):
     batch_size: int = Field(default=1, ge=1, le=32)
     learning_rate: float = Field(default=0.001, gt=0, le=0.1)
     weight_decay: float = Field(default=0, ge=0, le=1)
-    device: Literal["auto", "cpu", "cuda"] = "cuda"
     seed: int = Field(default=42, ge=0, le=2**32 - 1)
     spacing: float | None = Field(default=None, ge=0.5, le=4)
     intensity_window: tuple[float, float] | None = None
+    # "as-trained" keeps, of each label, at most as many separate pieces as its training
+    # masks had. A network trained on few cases scatters small pieces over an image.
+    pieces: Literal["all", "as-trained"] = "all"
+
+    @model_validator(mode="before")
+    @classmethod
+    def stored(cls, settings: object) -> object:
+        return without_device(settings)
 
     @model_validator(mode="after")
     def channel_sizes(self) -> Self:

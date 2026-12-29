@@ -31,4 +31,14 @@ class SegmentationEdits {
         def names = labels.collect { it.name }
         return imageData.hierarchy.annotationObjects.findAll { !names.contains(MaskObjects.labelName(it)) }
     }
+
+    /**
+     * Take one step from an undo or redo history, or null when it is empty. A step holds the
+     * objects and the proposal they came from, so a submission credits the right proposal.
+     */
+    static Map step(List<Map> source, List<Map> destination, Map current) {
+        if (!source) return null
+        destination.add(current)
+        source.remove(source.size() - 1)
+    }
 }

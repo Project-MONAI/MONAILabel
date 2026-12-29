@@ -79,7 +79,7 @@ export function deleteFiles({
   if (!assets.length) throw new Error("Select the files to delete first.");
   modal(
     `Delete ${assets.length} file${assets.length === 1 ? "" : "s"}`,
-    `<p>Delete these imported samples and their annotations, proposals and review history? This cannot be undone.</p><ul class="deletion-files">${assets.map((a) => `<li>${escapeHTML(a.name)}</li>`).join("")}</ul><p>Associated structures and their defaults are removed when no remaining sample or model uses them. Deleting the last sample clears leftover unused structures. Empty evaluation imports and related activity are also removed.</p><p>Files used in saved evaluation references, snapshots or trained models are protected.</p>` +
+    `<p>Delete these imported samples and their annotations, proposals and review history? This cannot be undone.</p><ul class="deletion-files">${assets.map((a) => `<li>${escapeHTML(a.name)}</li>`).join("")}</ul><p>Their labels and the defaults of those labels are removed when no remaining sample or model uses them. Deleting the last sample clears the labels that are left unused. Empty evaluation imports and related activity are also removed.</p><p>Files used in saved evaluation references, snapshots or trained models are protected.</p>` +
       retention +
       cancel,
     async () => {

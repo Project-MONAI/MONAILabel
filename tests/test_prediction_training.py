@@ -12,6 +12,7 @@
 """A manager's explicit choice preserves teacher provenance and held-out review."""
 
 import pytest
+from volume_fixture import reference_mask
 
 from monailabel.core.models import ReviewDecision, Snapshot
 
@@ -62,7 +63,7 @@ def test_partial_or_manual_drafts_cannot_bypass_review(client, http, seeded):
     setup, assets = seeded
     trains = [a for a in assets if a["split"] == "train"]
     submit_prediction(client, trains[0], {"axis": 2, "index": 2})
-    mask = client.get(f"/api/assets/{trains[1]['id']}/fixture")["mask"]
+    mask = reference_mask(trains[1]["id"])
     client.post(
         f"/api/assets/{trains[1]['id']}/review",
         {"base_revision": 0, "covered_labels": [0, 1, 2], "mask": mask},
@@ -82,7 +83,7 @@ def test_prediction_training_keeps_validation_separate_and_marks_model(client, h
     train = next(a for a in assets if a["split"] == "train")
     validation = next(a for a in assets if a["split"] == "validation")
     submit_prediction(client, train)
-    reference = client.get(f"/api/assets/{validation['id']}/fixture")["mask"]
+    reference = reference_mask(validation["id"])
     annotation = client.post(
         f"/api/assets/{validation['id']}/review",
         {"base_revision": 0, "mask": reference, "covered_labels": [0, 1, 2]},

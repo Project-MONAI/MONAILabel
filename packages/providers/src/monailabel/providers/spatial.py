@@ -39,7 +39,15 @@ MODELS = {
     "nninteractive": SpatialModel(
         "nnInteractive",
         InteractionCapabilities(
-            inputs={"positive_point": "volume", "negative_point": "volume", "box": "slice"},
+            inputs={
+                "positive_point": "volume",
+                "negative_point": "volume",
+                "box": "slice",
+                # Freehand strokes, each drawn on one source slice of any orientation.
+                "positive_scribble": "slice",
+                "negative_scribble": "slice",
+                "lasso": "slice",
+            },
             output_scopes=["current_slice", "full"],
             prompt_scope="volume",
             volume_only=True,
@@ -51,4 +59,13 @@ MODELS = {
 
 def capabilities(model: ModelRecord) -> InteractionCapabilities | None:
     spec = MODELS.get(model.provider)
+    if spec and model.state_key and model.provider in SAM_MODELS:
+        # A fine-tuned version retrains only the image decoder. Volume and video
+        # propagation stay with its base model.
+        return spec.interaction.model_copy(
+            update={
+                "output_scopes": ["current_slice"],
+                "video_scopes": [s for s in spec.interaction.video_scopes if s == "frame"],
+            }
+        )
     return spec.interaction if spec else None

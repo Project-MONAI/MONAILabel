@@ -14,7 +14,7 @@
 import hashlib
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import (
@@ -25,10 +25,13 @@ from monailabel.core.models import (
     SelectionRequest,
     WorkItem,
 )
+from monailabel.core.text import counted
 from monailabel.core.work import AgentPlan, AgentRequest
 from monailabel.providers.vision import VISION_PROVIDERS
-from monailabel.server import acquisition
+from monailabel.server import acquisition, first_annotation
+from monailabel.server.first_annotation import FirstPlan
 from monailabel.server.jobs import JobContext, Jobs, Outcome
+from monailabel.server.labels import with_labels
 from monailabel.server.models import Models
 from monailabel.server.selection_pool import Pool, pool
 from monailabel.server.storage import Artifacts, Session, Store
@@ -47,11 +50,29 @@ class SelectionPlan:
     targets: dict[int, str]
     preview: AgentPlan
     preparer_id: str | None = None
+    # Every eligible case before selection and limits: id -> (revision, image).
+    candidates: dict[str, tuple[int, str]] = field(default_factory=dict)
+    # Set when a hosted vision model helps make the first mask of each case.
+    first: FirstPlan | None = None
 
     def guard(self, session: Session) -> None:
         current = plan(session, self.project.id, self.request, self.preparer_id)
         if current.preview.fingerprint != self.preview.fingerprint:
             raise Conflict("Eligible cases or model settings changed. Preview the plan again.")
+
+    def surviving(self, session: Session) -> set[str]:
+        """Cases still eligible when a run finishes; unrelated project changes keep the run."""
+        current = plan(
+            session,
+            self.project.id,
+            self.request.model_copy(update={"asset_ids": []}),
+            self.preparer_id,
+        )
+        if [(m.id, m.version, m.state_key) for m in current.models] != [
+            (m.id, m.version, m.state_key) for m in self.models
+        ] or current.targets != self.targets:
+            raise Conflict("Eligible cases or model settings changed. Preview the plan again.")
+        return {k for k, v in self.candidates.items() if current.candidates.get(k) == v}
 
 
 def plan(
@@ -61,6 +82,8 @@ def plan(
     opts = request.options
     compare = request.task == "compare"
     ranking = request.task == "rank"
+    if request.first and request.task != "prepare":
+        raise DomainError(first_annotation.PREPARE_ONLY)
     n_models = (
         1
         if not ranking or opts.strategy == "entropy"
@@ -72,15 +95,32 @@ def plan(
         raise DomainError(f"This task needs {n_models} distinct automatic models.")
     models = [session.get(ModelRecord, k) for k in opts.model_ids]
     source = pool(session, project_id, opts, compare=compare, preparer_id=preparer_id)
+    if request.targets and request.task != "prepare":
+        raise DomainError("Only Generate masks names the labels it segments.")
+    # A run that names its labels is planned as if the project had them all. The ones
+    # it lacks are added when the run is confirmed, and saved nowhere before that.
+    project, named, added = with_labels(project, request.targets)
+    if 0 in named:
+        raise DomainError("Background is what no label covers. Name the labels to segment.")
     labels = {x.id: x.name for x in project.labels if x.id}
     supported = set(labels)
     for model in models:
         if Models.requires_spatial(model):
             raise DomainError("This model needs viewer prompts. Choose an automatic model.")
         supported &= Models.supported_labels(project, model)
-    ids = opts.label_ids or sorted(supported)
+    ids = [*opts.label_ids, *(i for i in named if i not in opts.label_ids)] or sorted(supported)
+    # A model segments what it was trained on, and a name beyond that is said by name.
+    if named and (beyond := [labels[i] for i in named if i not in supported]):
+        raise DomainError(
+            f"{' and '.join(m.name for m in models)} cannot segment: {', '.join(beyond)}."
+        )
+    if request.task == "prepare" and models and not ids:
+        raise DomainError(
+            f"Name the labels for {models[0].name} to segment. "
+            "This project has no label of its own that it segments."
+        )
     if len(ids) != len(set(ids)) or not set(ids) <= supported or (models and not ids):
-        raise DomainError("Choose foreground structures supported by all selected models.")
+        raise DomainError("Choose labels that every selected model segments.")
     if (
         ranking
         and opts.strategy == "entropy"
@@ -90,10 +130,16 @@ def plan(
     targets = {i: labels[i] for i in ids}
     eligible = {}
     for asset in source.assets:
-        if any(
-            (Models.requires_3d(m) and asset.kind != "volume3d")
-            or (Models.requires_2d(m) and asset.kind != "image2d")
-            for m in models
+        # A first annotation shows a volume slice by slice, so the hosted model that
+        # reads one image at a time takes volumes there and nothing else.
+        if (
+            asset.kind != "volume3d"
+            if request.first
+            else any(
+                (Models.requires_3d(m) and asset.kind != "volume3d")
+                or (Models.requires_2d(m) and asset.kind != "image2d")
+                for m in models
+            )
         ):
             source.excluded["Incompatible dimensions"] += 1
         elif (
@@ -122,6 +168,11 @@ def plan(
     if not ranking:
         source.assets = source.assets[:limit]
     remote = [m.name for m in models if remote_model(m)]
+    first = (
+        first_annotation.plan(session, project, request.first, models[0], ids, source.assets)
+        if request.first
+        else None
+    )
     identity = [
         project.id,
         project.version,
@@ -131,6 +182,8 @@ def plan(
         [(a.id, a.revision, t) for a, t in source.timings],
         source.accepted,
     ]
+    if first:
+        identity.append(first.identity)
     preview = AgentPlan(
         fingerprint=hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest(),
         eligible=count,
@@ -141,6 +194,8 @@ def plan(
         targets=list(targets.values()) if models else [],
         excluded=dict(source.excluded),
         timed_cases=len(source.timings),
+        added=added,
+        first=first.preview if first else None,
     )
     return SelectionPlan(
         project,
@@ -150,6 +205,8 @@ def plan(
         targets,
         preview,
         preparer_id,
+        {a.id: (a.revision, a.image_key) for a in eligible.values()},
+        first,
     )
 
 
@@ -175,7 +232,10 @@ class Selection:
             )
         return self.start(prepared)
 
-    def start(self, prepared: SelectionPlan, key: str | None = None) -> Job:
+    def start(
+        self, prepared: SelectionPlan, key: str | None = None, *, user_id: str | None = None
+    ) -> Job:
+        """`user_id` is the account that confirmed the plan, kept with the job."""
         request, project, source = prepared.request, prepared.project, prepared.source
         opts = request.options
         compare = request.task == "compare"
@@ -225,6 +285,22 @@ class Selection:
                                 }
                             )
                 items.append(item)
+            # Work elsewhere in the project must not discard a finished run. Changed models
+            # or targets still do; cases that stopped being eligible are left out.
+            with self.store.transaction() as session:
+                eligible = prepared.surviving(session)
+            kept = [n for n, item in enumerate(items) if item.asset_id in eligible]
+            if items and not kept:
+                raise Conflict("Eligible cases or model settings changed. Preview the plan again.")
+            if len(kept) < len(items):
+                left = len(items) - len(kept)
+                context.log(
+                    f"Left out {counted(left, 'case')} that "
+                    f"{'is' if left == 1 else 'are'} no longer eligible."
+                )
+                items = [items[n] for n in kept]
+                vectors = [vectors[n] for n in kept] if vectors else vectors
+                uncertainties = [uncertainties[n] for n in kept] if uncertainties else uncertainties
             if compare:
                 selected = sorted(items, key=lambda item: -item.score)
             elif method == "entropy":
@@ -233,8 +309,6 @@ class Selection:
                 )
             else:
                 selected = acquisition.choose(opts, items, source.groups, vectors)
-            with self.store.transaction() as session:
-                prepared.guard(session)
             return Outcome(
                 {"items": [r.model_dump(mode="json", exclude_none=True) for r in selected]}
             )
@@ -251,4 +325,5 @@ class Selection:
             work,
             key,
             guard=prepared.guard,
+            user_id=user_id,
         )

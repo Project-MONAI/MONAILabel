@@ -12,10 +12,15 @@ limitations under the License.
 */
 
 import { watchDesktop } from "./desktop-lifecycle.js";
+import { accountChanged, accountHeaders } from "./ui.js";
+import {
+  endPrompt,
+  sessionDetails,
+  viewerNames as names,
+} from "./desktop-sessions.js";
 
 const identifier = location.pathname.split("/")[2];
 const status = document.querySelector("#status");
-const names = { slicer: "3D Slicer", qupath: "QuPath" };
 
 if (identifier) {
   window.addEventListener("pagehide", () => {
@@ -23,25 +28,28 @@ if (identifier) {
   });
 }
 
+// Read once: a later sign-in on this browser must not act through this page.
+let account = "";
+let username = "";
 async function request(path, method = "GET") {
-  const response = await fetch(`/api/desktops${path}`, { method });
+  const response = await fetch(`/api/desktops${path}`, {
+    method,
+    headers: accountHeaders(account),
+  });
   if (response.status === 401)
     throw new Error("Sign in to MONAI Label, then reopen this session.");
-  if (!response.ok)
-    throw new Error(
-      (await response.json()).detail || "The desktop is unavailable.",
-    );
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => ({}))).detail;
+    // Another account signed in from this browser: show its own sessions.
+    if (accountChanged(response.status, detail)) location.reload();
+    throw new Error(detail || "The desktop is unavailable.");
+  }
   return response.status === 204 ? null : response.json();
 }
 
-async function end(id) {
-  if (
-    !confirm(
-      "End this desktop session? Submit your work first. Unsaved changes in the viewer will be lost.",
-    )
-  )
-    return;
-  await request(`/${id}`, "DELETE");
+async function end(session) {
+  if (!confirm(endPrompt(session, username))) return;
+  await request(`/${session.id}`, "DELETE");
   location.assign("/desktop");
 }
 
@@ -70,6 +78,8 @@ function fitDesktop(frame, viewer) {
 }
 
 async function start() {
+  const me = await fetch("/api/auth/me");
+  if (me.ok) ({ id: account, username } = await me.json());
   if (identifier) {
     const info = await request(`/${identifier}`);
     document.title = `${names[info.viewer]} — MONAI Label`;
@@ -98,11 +108,11 @@ async function start() {
       const sample = document.createElement("strong");
       sample.textContent = session.name;
       const details = document.createElement("small");
-      details.textContent = `${names[session.viewer]} · ${session.mode}`;
+      details.textContent = sessionDetails(session);
       link.append(sample, details);
       const button = document.createElement("button");
       button.textContent = "End session";
-      button.onclick = () => end(session.id).catch(report);
+      button.onclick = () => end(session).catch(report);
       row.append(link, button);
       document.querySelector("#list").append(row);
     }

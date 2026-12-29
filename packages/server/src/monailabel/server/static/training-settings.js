@@ -43,7 +43,6 @@ const hints = {
 export const trainingSettingLabel = (key) =>
   numbers[key]?.[0] ||
   {
-    device: "Execution device",
     intensity_window: "Image intensity range",
     spatial_dims: "Image dimensions",
     in_channels: "Image channels",
@@ -51,13 +50,24 @@ export const trainingSettingLabel = (key) =>
     strides: "Network downsampling",
     bundle: "Model bundle",
     bundle_version: "Bundle version",
-    vista_label_ids: "Original structure IDs",
-    label_mapping: "Structure mapping",
+    vista_label_ids: "Original label IDs",
+    label_mapping: "Label mapping",
     modality: "Scan modality",
+    pieces: "Separate pieces kept",
   }[key] ||
   key.replaceAll("_", " ");
+// SAM fine-tuning samples whole images and slices with a simulated prompt, not patches.
+const promptedHints = {
+  epochs:
+    "How many groups of training steps to run. Images and slices are sampled; an epoch is not a full pass through every one.",
+  steps_per_epoch:
+    "Number of weight updates in each epoch. Each step uses one batch of sampled images or slices.",
+  batch_size:
+    "Images or slices used for each weight update, each with a simulated box or click. Larger batches use more memory.",
+};
 export function trainingSettings(learner) {
   const config = learner.config;
+  const prompted = ["sam2", "medsam2"].includes(learner.recipe);
   const fields = Object.entries(numbers)
     .filter(
       ([key]) =>
@@ -72,16 +82,17 @@ export function trainingSettings(learner) {
           step = 16;
         }
       } else if (key === "patch_size") max = 128;
+      if (prompted && key === "learning_rate") max = 0.001;
       const hint =
         learner.recipe === "vista3d" && key === "batch_size"
           ? "Patches used for each weight update. VISTA3D processes them one at a time and averages their gradients."
-          : hints[key];
+          : (prompted && promptedHints[key]) || hints[key];
       return `<div><label>${label}<input name="run_${key}" aria-describedby="run-${key}-hint" type="number" min="${min}" max="${max}" step="${step}" value="${config[key] ?? ""}" ${key === "spacing" ? "" : "required"}></label><small id="run-${key}-hint">${hint}</small></div>`;
     })
     .join("");
   if (!fields) return "";
   return `<details><summary>Training settings (recommended)</summary><p class="muted">Changes apply to this run only.</p><div class="form-grid">${fields}${
-"intensity_window" in config && config.spatial_dims !== 2 ? `<div><label>Image intensity range<input name="run_intensity_window" aria-describedby="run-range-hint" placeholder="Automatic" value="${escapeHTML(config.intensity_window?.join(", ") || "")}"></label><small id="run-range-hint">Optional: minimum, maximum (for example, -200, 300). Leave blank for automatic scaling.</small></div>` : ""}</div><p class="muted" data-training-budget role="status"></p></details>`;
+"intensity_window" in config && config.spatial_dims !== 2 ? `<div><label>Image intensity range<input name="run_intensity_window" aria-describedby="run-range-hint" placeholder="Automatic" value="${escapeHTML(config.intensity_window?.join(", ") || "")}"></label><small id="run-range-hint">Optional: minimum, maximum (for example, -200, 300). Leave blank for automatic scaling.</small></div>` : ""}</div><p class="muted" data-training-budget data-unit="${prompted ? "prompted images or slices" : "sampled patches"}" data-unit-one="${prompted ? "prompted image or slice" : "sampled patch"}" role="status"></p></details>`;
 }
 
 export function bindTrainingSettings(form) {
@@ -91,11 +102,17 @@ export function bindTrainingSettings(form) {
     const value = (key) => Number(form.elements[`run_${key}`]?.value || 0);
     const steps = value("epochs") * value("steps_per_epoch");
     const patches = steps * value("batch_size");
+    // The numbers keep their thousands separators, so the nouns are chosen here.
+    const updates = `${steps.toLocaleString()} weight update${steps === 1 ? "" : "s"}`;
+    const unit =
+      patches === 1
+        ? output.dataset.unitOne || "sampled patch"
+        : output.dataset.unit || "sampled patches";
     output.textContent =
       steps && !form.elements.run_batch_size
-        ? `${steps.toLocaleString()} weight updates · nnU-Net plans batch and patch sizes`
+        ? `${updates} · nnU-Net plans batch and patch sizes`
         : steps && patches
-        ? `${steps.toLocaleString()} weight updates · ${patches.toLocaleString()} sampled patches`
+        ? `${updates} · ${patches.toLocaleString()} ${unit}`
         : "Enter epochs, training steps and batch size to see the run size.";
   };
   output.closest("details").addEventListener("input", update);
@@ -111,7 +128,7 @@ export function trainingOverrides(form, learner) {
       value = raw.trim() ? raw.split(",").map(Number) : null;
       if (value && (value.length !== 2 || !value.every(Number.isFinite)))
         throw new Error("Use two numbers for the intensity window: low, high.");
-    } else if (name !== "device") {
+    } else {
       value = raw === "" ? null : Number(raw);
     }
     if (JSON.stringify(value) !== JSON.stringify(learner.config[name]))

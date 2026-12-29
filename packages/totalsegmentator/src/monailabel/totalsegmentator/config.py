@@ -11,15 +11,15 @@
 
 """Training settings for the fixed 3 mm CT/MRI architectures."""
 
-from typing import Literal, Self
+from typing import Self
 
 from pydantic import Field, model_validator
 
+from monailabel.core.gpu import without_device
 from monailabel.core.models import Contract
 
 
 class TotalConfig(Contract):
-    device: Literal["auto", "cuda", "cpu"] = "cuda"
     epochs: int = Field(default=5, ge=1, le=100)
     steps_per_epoch: int = Field(default=10, ge=1, le=1000)
     batch_size: int = Field(default=1, ge=1, le=8)
@@ -27,6 +27,11 @@ class TotalConfig(Contract):
     weight_decay: float = Field(default=0.00001, ge=0, le=1)
     seed: int = Field(default=0, ge=0)
     label_mapping: dict[int, int] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def stored(cls, settings: object) -> object:
+        return without_device(settings)
 
     @model_validator(mode="after")
     def valid_mapping(self) -> Self:

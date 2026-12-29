@@ -21,11 +21,13 @@ import nibabel as nib
 import numpy as np
 from pydantic import JsonValue
 
+from monailabel.core.colors import standard_colors
 from monailabel.core.dataset_templates import DatasetTemplate, DatasetTemplateImport
 from monailabel.core.errors import DomainError
 from monailabel.core.evaluation import EvaluationSet
 from monailabel.core.models import Asset, ImageMetadata, Job, Project, ReviewRequest, Split
 from monailabel.core.reference_imports import EvaluationImportRequest
+from monailabel.core.text import counted
 from monailabel.server.annotation import Annotations
 from monailabel.server.data import MAX_NIFTI_BYTES, Datasets, decode_image, nifti_bytes
 from monailabel.server.dataset_downloads import Archive, Downloads, Source, sources
@@ -69,7 +71,8 @@ class DatasetTemplates:
                     "cached": self.downloads.cached(source)
                     and (
                         source.mask_download is None or self.downloads.cached(source.mask_download)
-                    )
+                    ),
+                    "target_colors": standard_colors(source.targets),
                 }
             )
             for source in sources()
@@ -123,9 +126,9 @@ class DatasetTemplates:
                 or len(set(request.targets)) != len(request.targets)
                 or not set(request.targets) <= set(source.targets)
             ):
-                raise DomainError("Choose 1–31 distinct structures from this dataset.")
+                raise DomainError("Choose 1–31 distinct labels from this dataset.")
         elif request.targets:
-            raise DomainError("Structure subsets are available for TotalSegmentator masks.")
+            raise DomainError("Labels can be chosen for TotalSegmentator masks only.")
         if source.format == "image" and request.offset:
             raise DomainError("This sample contains one image; start at case 1.")
 
@@ -262,11 +265,13 @@ class DatasetTemplates:
                 )
                 context.progress(
                     0.5,
-                    f"Importing {len(selected) - evaluation_count} cases for annotation/training "
-                    f"and {evaluation_count} images with labels for evaluation",
+                    f"Importing {counted(len(selected) - evaluation_count, 'case')} for "
+                    f"annotation/training and {counted(evaluation_count, 'image')} with labels "
+                    "for evaluation",
                 )
             ids: list[JsonValue] = []
             annotations: list[JsonValue] = []
+            references: list[JsonValue] = []
             annotation_assets: list[JsonValue] = []
             evaluation_assets: list[JsonValue] = []
             failed: list[JsonValue] = []
@@ -325,12 +330,16 @@ class DatasetTemplates:
                         annotation_assets.append(asset.id)
                     if annotation_id:
                         annotations.append(annotation_id)
+                        # A held-out case arrives with its reference accepted.
+                        if asset.split == Split.VALIDATION:
+                            references.append(annotation_id)
                 except (DomainError, ValueError, OSError) as error:
                     failed.append({"case": name, "error": str(error)})
             return Outcome(
                 {
                     "asset_ids": ids,
                     "annotation_ids": annotations,
+                    "evaluation_annotation_ids": references,
                     "failed": failed,
                     "source_url": source.source_url,
                     "evaluation_set_id": evaluation_set.id if evaluation_set else None,
@@ -398,12 +407,12 @@ class DatasetTemplates:
                         mask.shape,
                     )
                     if not set(np.unique(values)) <= {0, 1}:
-                        raise DomainError("Expected a binary structure mask.")
+                        raise DomainError("Expected a binary mask of one label.")
                     selected = values == 1
                     if np.any(selected & (mask != 0)):
                         raise DomainError(
-                            "Selected structure masks overlap; "
-                            "choose mutually exclusive structures."
+                            "The masks of the selected labels overlap; "
+                            "choose labels that exclude each other."
                         )
                     mask[selected] = identifier
         # Match known image identity before assigning a canonical dataset source group.
@@ -462,9 +471,7 @@ class DatasetTemplates:
             or len(names) > 31
             or any(key < 1 or key > 255 or not value.strip() for key, value in names.items())
         ):
-            raise DomainError(
-                "Dataset labels must define 1–31 foreground structures with IDs 1–255."
-            )
+            raise DomainError("The dataset must define 1–31 foreground labels with IDs 1–255.")
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
             updated, mapping = imported_labels(project, names)

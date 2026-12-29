@@ -20,6 +20,8 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import JsonValue
 
+from monailabel.core.first_annotation import SliceLocation
+from monailabel.core.label_work import SliceAdvice
 from monailabel.core.models import (
     ClassificationObject,
     Label,
@@ -29,7 +31,7 @@ from monailabel.core.models import (
     SpatialPrompt,
     TrainingMode,
 )
-from monailabel.core.video import ToolDetection, VideoKeyframe
+from monailabel.core.video import ToolDetection, TrackingLoss, VideoKeyframe
 
 Image = NDArray[np.float32]
 Mask = NDArray[np.uint8]
@@ -155,6 +157,9 @@ class VideoTrackingResult:
     # Lossless PNG masks on the original source grid, keyed by frame number.
     masks: dict[int, bytes]
     warnings: list[str]
+    # Set when the tracker stopped early; `keyframes` then ends on the last frame with the
+    # target. A tracker that leaves it unset reports absence through outside keyframes.
+    loss: TrackingLoss | None = None
 
 
 class VideoTracker(Protocol):
@@ -175,3 +180,45 @@ class ToolDetector(Protocol):
     def locate(
         self, image: Image, label: Label, prompt: str, model: ModelRecord
     ) -> ToolDetection: ...
+
+
+@dataclass(frozen=True)
+class MaskSlice:
+    """One 2D picture of a generated mask: a 2D image, or one slice of a volume."""
+
+    # `H×W×C`. A 2D image is in [0, 1]; a volume slice keeps its source intensities.
+    image: Image
+    # `H×W`: the pixels of one label on this picture.
+    mask: NDArray[np.bool_]
+    # First row, first column, last row and last column, all inclusive, of that label in
+    # the whole case as this picture is laid out. The label on this picture lies inside.
+    box: tuple[int, int, int, int]
+    volume: bool = False
+    # How a volume slice is laid out, when the volume's geometry says so.
+    layout: str = ""
+    # The intensities a volume slice is shown between, when it has to be shown as an
+    # earlier picture of it was. None: chosen from the label on this picture.
+    window: tuple[float, float] | None = None
+
+
+class MaskReviewer(Protocol):
+    """Gives advice on one outlined picture. It never changes or approves a mask."""
+
+    def review(
+        self, view: MaskSlice, label: Label, prompt: str, model: ModelRecord
+    ) -> SliceAdvice: ...
+
+
+class LabelLocator(Protocol):
+    """Says where one label lies on one slice. Its box only ever prompts a local model."""
+
+    def locate(
+        self,
+        picture: Image,
+        label: Label,
+        prompt: str,
+        model: ModelRecord,
+        *,
+        layout: str = "",
+        traced: bool = False,
+    ) -> SliceLocation: ...

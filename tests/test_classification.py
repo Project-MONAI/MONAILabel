@@ -209,6 +209,26 @@ def test_classification_job_crops_once_publishes_proposal_and_enforces_access(
     assert http.get(proposal_path).status_code == 403
 
 
+def test_one_object_is_classified_as_one_object(client, http, classification_setup):
+    from monailabel.core.models import Job
+
+    project, _, request = classification_setup
+    request["context"]["classification"]["objects"] = [OBJECTS[0].model_dump()]
+    service = http.app.state.services
+    said = []
+
+    class Classifier:
+        def classify(self, image, objects, categories, prompt, model):
+            said.append(service.store.list(Job, project["id"])[0].progress_message)
+            return [ObjectClassification(object_id=o.id, category="Type A") for o in objects]
+
+    service.models.classifiers["openai-chat-polygons"] = Classifier()
+    reply = client.post(f"/api/projects/{project['id']}/assistant", request)
+    client.wait(reply["job_id"])
+    assert reply["message"].startswith("Classifying 1 annotated object into Type A, Type B. ")
+    assert said == ["Classifying 1 object · Vision"]
+
+
 def test_stale_or_invalid_classification_creates_no_proposal(client, http, classification_setup):
     project, _, request = classification_setup
     prefix = f"/api/projects/{project['id']}"

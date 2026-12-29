@@ -66,7 +66,7 @@ def _key_usage(*, authority: bool) -> x509.KeyUsage:
 
 def _names(host: str) -> x509.SubjectAlternativeName:
     names: set[x509.GeneralName] = set()
-    for name in {*allowed_hosts(), host, "localhost", "127.0.0.1", "::1"} - {"testserver"}:
+    for name in {*allowed_hosts(), host, "localhost", "127.0.0.1", "::1"}:
         name = name.strip("[]").split("%", 1)[0]
         try:
             address = ip_address(name)

@@ -32,6 +32,7 @@ from monai.transforms.compose import Compose
 from monai.transforms.post.dictionary import Invertd
 from pydantic import JsonValue
 
+from monailabel.core import gpu
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Label, ModelRecord, TrainingMode
 from monailabel.core.ports import (
@@ -47,14 +48,6 @@ from monailabel.monai.vista_config import VistaConfig
 from monailabel.monai.vista_weights import pretrained_weights
 from monailabel.monai.volumes import prepare_volume
 from monailabel.providers.vista3d import CHECKSUM, REVISION, mapping
-
-
-def device_for(config: VistaConfig) -> torch.device:
-    if config.device == "cuda" and not torch.cuda.is_available():
-        raise DomainError(
-            "VISTA3D requires a CUDA-capable PyTorch installation for this configuration."
-        )
-    return torch.device(config.device)
 
 
 def prepare(
@@ -73,9 +66,12 @@ def load_checkpoint(state: dict[str, JsonValue], artifacts: BinaryArtifacts) -> 
     )
 
 
-def load_base(net: torch.nn.Module) -> None:
-    weights = torch.load(pretrained_weights(), map_location="cpu", weights_only=True)
-    net.load_state_dict(weights.get("model", weights), strict=True)
+def load_base(net: torch.nn.Module | None) -> None:
+    """Load the verified base weights; without a network, only fetch them."""
+    path = pretrained_weights()
+    if net is not None:
+        weights = torch.load(path, map_location="cpu", weights_only=True)
+        net.load_state_dict(weights.get("model", weights), strict=True)
 
 
 class VistaSegmenter:
@@ -85,6 +81,7 @@ class VistaSegmenter:
     def predict_volume(
         self, volume: Volume, labels: list[Label], prompt: str, model: ModelRecord
     ) -> Prediction:
+        device = gpu.device()
         config = VistaConfig.model_validate(model.config)
         selected = [label.id for label in labels if label.id]
         indices = (
@@ -92,8 +89,9 @@ class VistaSegmenter:
         )
         if not selected or not set(selected) <= set(indices):
             raise DomainError("Choose targets supported by this VISTA3D model.")
+        if model.read_only:
+            load_base(None)  # A first download must not hold the shared runtime.
         with execution(), torch.inference_mode():
-            device = device_for(config)
             data, transform = prepare(volume, config)
             net = vista3d132()
             if model.read_only:
@@ -142,6 +140,7 @@ class VistaTrainer:
         parent_state: dict[str, JsonValue] | None,
         progress: Progress,
     ) -> dict[str, JsonValue]:
+        device = gpu.device()
         samples = list(samples)
         config = self.config
         selected = label_ids[1:]
@@ -163,8 +162,9 @@ class VistaTrainer:
             and mode != TrainingMode.FINE_TUNE
         ):
             raise DomainError("Create a new model by fine-tuning the read-only VISTA3D base.")
+        if parent_state and parent_state.get("format") == "vista3d-base-v1":
+            load_base(None)  # A first download must not hold the shared runtime.
         with execution(progress):
-            device = device_for(config)
             rng = np.random.default_rng(config.seed)
             torch.manual_seed(config.seed)
             net = vista3d132()
@@ -273,8 +273,7 @@ class VistaTrainer:
             optimizer.zero_grad(set_to_none=True)
             del x, y, logits, loss, classes
             cache.clear()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            torch.cuda.empty_cache()
             net.cpu()
             optimizer_state = optimizer.state_dict()
             for values in optimizer_state["state"].values():

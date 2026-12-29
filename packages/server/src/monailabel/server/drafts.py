@@ -14,15 +14,15 @@
 import io
 import math
 import zlib
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import Response
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from monailabel.core.errors import Conflict, DomainError
+from monailabel.core.errors import Conflict, DomainError, NotFound
 from monailabel.core.geometry import label_counts
 from monailabel.core.inspection import ReadingPair
 from monailabel.core.models import Asset, Contract, Project, Proposal, Record, Role, User
@@ -44,6 +44,10 @@ class MaskDraft(Record):
     base_revision: int
     proposal_id: str | None = None
     prepared: bool = False
+    # What the viewer had measured on the sample when it saved this mask. A viewer that
+    # restores the draft goes on from them. A draft from before they were kept has none.
+    active_seconds: int = 0
+    edits: int = 0
 
 
 class DraftSlot(Contract):
@@ -78,6 +82,27 @@ def resolve_prepared(session: Session, artifacts: Artifacts, draft: MaskDraft) -
     ).fetchone()[0]
     matches = zlib.decompress(packed) == artifacts.array(proposal.mask_key).tobytes()
     return draft.model_copy(update={"prepared": matches})
+
+
+def linked(session: Session, proposal_id: str, asset: Asset, user: User) -> str | None:
+    """The proposal a draft may name as the model result its mask began as, or None.
+
+    Only one that the draft's owner could submit now: pending, for this sample and
+    revision, and no other person's refinement preview. Anything else is left out and
+    the mask is saved all the same: a draft is never refused over its link to a model.
+    """
+    try:
+        proposal = session.get(Proposal, proposal_id)
+    except NotFound:
+        return None
+    if (
+        proposal.asset_id != asset.id
+        or proposal.status != "pending"
+        or proposal.base_revision != asset.revision
+        or (proposal.editor_owner_id and proposal.editor_owner_id != user.id)
+    ):
+        return None
+    return proposal.id
 
 
 @router.get("/projects/{project_id}/drafts")
@@ -117,6 +142,11 @@ async def save(
     user: Principal,
     x_draft_version: str = Header(),
     x_draft_owner: str = Header(),
+    # A viewer states what it measured so far and the proposal its mask began as, which
+    # may be none. A client that states neither leaves what the draft held.
+    active_seconds: Annotated[int | None, Query(ge=0, le=604800)] = None,
+    edits: Annotated[int | None, Query(ge=0, le=1_000_000)] = None,
+    proposal_id: Annotated[str | None, Query(max_length=64)] = None,
 ) -> MaskDraft:
     asset = await run_in_threadpool(service.store.get, Asset, asset_id)
     await run_in_threadpool(check, service, asset, user, mode)
@@ -152,8 +182,22 @@ async def save(
                     "DELETE FROM records WHERE kind='MaskDraft' AND id=?",
                     (previous.id,),
                 )
+            proposal, seconds, count = (
+                (previous.proposal_id, previous.active_seconds, previous.edits)
+                if previous
+                else (None, 0, 0)
+            )
+            if proposal_id is not None:
+                proposal = linked(session, proposal_id, source, owner)
             return put_draft(
-                session, source, owner, mode, packed, previous.proposal_id if previous else None
+                session,
+                source,
+                owner,
+                mode,
+                packed,
+                proposal,
+                active_seconds=seconds if active_seconds is None else active_seconds,
+                edits=count if edits is None else edits,
             )
 
     return await run_in_threadpool(commit)
@@ -168,6 +212,8 @@ def put_draft(
     proposal_id: str | None,
     *,
     prepared: bool = False,
+    active_seconds: int = 0,
+    edits: int = 0,
 ) -> MaskDraft:
     item = MaskDraft(
         project_id=asset.project_id,
@@ -177,6 +223,8 @@ def put_draft(
         user_id=user.id,
         proposal_id=proposal_id,
         prepared=prepared,
+        active_seconds=active_seconds,
+        edits=edits,
     )
     session.insert(item)
     session.connection.execute("INSERT INTO draft_content(id,mask) VALUES(?,?)", (item.id, packed))

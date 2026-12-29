@@ -282,17 +282,21 @@ def test_full_image_tiles_preserve_resolution_edges_and_stitch_once(client, http
             return Prediction((image[..., 0] > 0.5).astype(np.uint8))
 
     http.app.state.services.models.providers["http-mask"] = Segmenter()
-    reply = client.post(
-        f"/api/projects/{project['id']}/assistant",
-        {
-            "message": "annotate the full image for nuclei",
-            "context": {
-                "asset_id": asset["id"],
-                "model_id": model["id"],
-                "image_tiling": {"tile_size": 64, "overlap": 8},
+
+    def annotate(sample):
+        return client.post(
+            f"/api/projects/{project['id']}/assistant",
+            {
+                "message": "annotate the full image for nuclei",
+                "context": {
+                    "asset_id": sample["id"],
+                    "model_id": model["id"],
+                    "image_tiling": {"tile_size": 64, "overlap": 8},
+                },
             },
-        },
-    )
+        )
+
+    reply = annotate(asset)
     result = client.wait(reply["job_id"])
     assert "9 native-resolution tiles" in reply["message"] and len(calls) == 9
     mask = np.frombuffer(
@@ -304,6 +308,19 @@ def test_full_image_tiles_preserve_resolution_edges_and_stitch_once(client, http
         w = tile.write
         coverage[w.y : w.y + w.height, w.x : w.x + w.width] += 1
     assert np.all(coverage == 1)
+    # An image that fits in one tile is sent as one tile.
+    out = io.BytesIO()
+    Image.fromarray(pixels[:40, :48]).save(out, format="PNG")
+    small = http.post(
+        f"/api/projects/{project['id']}/assets/upload",
+        params={"name": "small.png", "group_id": "small"},
+        content=out.getvalue(),
+    ).json()
+    calls.clear()
+    reply = annotate(small)
+    client.wait(reply["job_id"])
+    assert "in 1 native-resolution tile, up to 64 × 64 pixels" in reply["message"]
+    assert calls == [(40, 48, 3)]
 
 
 def test_tiled_failure_does_not_publish_partial_labels(client, http, region_setup):

@@ -35,9 +35,11 @@ def test_catalog_is_valid_and_covers_only_registered_tools(http):
     names = {s.header.name for s in skills()}
     assert len(names) == len(skills())
     assert all(s.tools <= registry.tools.keys() for s in skills())
-    assert set(registry.tools) == {"inspect_workspace", "clarify_request"} | set().union(
-        *(s.tools for s in skills())
-    )
+    always = {"inspect_workspace", "clarify_request", "explain_unavailable"}
+    # A tool the model is never offered is reached by an exact command and needs no skill.
+    offered = {name for name, tool in registry.tools.items() if tool.offered}
+    assert offered == always | set().union(*(s.tools for s in skills()))
+    assert set(registry.tools) - offered == {"show_guide"}
     assert all(len(s.body.split()) < 1000 for s in skills())
 
 
@@ -207,6 +209,7 @@ def test_skill_loading_is_selective_and_scoped_to_the_current_turn(client, http,
         "review_saved_annotations",
         "plan_agent",
         "clarify_request",
+        "explain_unavailable",
     }
     assert any("<skill_instructions" in m.content for m in loaded[0] if m.role == "tool")
     assert "<name>monailabel-radiology</name>" not in initial[0][0].content
@@ -229,6 +232,42 @@ def test_unknown_skill_cannot_read_local_files_or_execute_actions(client, http):
     assert not result["tools"]
     assert {t.name for t in planner.calls[-1][1]} == {"load_skill"}
     assert "Choose a skill" in planner.calls[-1][0][-1].content
+
+
+def test_new_label_opens_through_the_project_agents_skill_and_starts_nothing(client, http, seeded):
+    setup, _ = seeded
+    pid = setup["project_id"]
+    skill = next(s for s in skills() if s.header.name == "monailabel-project-agents")
+    # The skill says how to name the label, and that the tool decides nothing.
+    assert "| label |" in skill.body
+    assert "set target to the label's name" in skill.body
+    assert "It starts nothing and approves nothing" in skill.body
+    name = next(
+        label["name"] for label in client.get(f"/api/projects/{pid}")["labels"] if label["id"]
+    )
+    jobs = client.get(f"/api/projects/{pid}/jobs")
+    planner = http.app.state.services.assistants.provider
+    planner.queue = [
+        call("load_skill", name=skill.header.name),
+        call("plan_agent", task="label", target=name),
+    ]
+    reply = client.post(
+        f"/api/projects/{pid}/assistant", {"message": f"Open New label for {name}."}
+    )
+    # Only once the skill is loaded is the tool offered, with the label task among its tasks.
+    before, after = (
+        {tool.name: tool for tool in tools}
+        for tools in (planner.calls[-2][1], planner.calls[-1][1])
+    )
+    assert "plan_agent" not in before
+    assert "label" in after["plan_agent"].parameters["properties"]["task"]["enum"]
+    assert reply["tools"] == ["plan_agent"] and not reply.get("job_id")
+    assert reply["data"]["agent"] == {"task": "label", "target": name}
+    assert reply["data"]["label"]["name"] == name
+    assert reply["message"].startswith(f'New label for "{name}". ')
+    assert reply["message"].endswith("Nothing was started or approved.")
+    assert client.get(f"/api/projects/{pid}/jobs") == jobs
+    assert not client.get(f"/api/projects/{pid}/learners")
 
 
 def test_corrected_lookup_can_continue_to_the_requested_preview(http, client, seeded):
@@ -288,19 +327,17 @@ def test_listing_is_complete_after_inspection_without_requiring_a_mutation(clien
     assert client.get(f"/api/projects/{setup['project_id']}/decisions") == []
 
 
-def test_assistant_and_model_page_list_the_same_training_recipes(client, http, seeded):
-    demo, _ = seeded
-    regular = client.post("/api/projects", {"name": "Project training"})
-    for project_id in (regular["id"], demo["project_id"]):
-        http.app.state.services.assistants.provider.queue = [
-            call("load_skill", name="monailabel-workspace", purpose="answer"),
-            call("inspect_workspace", collection="training_recipes"),
-        ]
-        reply = client.post(
-            "/api/assistant", {"project_id": project_id, "message": "List the training recipes"}
-        )
-        listed = [r["id"] for r in reply["data"]["training_recipes"]]
-        assert listed == [r["id"] for r in client.get(f"/api/projects/{project_id}/recipes")]
+def test_assistant_and_model_page_list_the_same_training_recipes(client, http):
+    project_id = client.post("/api/projects", {"name": "Project training"})["id"]
+    http.app.state.services.assistants.provider.queue = [
+        call("load_skill", name="monailabel-workspace", purpose="answer"),
+        call("inspect_workspace", collection="training_recipes"),
+    ]
+    reply = client.post(
+        "/api/assistant", {"project_id": project_id, "message": "List the training recipes"}
+    )
+    listed = [r["id"] for r in reply["data"]["training_recipes"]]
+    assert listed == [r["id"] for r in client.get(f"/api/projects/{project_id}/recipes")]
 
 
 def test_training_defaults_come_from_recipe_config_without_starting_work(client, http):
@@ -392,6 +429,32 @@ def test_mistaking_a_skill_for_a_tool_is_repaired_without_executing_it(http, cli
     assert client.post("/api/assistant", request) == result
     assert [p["name"] for p in client.get("/api/projects")] == ["Test"]
     assert len(planner.calls) == 3
+
+
+def test_chat_creates_a_project_without_labels_and_says_where_they_are_named(http, client):
+    from monailabel.server.assistant_tools.workspace import ProjectArgs
+
+    # Labels are named where masks are made, so the tool has no field for them.
+    assert set(ProjectArgs.model_fields) == {"name", "instructions"}
+    planner = http.app.state.services.assistants.provider
+    planner.queue = [
+        call("load_skill", name="monailabel-workspace"),
+        # A planner that still sends labels is told to leave them out, and nothing is made.
+        call("create_project", name="Chest", labels=[{"id": 1, "name": "Lungs"}]),
+        call("create_project", name="Chest"),
+    ]
+    reply = client.post(
+        "/api/assistant", {"message": "Create a project called Chest for lungs and heart."}
+    )
+    assert reply["tools"] == ["create_project"]
+    assert reply["message"] == (
+        "Created project Chest. Import data next. You name labels later, when you generate "
+        "masks or start New label."
+    )
+    [project] = client.get("/api/projects")
+    assert [label["name"] for label in project["labels"]] == ["Background"]
+    repair = planner.calls[-1][0][-1].content
+    assert "labels" in repair
 
 
 def test_named_evaluation_reference_is_project_scoped_and_unambiguous(client, http):

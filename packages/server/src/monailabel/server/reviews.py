@@ -15,12 +15,18 @@ from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import (
     BatchReviewRequest,
     DecisionRequest,
+    Project,
     ReviewDecision,
     User,
 )
 from monailabel.core.review_units import UnitAnnotation
 from monailabel.server.model_splits import refresh_percentage_sets
-from monailabel.server.review_units.decisions import decide_source_units, target
+from monailabel.server.review_units.decisions import (
+    check_reviewer,
+    check_seen,
+    decide_source_units,
+    target,
+)
 from monailabel.server.storage import Store
 
 
@@ -28,18 +34,36 @@ class Reviews:
     def __init__(self, store: Store):
         self.store = store
 
+    def set_policy(self, project_id: str, different_reviewer: bool, base_version: int) -> Project:
+        """Turn the project's different-reviewer requirement on or off."""
+        with self.store.transaction() as session:
+            project = session.get(Project, project_id)
+            if base_version != project.version:
+                raise Conflict("Project changed. Refresh before saving your settings.")
+            updated = project.model_copy(
+                update={
+                    "different_reviewer_required": different_reviewer,
+                    "version": project.version + 1,
+                }
+            )
+            session.update(updated)
+        return updated
+
     def decide(self, annotation_id: str, request: DecisionRequest, user: User) -> ReviewDecision:
         with self.store.transaction() as session:
             annotation, asset = target(session, annotation_id)
             if asset.annotation_id != annotation.id:
                 raise Conflict("This annotation was superseded. Review the current revision.")
+            check_reviewer(session, asset.project_id, annotation, user.id)
+            check_seen(session, asset.project_id, annotation.id, request, user.id)
             decision = ReviewDecision(
                 project_id=asset.project_id,
                 asset_id=annotation.asset_id,
                 annotation_id=annotation.id,
                 revision=annotation.revision,
                 reviewer_id=user.id,
-                **request.model_dump(),
+                verdict=request.verdict,
+                comment=request.comment,
             )
             session.insert(decision)
             if not isinstance(annotation, UnitAnnotation):
@@ -70,6 +94,7 @@ class Reviews:
                     raise Conflict("A review decision changed. Refresh reviews and try again.")
                 if (previous.verdict if previous else "pending") == request.verdict:
                     continue
+                check_reviewer(session, project_id, annotation, user.id)
                 decision = ReviewDecision(
                     project_id=project_id,
                     asset_id=annotation.asset_id,

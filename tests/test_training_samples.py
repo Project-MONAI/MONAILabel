@@ -80,6 +80,16 @@ def test_training_filters_preserve_evaluation_and_snapshot_history(client, http,
         next(s for s in sources if s["id"] == "template:Task09_Spleen")["asset_ids"]
         == available[:4]
     )
+    # A run of one image from one source counts each as one.
+    one = {"source_ids": ["template:Task09_Spleen"], "asset_ids": available[:1], "limit": 1}
+    third = client.post(route, {**request, "sample_filter": one})
+    client.wait(third["id"])
+    logs = [e["message"] for e in client.get(f"/api/jobs/{third['id']}/logs")["entries"]]
+    assert logs[2:4] == [
+        "Spleen · pixel-gaussian · scratch · 1 training sample from 1 source file.",
+        "Training filters · 1 source · 1 selected image · limit 1 image · 1 eligible training "
+        "sample; evaluation unchanged.",
+    ]
 
 
 @pytest.mark.parametrize(

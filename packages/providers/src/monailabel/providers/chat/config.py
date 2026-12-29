@@ -21,6 +21,12 @@ from monailabel.core.models import Contract
 
 from .local_models import LOCAL_MODELS
 
+BUILT_IN_ENDPOINTS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+}
+
 
 class CoordinatorConfig(Contract):
     provider: Literal["local", "openai", "anthropic", "gemini", "compatible"] = "local"
@@ -74,6 +80,17 @@ class CoordinatorConfig(Contract):
                 )
             if url.scheme != "https" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
                 raise ValueError("Remote coordinator endpoints require HTTPS.")
+            # A built-in provider key must never be sent to another host by default.
+            if (
+                self.credential_env
+                and not self.key_env
+                and self.base_url.rstrip("/") != (BUILT_IN_ENDPOINTS[self.provider])
+            ):
+                raise ValueError(
+                    "Pass --assistant-key-env explicitly when --assistant-base-url replaces "
+                    f"the {self.provider} endpoint; {self.credential_env} is only sent to "
+                    "the provider's own API."
+                )
         return self
 
     @property
@@ -86,9 +103,7 @@ class CoordinatorConfig(Contract):
             self.base_url
             or {
                 "local": f"http://127.0.0.1:{LOCAL_MODELS[self.variant].port}/v1",
-                "openai": "https://api.openai.com/v1",
-                "anthropic": "https://api.anthropic.com/v1",
-                "gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+                **BUILT_IN_ENDPOINTS,
             }.get(self.provider, "")
         ).rstrip("/")
 

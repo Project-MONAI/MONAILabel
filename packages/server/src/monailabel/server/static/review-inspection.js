@@ -12,7 +12,11 @@ limitations under the License.
 */
 
 import { annotationGuide, escapeHTML as esc } from "./ui.js";
-import { mayReview } from "./review-controls.js";
+import {
+  DIFFERENT_REVIEWER,
+  mayReview,
+  ownSubmission,
+} from "./review-controls.js";
 import { reviewItems } from "./review-items.js";
 
 function frameControls(range) {
@@ -23,10 +27,13 @@ function frameControls(range) {
       <button class="secondary" data-step="1" type="button" aria-label="Next frame">Next</button>
     </div>
     <input id="review-frame" type="range" data-review-frame min="${range.start}" max="${range.stop - 1}" value="${range.start}" step="1">
+  </div>`;
+}
+
+const frameTracks = `<div class="frame-tracks">
     <p data-track-summary class="muted" role="status">Reading tracks…</p>
     <select data-track-events hidden aria-label="Jump to a track event"></select>
   </div>`;
-}
 
 async function showTimeline(host, item, project, api, move) {
   const summary = host.querySelector("[data-track-summary]");
@@ -37,6 +44,7 @@ async function showTimeline(host, item, project, api, move) {
     occluded: "occluded",
     clear: "visible again",
     last_visible: "last visible frame",
+    lost: "tracking lost after this frame; the frames it missed are not used for training",
   };
   try {
     const data = await api(
@@ -74,7 +82,8 @@ export function inspectReview(
 ) {
   const item = reviewItems(state).find((u) => u.unit_id === id);
   if (!item) throw new Error("This review item is no longer available.");
-  const canReview = mayReview(state);
+  const own = mayReview(state) && ownSubmission(state, item);
+  const canReview = mayReview(state) && !own;
   const canAnnotate =
     state.roles.includes("manager") || state.roles.includes("annotator");
   const prior = latestDecision(item);
@@ -88,14 +97,22 @@ export function inspectReview(
     `<section data-review-inspection>
        <p>${esc(description)} · Revision ${item.revision}</p>
        ${annotationGuide(state.project)}
-       <img class="review-preview" alt="Submitted annotation over its source image">
-       <p data-preview-status role="status"></p>
-       ${frames ? frameControls(range) : ""}
-       <div class="toolbar">
-         <label class="checkbox-row"><input type="checkbox" data-review-overlay checked>Show segmentation</label>
-         <button type="button" class="secondary" data-review-edit>Open ${frames ? "CVAT" : "QuPath"} to correct</button>
-       </div>
-       ${canReview ? `<label for="review-verdict">Decision</label><select id="review-verdict" name="verdict"><option value="pending">Pending review</option><option value="accepted">Good</option><option value="changes_requested">Needs changes</option></select><label>Comment (optional)<textarea name="comment" maxlength="4000">${esc(prior?.comment || "")}</textarea></label>` : ""}</section>`,
+       <div class="review-columns">
+         <div class="review-picture">
+           <img class="review-preview" alt="Submitted annotation over its source image">
+           <p data-preview-status role="status"></p>
+         </div>
+         ${frames ? frameControls(range) : ""}
+         <div class="review-side">
+           ${frames ? frameTracks : ""}
+           <div class="toolbar">
+             <label class="checkbox-row"><input type="checkbox" data-review-overlay checked>Show segmentation</label>
+             <button type="button" class="secondary" data-review-edit>Open ${frames ? "CVAT" : "QuPath"} to ${canAnnotate || !frames ? "correct" : "inspect"}</button>
+           </div>
+           ${own ? `<p class="muted" data-different-reviewer>${DIFFERENT_REVIEWER}</p>` : ""}
+           ${canReview ? `<label for="review-verdict">Decision</label><select id="review-verdict" name="verdict"><option value="pending">Pending review</option><option value="accepted">Good</option><option value="changes_requested">Needs changes</option></select><label>Comment (optional)<textarea name="comment" maxlength="4000">${esc(prior?.comment || "")}</textarea></label>` : ""}
+         </div>
+       </div></section>`,
     async (form) => {
       if (canReview) {
         await api(`/review-units/${id}/decision`, "POST", {
@@ -153,10 +170,12 @@ export function inspectReview(
     showTimeline(host, item, state.project, api, move);
   }
   const edit = host.querySelector("[data-review-edit]");
-  edit.hidden = !canAnnotate;
+  // A reviewer inspects a frame range in CVAT and corrects a region in QuPath;
+  // an annotator without review access opens the editor to correct instead.
+  edit.hidden = !(canAnnotate || mayReview(state));
   edit.onclick = () => {
     host.closest("dialog").close();
-    openViewer(item);
+    openViewer(item, mayReview(state) ? "review" : "annotation");
   };
   load();
 }

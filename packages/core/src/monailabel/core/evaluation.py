@@ -35,6 +35,8 @@ class EvaluationReadiness(Contract):
     source: Literal["model", "project", "set"] | None = None
     label_ids: list[int] = Field(default_factory=list)
     sample_count: int = 0
+    # The compared models that run outside this server: they are sent the held-out images.
+    remote_models: list[str] = Field(default_factory=list)
     blocker: str | None = None
     missing_references: bool = False
 
@@ -96,3 +98,37 @@ class EvaluationReservation(Record):
     project_id: str
     group_id: str
     image_keys: list[str]
+
+
+class ScoreReading(Contract):
+    """One model's Dice on one label of a stored evaluation, as it counts.
+
+    A model's Dice on a case whose scored mask began as a mask of that model is agreement
+    with itself. It is read on the other cases.
+    """
+
+    # The Dice that counts. None where none does: no case is left, or the evaluation
+    # kept one score for several labels of a case, so that none can be read on a part.
+    dice: float | None
+    # How many cases that Dice is of, or would be.
+    cases: int
+    # How many cases are left out because the scored mask of the label began as a mask
+    # of the model: for a trained model, of any version of its training setup.
+    own: int = 0
+
+
+class EvaluationReading(Contract):
+    """A stored evaluation as it is read. The evaluation itself is left as it was."""
+
+    evaluation_id: str
+    # How many cases the evaluation scored.
+    cases: int
+    # Each side's Dice by label.
+    candidate: dict[int, ScoreReading]
+    baseline: dict[int, ScoreReading]
+    # The mean of the labels' Dice that count. None where none does.
+    candidate_mean: float | None
+    baseline_mean: float | None
+    # The lowest Dice that the candidate has on one case of its own, among the cases on
+    # which it counts for every label. None where no such case has a Dice.
+    candidate_lowest: float | None = None

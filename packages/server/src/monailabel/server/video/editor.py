@@ -14,7 +14,7 @@
 import os
 import secrets
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
@@ -34,9 +34,14 @@ from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.secrets import EncryptedCredential, Secrets
 from monailabel.server.storage import Store
 from monailabel.server.video.assets import Videos
+from monailabel.server.video.losses import lost_proposals, restore_losses
 from monailabel.server.video.models import ManagedCvatRuntime, VideoEditor
-from monailabel.viewers.cvat import CvatClient, decode_tracks, validate_url
-from monailabel.viewers.cvat_runtime import CvatManager
+from monailabel.viewers.cvat import CvatClient, decode_tracks, mask_tracks, validate_url
+from monailabel.viewers.cvat_runtime import CVAT_DATA, CvatManager, require_space, unhealthy
+
+# How far along the job's bar each part of opening an editor is. Starting CVAT takes
+# from seconds to many minutes, so its steps are told apart by their text.
+STARTING, READY = 0.05, 0.3
 
 
 class VideoEditors:
@@ -84,11 +89,13 @@ class VideoEditors:
                             session.insert(stored)
                     password = self.credentials.cipher.decrypt(stored.ciphertext.encode()).decode()
                     username = "monailabel_service"
-                    url = self.manager.ensure(
-                        username,
-                        password,
-                        lambda message: context.progress(0.02, message) if context else None,
-                    )
+
+                    def starting(message: str) -> None:
+                        if context:
+                            context.progress(STARTING, message)
+
+                    url = self.manager.ensure(username, password, starting)
+                    starting("Signing in to CVAT.")
                     try:
                         with httpx.Client(timeout=30) as http:
                             response = http.post(
@@ -112,6 +119,40 @@ class VideoEditors:
             )
         return self.client
 
+    def require_space(self, incoming: int = 0, retry: str = "open the editor again") -> None:
+        """Keep 1 GiB free where the workspace and the managed CVAT data are written."""
+        require_space(
+            [
+                ("the workspace", self.store.path.parent),
+                (CVAT_DATA, self.manager.data_root if self.managed else None),
+            ],
+            incoming,
+            retry,
+        )
+
+    def require_healthy(
+        self, wait: float = 0, waiting: Callable[[str], None] | None = None
+    ) -> None:
+        """Say why managed CVAT refuses work, which its own page does not explain.
+
+        Only a stack this process has started is asked; the check never starts one.
+        `waiting` is told what a starting stack is still waited for.
+        """
+        if not self.managed or not self.client:
+            return
+        deadline = time.monotonic() + wait
+        while True:
+            problems = self.manager.health()
+            # A service that is still starting answers shortly; a resource limit does not.
+            if not problems or any(p.lasting for p in problems) or time.monotonic() >= deadline:
+                break
+            if waiting:
+                reasons = " and ".join(p.reason for p in problems)
+                waiting(f"Waiting for CVAT to finish starting: {reasons}.")
+            time.sleep(1)
+        if problems:
+            raise DomainError(unhealthy(problems), status=503)
+
     @contextmanager
     def lock(self, asset_id: str) -> Iterator[None]:
         # Asset IDs come from saved records, never a user-supplied file path.
@@ -131,6 +172,7 @@ class VideoEditors:
             raise Conflict("The submitted video changed. Refresh before opening the editor.")
         if request.mode == "review" and not asset.annotation_id:
             raise DomainError("Submit tracks before opening a review task.")
+        self.require_space()
         project = self.store.get(Project, asset.project_id)
         return self.jobs.submit(
             "video_editor",
@@ -146,6 +188,10 @@ class VideoEditors:
         with self.lock(asset.id):
             if self.store.get(VideoAsset, asset.id).revision != request.base_revision:
                 raise Conflict("The submitted video changed. Refresh before opening the editor.")
+            context.progress(READY, "Checking that CVAT is ready for work.")
+            # A stack that has just started is given time to load its permission rules.
+            self.require_healthy(wait=60, waiting=lambda text: context.progress(READY, text))
+            self.require_space()
             for editor in reversed(self.store.list(VideoEditor, asset.project_id)):
                 if (
                     editor.asset_id == asset.id
@@ -157,7 +203,10 @@ class VideoEditors:
                 ):
                     client.enable_polygon_labels(editor.task_id)
                     return self.outcome(editor)
-            context.progress(0.1, "Creating a CVAT task for this video revision.")
+            source = self.videos.artifacts.path(asset.source_key)
+            # CVAT keeps its own copy of the clip.
+            self.require_space(source.stat().st_size)
+            context.progress(0.35, "Creating a CVAT task for this video revision.")
             task_id = client.create_task(
                 f"{project.name} / {asset.name} / r{asset.revision} / {request.mode}",
                 project.labels,
@@ -172,27 +221,32 @@ class VideoEditors:
             )
             with self.store.transaction() as session:
                 session.insert(editor)
-            request_id = client.upload(
-                task_id, self.videos.artifacts.path(asset.source_key), asset.name
-            )
+            context.progress(0.4, "Copying the clip to CVAT.")
+            request_id = client.upload(task_id, source, asset.name)
 
-            def pause() -> None:
-                context.progress(0.4, "CVAT is decoding the original video frames.")
+            def pause(done: float | None) -> None:
+                detail = "." if done is None else f": {round(done * 100)}%."
+                context.progress(
+                    0.45 + 0.35 * (done or 0), "CVAT is decoding the original video frames" + detail
+                )
                 time.sleep(1)
 
             client.wait(request_id, pause)
             client.check_frames(task_id, asset)
             labels = client.label_map(task_id, project.labels)
             document = self.videos.document(asset)
-            context.progress(0.8, "Opening the annotation task.")
-            identities = client.seed(task_id, document, labels)
+            context.progress(0.85, "Loading this revision's tracks into the CVAT task.")
+            identities = client.seed(task_id, document, labels, asset.frames)
             roundtrip = decode_tracks(
                 client.annotations(task_id),
                 {v: k for k, v in labels.items()},
                 identities,
                 editor.id,
+                asset.frames,
+                mask_tracks(document),
             )
-            if roundtrip != document:
+            # CVAT has no field for where a tracker lost a target; the revision keeps it.
+            if restore_losses(roundtrip, document, []) != document:
                 raise DomainError("CVAT did not preserve this annotation revision exactly.")
             editor = editor.model_copy(
                 update={
@@ -204,6 +258,7 @@ class VideoEditors:
             )
             with self.store.transaction() as session:
                 session.update(editor)
+            context.progress(0.95, "Opening the editor.")
             return self.outcome(editor)
 
     def outcome(self, editor: VideoEditor) -> Outcome:
@@ -240,8 +295,11 @@ class VideoEditors:
                 session.update(editor)
             return editor
 
-    def submit(self, video_id: str, editor_id: str, user: User) -> TrackAnnotation:
+    def submit(
+        self, video_id: str, editor_id: str, user: User, undone: Iterable[str] = ()
+    ) -> TrackAnnotation:
         client = self.configured()
+        self.require_space(retry="submit again")
         asset = self.store.get(VideoAsset, video_id)
         with self.lock(asset.id):
             editor = self.store.get(VideoEditor, editor_id)
@@ -252,11 +310,21 @@ class VideoEditors:
             if editor.base_revision != asset.revision:
                 raise Conflict("A newer video revision exists. Your CVAT draft is preserved.")
             client.check_frames(editor.task_id, asset)
+            base = self.videos.document(asset)
             document = decode_tracks(
                 client.annotations(editor.task_id),
                 {v: k for k, v in editor.label_map.items()},
                 editor.track_ids,
                 editor.id,
+                asset.frames,
+                mask_tracks(base),
+            )
+            # A proposal that was undone in the editor ended no track.
+            taken_back = set(undone)
+            document = restore_losses(
+                document,
+                base,
+                [p for p in lost_proposals(self.store, editor) if p.id not in taken_back],
             )
             # Publish the revision and the consumed editor receipt in one transaction.
             return self.videos.submit(

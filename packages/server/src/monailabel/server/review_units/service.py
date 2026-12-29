@@ -15,7 +15,14 @@ import numpy as np
 
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.geometry import region_pixels, region_slice
-from monailabel.core.models import Annotation, Asset, ImageRegion, ReviewDecision, User
+from monailabel.core.models import (
+    Annotation,
+    Asset,
+    CellType,
+    ImageRegion,
+    ReviewDecision,
+    User,
+)
 from monailabel.core.review_units import (
     FrameScope,
     RegionScope,
@@ -24,7 +31,15 @@ from monailabel.core.review_units import (
     UnitDecision,
     UnitScope,
 )
-from monailabel.core.video import PolygonKeyframe, TrackAnnotation, TrackDocument, VideoAsset
+from monailabel.core.video import (
+    MaskKeyframe,
+    PolygonKeyframe,
+    TrackAnnotation,
+    TrackDocument,
+    VideoAsset,
+)
+from monailabel.server.cell_types import same, within
+from monailabel.server.review_units.decisions import check_reviewer
 from monailabel.server.review_units.video import changed_frames
 from monailabel.server.storage import Artifacts, Session, Store
 
@@ -87,6 +102,7 @@ class ReviewUnits:
         mask_key: str,
         label_ids: list[int],
         created_by: str,
+        cell_types: list[CellType] | None = None,
     ) -> UnitAnnotation:
         annotation = UnitAnnotation(
             project_id=source.project_id,
@@ -100,6 +116,7 @@ class ReviewUnits:
             image_key=image_key,
             mask_key=mask_key,
             created_by=created_by,
+            cell_types=cell_types,
         )
         session.insert(annotation)
         session.update(
@@ -154,13 +171,16 @@ class ReviewUnits:
                 )
                 session.insert(unit)
                 units.append(unit)
+            cell_types = within(annotation.cell_types, region)
             if unit.annotation_id:
                 previous = session.get(UnitAnnotation, unit.annotation_id)
                 footprint = region_pixels(region)
                 before = self.artifacts.array(previous.mask_key)[region_slice(region)][footprint]
                 after = mask[region_slice(region)][footprint]
-                if previous.covered_labels == annotation.covered_labels and np.array_equal(
-                    before, after
+                if (
+                    set(previous.covered_labels) == set(annotation.covered_labels)
+                    and np.array_equal(before, after)
+                    and same(cell_types, previous.cell_types, mask)
                 ):
                     result.append(previous)
                     continue
@@ -174,6 +194,7 @@ class ReviewUnits:
                     annotation.mask_key,
                     annotation.covered_labels,
                     annotation.reviewer,
+                    cell_types,
                 )
             )
         return result
@@ -233,7 +254,7 @@ class ReviewUnits:
                         )
                         > unit.scope.start
                         and not key.outside
-                        and isinstance(key, PolygonKeyframe)
+                        and isinstance(key, PolygonKeyframe | MaskKeyframe)
                         for index, key in enumerate(track.keyframes)
                     )
                 }
@@ -267,6 +288,9 @@ class ReviewUnits:
             )
             if (previous.id if previous else None) != request.decision_id:
                 raise Conflict("The review decision changed. Refresh before reviewing.")
+            check_reviewer(
+                session, unit.project_id, session.get(UnitAnnotation, unit.annotation_id), user.id
+            )
             decision = ReviewDecision(
                 project_id=unit.project_id,
                 asset_id=unit.asset_id,

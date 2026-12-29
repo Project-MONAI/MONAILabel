@@ -31,7 +31,10 @@ from monailabel.core.models import (
 )
 from monailabel.core.review_units import ReviewUnit
 from monailabel.core.video import VideoAsset
+from monailabel.providers.worker.protocol import API as WORKER_API
 from monailabel.server.service import Services
+from monailabel.server.slides import REGION_WORK, WHOLE_IMAGE
+from monailabel.server.workers.tokens import bearer
 
 
 def services(request: Request) -> Services:
@@ -53,7 +56,16 @@ def request_token(request: Request) -> str | None:
 
 
 def principal(request: Request, service: Service) -> User:
-    return service.auth.authenticate(request_token(request))
+    user = service.auth.authenticate(request_token(request))
+    # A page that another account opened must reload before it acts for this one.
+    if any(
+        request.headers.get(header, user.id) != user.id
+        for header in ("x-workspace-user", "x-editor-user")
+    ):
+        raise DomainError(
+            "Account changed. Reload before submitting.", code="account_changed", status=409
+        )
+    return user
 
 
 Principal = Annotated[User, Depends(principal)]
@@ -84,7 +96,12 @@ class RequestBodyGuard:
                     # dependencies still check the session and project after parsing.
                     request = Request(scope)
                     try:
-                        await run_in_threadpool(principal, request, services(request))
+                        if scope["path"].startswith(WORKER_API + "/"):
+                            # A worker presents its own token there; a session is not one.
+                            workers = services(request).workers
+                            await run_in_threadpool(workers.authenticate, bearer(request))
+                        else:
+                            await run_in_threadpool(principal, request, services(request))
                     except DomainError as exc:
                         raise HTTPException(exc.status, str(exc)) from None
             return message
@@ -98,21 +115,52 @@ WORKSPACE_ROUTES = {
     ("GET", "/api/health"),
     ("GET", "/api/projects"),
     ("POST", "/api/projects"),
-    ("POST", "/api/demo"),
     ("POST", "/api/assistant"),
     ("GET", "/api/assistant/status"),
     ("GET", "/api/dicomweb/{path:path}"),
 }
 
 
-def authorize(request: Request, service: Service, user: Principal) -> None:
-    if any(
-        request.headers.get(header, user.id) != user.id
-        for header in ("x-workspace-user", "x-editor-user")
+# New label trains, changes a label's default model and can send images out of the
+# server, so every route under it is a manager's, whatever its method or name.
+LABEL_AGENT = "/api/projects/{project_id}/labels/{label_id}/agent"
+
+
+# A whole slide has no pixel array or full-size mask to load. A route keyed by an
+# image must be listed here before it can act on a slide; every other one refuses.
+SLIDE_ROUTES = {
+    ("GET", "/api/assets/{asset_id}"),
+    ("DELETE", "/api/assets/{asset_id}"),
+    ("GET", "/api/assets/{asset_id}/image"),
+    ("GET", "/api/assets/{asset_id}/slide/region"),
+    ("POST", "/api/assets/{asset_id}/slide/region-submissions"),
+    ("POST", "/api/assets/{asset_id}/slide/area-annotations"),
+    ("GET", "/api/assets/{asset_id}/annotations"),
+    ("GET", "/api/assets/{asset_id}/mask-draft"),
+    # A pin is a position and a comment: it reads no pixels.
+    ("GET", "/api/assets/{asset_id}/pins"),
+    ("POST", "/api/assets/{asset_id}/pins"),
+    ("POST", "/api/assets/{asset_id}/assign-train"),
+    ("POST", "/api/assets/{asset_id}/assign-validation"),
+    ("POST", "/api/assets/{asset_id}/viewer"),
+    ("POST", "/api/assets/{asset_id}/viewer-session"),
+}
+
+
+def check_preview(proposal: Proposal, user: User) -> None:
+    """A refinement preview belongs to the person who asked for it until it is accepted."""
+    if (
+        proposal.editor_owner_id
+        and proposal.editor_owner_id != user.id
+        and proposal.status != "accepted"
     ):
-        raise DomainError("Account changed. Reload before submitting.", status=409)
+        raise DomainError("This refinement preview is private.", status=403)
+
+
+def authorize(request: Request, service: Service, user: Principal) -> None:
     params = request.path_params
     project_id = params.get("project_id")
+    slide = False
     for key, model in (
         ("unit_id", ReviewUnit),
         ("video_id", VideoAsset),
@@ -127,13 +175,8 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
     ):
         if key in params:
             record = service.store.get(model, params[key])
-            if (
-                isinstance(record, Proposal)
-                and record.editor_owner_id
-                and record.editor_owner_id != user.id
-                and record.status != "accepted"
-            ):
-                raise DomainError("This refinement preview is private.", status=403)
+            if isinstance(record, Proposal):
+                check_preview(record, user)
             if isinstance(
                 record,
                 (
@@ -150,6 +193,7 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
                 ),
             ):
                 project_id = record.project_id
+                slide = isinstance(record, Asset) and record.slide is not None
             break
     # Only a literal part of the registered route may select a permission.
     # Request path components can also be project and resource identifiers.
@@ -170,11 +214,11 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
             "viewer-inference",
             "spatial-inference",
             "reject",
-            "cancel",
             "mask-import",
             "refine",
             "readings",
             "region-submissions",
+            "area-annotations",
         }:
             action = "annotate"
         elif endpoint in {"decision", "review-complete", "review-decisions"}:
@@ -184,6 +228,7 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
             "mask-draft",
             "inspections",
             "mask-operation",
+            "model-masks",
             "pins",
             "resolve-pin",
             "discard-draft",
@@ -195,7 +240,15 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
             "target",
         }:
             action = "edit"
-        elif endpoint not in {"assistant", "viewer", "editor", "exports"}:
+        # Cancelling is decided by the job: its kind and who started it.
+        elif endpoint not in {
+            "assistant",
+            "viewer",
+            "viewer-session",
+            "editor",
+            "exports",
+            "cancel",
+        }:
             action = "manage"
     if endpoint in {
         "corrections",
@@ -209,10 +262,20 @@ def authorize(request: Request, service: Service, user: Principal) -> None:
         "/api/projects/{project_id}/agents",
         "/api/projects/{project_id}/agents/preview",
         "/api/projects/{project_id}/agents/run",
+        # Whoever may generate masks may ask a vision model for advice on them.
+        "/api/projects/{project_id}/generated-masks/check",
+        "/api/projects/{project_id}/generated-masks/check/preview",
     }:
         # The handlers additionally require management for ranking and second reads.
         action = "annotate"
+    if route.startswith(LABEL_AGENT):
+        action = "manage"
     service.auth.require(user, project_id, action)
+    if slide and (request.method, route) not in SLIDE_ROUTES:
+        raise DomainError(
+            REGION_WORK if route == "/api/assets/{asset_id}/region-submissions" else WHOLE_IMAGE,
+            code="slide_region_required",
+        )
 
 
 def administrator(user: Principal) -> User:

@@ -20,11 +20,14 @@ from pathlib import Path
 
 import numpy as np
 
+from monailabel.core.cancellation import turn
 from monailabel.core.errors import DomainError
 from monailabel.core.inspection import Refinement
 from monailabel.core.ports import Image, Mask, Progress
 from monailabel.nninteractive.runtime import start_worker, stop_worker
 from monailabel.nninteractive.weights import weights
+
+WAIT = "Waiting for another nnInteractive refinement to finish. They run one at a time."
 
 
 class InteractiveWorker:
@@ -61,7 +64,7 @@ class InteractiveWorker:
         channels: Mask,
         progress: Progress,
     ) -> Mask:
-        with self.lock:
+        with turn(self.lock, WAIT):
             progress(0.05)
             try:
                 if key != self.key or not self.process or self.process.poll() is not None:

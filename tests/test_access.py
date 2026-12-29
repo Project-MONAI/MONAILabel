@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from chat_fixture import request_tool
+from volume_fixture import reference_mask, small_project
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
@@ -84,13 +85,14 @@ def test_authentication_and_origin_boundary(http):
         ).status_code
         == 409
     )
+    foreign = {"Origin": "https://malicious.example"}
     assert (
-        http.post("/api/demo", headers={"Origin": "https://malicious.example"}).status_code == 403
+        http.post("/api/projects", json={"name": "Elsewhere"}, headers=foreign).status_code == 403
     )
     assert http.get("/api/projects", headers={"host": "malicious.example"}).status_code == 400
     http.post("/api/auth/logout")
     assert http.get("/api/projects").status_code == 401
-    assert http.post("/api/demo").status_code == 401
+    assert http.post("/api/projects", json={"name": "Signed out"}).status_code == 401
     assert (
         http.post(
             "/api/auth/login", json={"username": "owner", "password": "incorrect-password"}
@@ -120,7 +122,7 @@ def test_project_roles_are_enforced_everywhere(http, client, seeded, role):
         f"/api/assets/{aid}/review",
         {
             "base_revision": 0,
-            "mask": client.get(f"/api/assets/{aid}/fixture")["mask"],
+            "mask": reference_mask(aid),
             "covered_labels": [0, 1, 2],
         },
     )
@@ -198,7 +200,7 @@ def test_keys_are_private_rotatable_and_scoped(http, client, seeded):
     )
     assert rotated["id"] == cred["id"]
     assert service.secrets.resolve(pid, cred["id"]) == "replacement-secret"
-    other = client.post("/api/demo")["project_id"]
+    other = small_project(client)["project_id"]
     assert (
         http.post(
             f"/api/projects/{other}/models",
@@ -312,7 +314,7 @@ def test_project_manager_uses_catalog_without_arbitrary_endpoints(http, client, 
 def test_remove_project_member_preserves_other_access_and_saved_reviews(http, client, seeded):
     setup, assets = seeded
     first = f"/api/projects/{setup['project_id']}"
-    second = f"/api/projects/{client.post('/api/demo')['project_id']}"
+    second = f"/api/projects/{small_project(client)['project_id']}"
     editor = client.post(
         "/api/auth/users", {"username": "editor", "password": "test-password-1234"}
     )
@@ -333,7 +335,7 @@ def test_remove_project_member_preserves_other_access_and_saved_reviews(http, cl
         asset + "/review",
         {
             "base_revision": 0,
-            "mask": client.get(asset + "/fixture")["mask"],
+            "mask": reference_mask(asset),
             "covered_labels": [0, 1, 2],
         },
     )
@@ -363,14 +365,12 @@ def test_active_job_stream_stops_before_sending_updates_after_signout(http, clie
         session.insert(job)
     token = http.cookies["monailabel_session"]
 
-    def complete_after_logout(_):
+    async def complete_after_logout(_):
         service.auth.revoke(token)
         with service.store.transaction() as session:
             session.update(job.model_copy(update={"status": JobStatus.SUCCEEDED}))
 
-    monkeypatch.setattr(
-        api, "time", SimpleNamespace(sleep=complete_after_logout, monotonic=api.time.monotonic)
-    )
+    monkeypatch.setattr(api, "asyncio", SimpleNamespace(sleep=complete_after_logout))
     events = http.get(f"/api/jobs/{job.id}/events")
     assert events.status_code == 200
     assert events.text.count("event: job") == 1

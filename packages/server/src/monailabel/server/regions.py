@@ -69,6 +69,10 @@ class Regions:
                 image = orient_plane(np.take(volume, index, axis=scope.axis), scope.orientation)
                 low, high = scope.window or (0, 1)
                 image = np.clip((image - low) / (high - low), 0, 1).astype(np.float32)
+                # Counted before it leaves, like every image sent to a hosted model. The
+                # target is free text and no label of the project.
+                if self.models.hosted.ready(model, named=True):
+                    self.models.hosted.sending(model, "locate")
                 prediction = provider.predict(
                     cast(Image, image),
                     [Label(id=0, name="Background", color="#000000"), target],

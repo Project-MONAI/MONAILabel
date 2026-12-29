@@ -20,7 +20,11 @@ services:
     environment:
       ORTHANC__NAME: MONAI Label local research data
       ORTHANC__REMOTE_ACCESS_ALLOWED: "true"
-      ORTHANC__AUTHENTICATION_ENABLED: "false"
+      # Any local account or container on this host can reach the published ports.
+      ORTHANC__AUTHENTICATION_ENABLED: "true"
+      ORTHANC__REGISTERED_USERS: >-
+        {"${MONAILABEL_ORTHANC_USER:?Set MONAILABEL_ORTHANC_USER}":
+        "${MONAILABEL_ORTHANC_PASSWORD:?Set MONAILABEL_ORTHANC_PASSWORD}"}
       DICOM_WEB_PLUGIN_ENABLED: "true"
       ORTHANC__DICOM_WEB__ENABLE: "true"
       ORTHANC__DICOM_WEB__ROOT: /dicom-web/

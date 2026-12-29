@@ -176,3 +176,24 @@ def test_direct_import_groups_same_patient_across_studies(client, http, seeded, 
     with pytest.raises(RuntimeError, match="patient already belongs"):
         client.wait(client.post(path, {"series_uid": uid})["id"])
     assert len(client.get(path)) == 1
+
+
+def test_later_series_follow_a_patient_divided_by_a_percentage_set(
+    client, http, seeded, monkeypatch
+):
+    setup, _ = seeded
+    image, affine, contents = sample_series()
+    mock_orthanc(monkeypatch, contents)
+    uid = str(pydicom.dcmread(io.BytesIO(contents[0])).SeriesInstanceUID)
+    prefix = f"/api/projects/{setup['project_id']}"
+    first = client.wait(client.post(prefix + "/dicom-series", {"series_uid": uid})["id"])
+    client.post(prefix + "/evaluation-sets", {"name": "Eval", "percentage": 50})
+    use = client.get("/api/assets/" + first["asset_id"])["split"]
+    assert use in {"train", "validation"}
+    # The set, not the user, chose that use; another study of the patient simply joins it.
+    second = derived_ct_series(image + 1, affine, "Geometry fixture")
+    mock_orthanc(monkeypatch, second)
+    uid = str(pydicom.dcmread(io.BytesIO(second[0])).SeriesInstanceUID)
+    added = client.wait(client.post(prefix + "/dicom-series", {"series_uid": uid})["id"])
+    assert added["asset_id"] != first["asset_id"]
+    assert client.get("/api/assets/" + added["asset_id"])["split"] == use

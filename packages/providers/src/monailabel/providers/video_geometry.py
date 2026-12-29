@@ -42,6 +42,26 @@ def mask_png(mask: Mask) -> bytes:
     return stream.getvalue()
 
 
+def outline_loss(mask: Mask) -> float:
+    """The share of a mask's pixels that its largest outer outline gets wrong.
+
+    The outline fills the holes of the largest part and drops every other part, which is
+    what a polygon made from the mask shows. Zero for one part without a hole.
+    """
+    binary = (mask > 0).astype(np.uint8)
+    total = int(binary.sum())
+    if not total:
+        return 0.0
+    count, parts, statistics, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    largest = 1 + int(np.argmax(statistics[1:, cv2.CC_STAT_AREA]))
+    kept = (parts == largest).astype(np.uint8)
+    contours, _ = cv2.findContours(kept, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    filled = np.zeros_like(kept)
+    cv2.drawContours(filled, contours, -1, 1, cv2.FILLED)
+    area = int(statistics[largest, cv2.CC_STAT_AREA])
+    return ((total - area) + (int(filled.sum()) - area)) / total
+
+
 def polygon_from_mask(
     mask: Mask, frame: int, occluded: bool = False
 ) -> tuple[PolygonKeyframe, bool]:

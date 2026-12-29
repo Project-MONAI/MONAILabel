@@ -14,6 +14,7 @@ import gzip
 import nibabel as nib
 import numpy as np
 import pytest
+from volume_fixture import small_project
 
 from monailabel.core.models import RegionProposal
 from monailabel.core.ports import Prediction
@@ -96,8 +97,8 @@ def test_box_prompt_uses_free_target_without_changing_segmentation_protocol(
 def test_remove_box_prompt_returns_local_action_without_inference(
     client, http, seeded, message, target, all_matches, current_slice
 ):
-    demo, assets = seeded
-    pid = demo["project_id"]
+    setup, assets = seeded
+    pid = setup["project_id"]
     before = client.get(f"/api/projects/{pid}/jobs")
     reply = client.post(
         f"/api/projects/{pid}/assistant",
@@ -130,8 +131,8 @@ def test_remove_box_prompt_returns_local_action_without_inference(
 
 
 def test_removal_requires_viewer_capability_and_checks_project_and_roles(client, http, seeded):
-    demo, assets = seeded
-    pid = demo["project_id"]
+    setup, assets = seeded
+    pid = setup["project_id"]
     body = {
         "message": "remove the bounding box for liver",
         "context": {"asset_id": assets[0]["id"]},
@@ -139,7 +140,7 @@ def test_removal_requires_viewer_capability_and_checks_project_and_roles(client,
     reply = client.post(f"/api/projects/{pid}/assistant", body)
     assert "updated Slicer" in reply["message"]
     assert not reply["data"]
-    other = client.post("/api/demo")
+    other = small_project(client)
     body["context"]["viewer_actions"] = ["remove_regions"]
     assert http.post(f"/api/projects/{other['project_id']}/assistant", json=body).status_code == 422
     reviewer = client.post(
@@ -259,6 +260,40 @@ def test_roi_invalid_range_creates_no_job(client, http, roi_case, first, last):
     )
     assert response.status_code == 422
     assert client.get(f"/api/projects/{project['id']}/jobs") == []
+
+
+def test_a_roi_range_of_one_slice_names_that_slice(client, http, monkeypatch, roi_case):
+    from chat_fixture import call
+
+    project, asset, model = roi_case
+    calls = []
+
+    def predict(self, image, labels, prompt, record):
+        calls.append(prompt)
+        return Prediction(np.zeros(image.shape[:2], dtype=np.uint8))
+
+    monkeypatch.setattr(RemoteSegmenter, "predict", predict)
+    http.app.state.services.assistants.provider.queue = [
+        call("locate_region", target="spleen", kind="roi", first_slice=3, last_slice=3)
+    ]
+    reply = client.post(
+        f"/api/projects/{project['id']}/assistant",
+        {
+            "message": "add roi for spleen on slice 3",
+            "context": {
+                "asset_id": asset["id"],
+                "model_id": model["id"],
+                "viewer_actions": ["roi"],
+                "slice": {"axis": 2, "index": 0, "window": [-1, 1]},
+            },
+        },
+    )
+    assert reply["message"] == (
+        "Locating spleen with Selected vision on slice 3 (numbered from 1). "
+        "Its bounds form an editable 3D ROI."
+    )
+    client.wait(reply["job_id"])
+    assert len(calls) == 1 and "source slice 3" in calls[0]
 
 
 @pytest.mark.parametrize("outcome", ["empty", "failed", "cancelled"])

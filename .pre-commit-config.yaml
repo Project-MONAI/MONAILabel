@@ -11,7 +11,7 @@
 
 # Hook tools use the same versions as development and CI, pinned in uv.lock.
 minimum_pre_commit_version: '4.0.0'
-exclude: ^(packages/sam-runtime/src/|packages/server/src/monailabel/server/static/vendor/.*\.min\.mjs$|packages/sam/src/monailabel/sam/resources/.*\.yaml$)
+exclude: ^(packages/sam-runtime/src/|packages/server/src/monailabel/server/static/vendor/(.*\.min\.mjs$|swagger-ui-|redoc-)|packages/sam/src/monailabel/sam/resources/.*\.yaml$)
 repos:
   - repo: local
     hooks:
@@ -35,7 +35,7 @@ repos:
         name: Check documented golden prompts
         entry: uv run --locked --no-sync python examples/render_golden_prompts.py --check
         language: system
-        files: ^(README\.md|examples/(prompts/.*\.json|render_golden_prompts\.py))$
+        files: ^(README\.md|docs/(workflows|prompts)\.md|examples/(prompts/.*\.json|(render_golden|quickstart)_prompts\.py))$
         pass_filenames: false
       - id: isort
         name: Sort Python imports (isort)

@@ -12,6 +12,7 @@
 """Approved data can train without a separate evaluation dataset or invented scores."""
 
 from test_model_splits import add_cases, setup, train
+from volume_fixture import reference_mask
 
 from monailabel.core.models import Snapshot
 
@@ -150,7 +151,7 @@ def test_comparison_of_existing_models_only_requires_reviewed_validation(
         "baseline_id": setup_info["baseline_id"],
     }
     preview = prefix + "/evaluate/preview"
-    assert "Held-out cases need accepted labels" in client.post(preview, pair)["blocker"]
+    assert "Held-out cases need accepted masks" in client.post(preview, pair)["blocker"]
     source = next(a for a in cases if a["split"] == "validation")
     path = "/api/assets/" + source["id"]
     annotation = client.post(
@@ -158,7 +159,7 @@ def test_comparison_of_existing_models_only_requires_reviewed_validation(
         {
             "base_revision": 0,
             "covered_labels": [0, 1, 2],
-            "mask": client.get(path + "/fixture")["mask"],
+            "mask": reference_mask(path),
         },
     )
     client.post("/api/annotations/" + annotation["id"] + "/decision", {"verdict": "accepted"})

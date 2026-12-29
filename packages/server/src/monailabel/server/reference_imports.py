@@ -58,7 +58,10 @@ def decode_labels(name: str, content: bytes) -> tuple[np.ndarray, list[list[floa
                 values = np.asarray(image).copy()
         except Image.DecompressionBombError as exc:
             raise DomainError("Label image exceeds the local pixel limit.", status=413) from exc
-        except (OSError, ValueError) as exc:
+        except DomainError:
+            raise
+        except Exception as exc:
+            # Decoders raise many types on damaged bytes; none of them is a server fault.
             raise DomainError("Could not read the reference label file.") from exc
         affine = None
     if (
@@ -66,7 +69,7 @@ def decode_labels(name: str, content: bytes) -> tuple[np.ndarray, list[list[floa
         or not np.isfinite(values).all()
         or np.any(values != np.rint(values))
     ):
-        raise DomainError("Reference labels must contain integer structure values.")
+        raise DomainError("Reference labels must contain integer label values.")
     if np.any(values < 0) or np.any(values > 65535):
         raise DomainError("Reference label values must be between 0 and 65535.")
     return values.astype(np.uint16), affine
@@ -75,6 +78,12 @@ def decode_labels(name: str, content: bytes) -> tuple[np.ndarray, list[list[floa
 class ReferenceImports:
     def __init__(self, store: Store, artifacts: Artifacts):
         self.store, self.artifacts = store, artifacts
+
+    def mask_key(self, values: np.ndarray, mapping: dict[int, int]) -> str:
+        mask = np.zeros(values.shape, dtype=np.uint8)
+        for source, target in mapping.items():
+            mask[values == source] = target
+        return self.artifacts.put_array(mask)
 
     def import_pair(
         self,
@@ -99,8 +108,14 @@ class ReferenceImports:
         ):
             raise DomainError("Reference label orientation/spacing does not match the image.")
         if not set(np.unique(values)) <= {0, *request.labels}:
-            raise DomainError("Give a structure name for every foreground value in the label file.")
+            raise DomainError("Give a label name for every foreground value in the label file.")
         image_key = self.artifacts.put_array(image)
+        # Write the blobs before taking the write lock. An unused one is reclaimed at startup,
+        # and the mask is rebuilt below only if the label mapping changed in between.
+        source_key = self.artifacts.put(image_content)
+        label_key = self.artifacts.put(label_content)
+        planned = imported_labels(self.store.get(Project, project_id), request.labels)[1]
+        planned_key = self.mask_key(values, planned)
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
             project, mapping = imported_labels(project, request.labels)
@@ -147,7 +162,7 @@ class ReferenceImports:
                     spatial_shape=list(image.shape[:-1]),
                     kind="volume3d" if affine else "image2d",
                     affine=affine,
-                    source_key=self.artifacts.put(image_content),
+                    source_key=source_key,
                 )
             asset = asset.model_copy(
                 update={
@@ -163,10 +178,21 @@ class ReferenceImports:
                 if any(a.id == asset.id for a in group_assets)
             )
             videos = [v for v in session.list(VideoAsset, project_id) if v.group_id == group]
-            if any(
-                v.split == Split.TRAIN if record is not None else v.split != request.split
-                for v in videos
-            ):
+
+            # A percentage evaluation set marks its other cases as training. As with ordinary
+            # image imports, a pool import may still add labels to those patients.
+            partitioned = {
+                g for item in session.list(EvaluationSet, project_id) for g in item.cohort_groups
+            }
+
+            def other_use(case: Asset | VideoAsset) -> bool:
+                return case.split != request.split and not (
+                    request.split == Split.POOL
+                    and case.split == Split.TRAIN
+                    and case.group_id in partitioned
+                )
+
+            if any(v.split == Split.TRAIN if record is not None else other_use(v) for v in videos):
                 raise Conflict("Related video clips already have a different dataset use.")
             if record is not None:
                 used_groups, used_images = training_history(session, project_id)
@@ -187,15 +213,18 @@ class ReferenceImports:
                     for a in linked
                 ):
                     raise Conflict("This image is reserved for evaluation. Choose Evaluation.")
-                if any(a.split != request.split for a in linked):
+                if any(other_use(a) for a in linked):
                     raise Conflict(
                         "This patient already has a different use in the project. "
                         "Choose the same use or update the existing dataset first."
                     )
-            mask = np.zeros(values.shape, dtype=np.uint8)
-            for source, target in mapping.items():
-                mask[values == source] = target
-            mask_key = self.artifacts.put_array(mask)
+                if new_asset and (
+                    any(a.split == Split.TRAIN for a in assets if a.group_id == group)
+                    or any(v.split == Split.TRAIN for v in videos)
+                ):
+                    # Keep one split per patient, as ordinary image imports do.
+                    asset = asset.model_copy(update={"split": Split.TRAIN})
+            mask_key = planned_key if mapping == planned else self.mask_key(values, mapping)
             covered = [0, *mapping.values()]
             annotation = (
                 session.get(Annotation, asset.annotation_id).for_project(project)
@@ -309,7 +338,7 @@ class ReferenceImports:
                     evaluation_set_id=record.id if record else None,
                     image_name=image_name,
                     label_name=label_name,
-                    source_label_key=self.artifacts.put(label_content),
+                    source_label_key=label_key,
                     label_mapping=mapping,
                     reviewed=reviewed,
                     imported_by=user_id,

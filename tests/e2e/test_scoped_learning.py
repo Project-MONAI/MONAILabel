@@ -12,7 +12,6 @@
 """Inspect independent review scopes and train from accepted coverage in the browser."""
 
 import io
-import json
 import subprocess
 import time
 
@@ -164,6 +163,35 @@ def test_review_scopes_train_without_evaluation(tmp_path, video):
                     expect(picture).not_to_have_js_property("naturalWidth", 0)
                     if video:
                         slider = page.locator("[data-review-frame]")
+                        dialog = page.locator("#dialog")
+                        # The slider fills its column, which a wide window puts beside the
+                        # picture: well over a browser's own 130 pixels.
+                        across = page.locator(".frame-controls").bounding_box()["width"]
+                        assert across >= 300 and slider.bounding_box()["width"] >= across - 1
+                        assert slider.bounding_box()["x"] > picture.bounding_box()["x"] + 300
+                        # A window that is also tall has room for it under the picture, as
+                        # wide as the picture, and the decision still needs no scrolling.
+                        page.set_viewport_size({"width": 1536, "height": 900})
+                        for shape in ("", "1 / 2"):
+                            picture.evaluate("(p, shape) => (p.style.aspectRatio = shape)", shape)
+                            frame, shown = slider.bounding_box(), picture.bounding_box()
+                            column = page.locator(".review-picture").bounding_box()
+                            assert frame["y"] >= shown["y"] + shown["height"]
+                            # The picture gives up the height that the slider takes.
+                            assert shown["height"] <= 0.92 * 900 - 420 + 1
+                            assert frame["width"] > 500
+                            assert abs(frame["x"] - column["x"]) <= 1
+                            assert abs(frame["width"] - column["width"]) <= 1
+                            assert dialog.evaluate("d => d.scrollHeight <= d.clientHeight")
+                            expect(
+                                page.get_by_role("button", name="Save review", exact=True)
+                            ).to_be_in_viewport(ratio=1)
+                        picture.evaluate("p => (p.style.aspectRatio = '')")
+                        # A laptop's window keeps it beside the picture, without scrolling.
+                        page.set_viewport_size({"width": 1536, "height": 864})
+                        assert slider.bounding_box()["x"] > picture.bounding_box()["x"] + 300
+                        assert dialog.evaluate("d => d.scrollHeight <= d.clientHeight")
+                        page.set_viewport_size({"width": 1280, "height": 720})
                         expect(page.locator("[data-track-summary]")).to_contain_text("Snare × 1")
                         events = page.get_by_label("Jump to a track event")
                         events.select_option(str(unit["scope"]["stop"] - 1))
@@ -188,17 +216,6 @@ def test_review_scopes_train_without_evaluation(tmp_path, video):
                 }
                 page.locator('#workspace nav [data-page="models"]').click()
 
-                # Keep this small coverage fixture runnable on browser CI hosts.
-                # Execution-device selection is not part of the product form.
-                def fixture_settings(route):
-                    if route.request.method == "POST":
-                        payload = route.request.post_data_json
-                        payload["config"]["device"] = "cpu"
-                        route.continue_(post_data=json.dumps(payload))
-                    else:
-                        route.continue_()
-
-                page.route("**/learners", fixture_settings)
                 page.locator('#content [data-action="model"]').click()
                 page.locator('#dialog [data-id="learner"]').click()
                 page.get_by_label("Model name", exact=True).fill("Local specialist")

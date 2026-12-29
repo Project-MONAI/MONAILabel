@@ -115,6 +115,17 @@ class DesktopProvisioner:
                 f"{platform.machine()}. Set MONAILABEL_{viewer.upper()}_EXECUTABLE "
                 "to an existing installation."
             )
+        return self.install(viewer, spec, download=download, progress=progress)
+
+    def install(
+        self,
+        viewer: str,
+        spec: ToolSpec,
+        *,
+        download: bool = True,
+        progress: Callable[[str], None] = print,
+    ) -> Installation:
+        # Also publishes pinned build tools such as Node.js, which have no discovery step.
         self.root.mkdir(parents=True, exist_ok=True)
         destination = self.root / spec.name / f"{spec.version}-{spec.system}-{spec.machine}"
         with FileLock(str(self.root / f"{spec.name}.lock"), timeout=1800):
@@ -125,7 +136,8 @@ class DesktopProvisioner:
                 if path.is_relative_to(destination.resolve()) and executable_file(
                     path, spec.system
                 ):
-                    progress(f"Reusing cached {viewer}: {path}")
+                    # Setup progress is shown to project members: it names no server path.
+                    progress(f"Reusing cached {viewer} {spec.version}")
                     return Installation(viewer, str(path), "cache", spec.version)
             if not download:
                 raise DomainError(
@@ -133,7 +145,7 @@ class DesktopProvisioner:
                 )
             if spec.system != platform.system():
                 raise DomainError("The installation recipe does not match this operating system.")
-            progress(f"Downloading verified {viewer} {spec.version} to {destination} ...")
+            progress(f"Downloading verified {viewer} {spec.version} ...")
             destination.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".install-") as temp:
                 staging = Path(temp)

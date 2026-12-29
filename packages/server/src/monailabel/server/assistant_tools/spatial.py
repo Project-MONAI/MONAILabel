@@ -19,9 +19,11 @@ from pydantic import Field
 
 from monailabel.core.errors import DomainError
 from monailabel.core.models import (
+    STROKE_INPUTS,
     AssistantReply,
     Contract,
     PromptPoint,
+    PromptStroke,
     SliceScope,
     SpatialEditAction,
     SpatialObject,
@@ -39,7 +41,11 @@ class SpatialArgs(Contract):
         description="add creates a NEW hint. move replaces an EXISTING hint's coordinates: "
         "use move for move, resize, adjust, or change box bounds. clear removes matching hints."
     )
-    kind: Literal["point", "box", "all"] = "point"
+    kind: Literal["point", "box", "scribble", "lasso", "all"] = Field(
+        default="point",
+        description="scribble and lasso are freehand strokes drawn in the viewer: "
+        "they can be cleared, never added or moved.",
+    )
     target: str | None = Field(default=None, min_length=1, max_length=80)
     all_targets: bool = Field(
         default=False,
@@ -49,7 +55,8 @@ class SpatialArgs(Contract):
     )
     polarity: Literal["positive", "negative", "all"] = Field(
         description="REQUIRED explicit point filter: negative for exclusion points, positive "
-        "for inclusion points, all only for both polarities or box-only operations."
+        "for inclusion points, all only for both polarities or box-only operations. "
+        "Filters scribbles the same way: negative for exclude scribbles."
     )
     object_id: str | None = Field(default=None, description="Exact viewer object ID when needed.")
     scope: Literal["current_slice", "full"] = "current_slice"
@@ -104,6 +111,9 @@ def prompt_for(
         and (not i.target or i.target.casefold() == target.casefold())
         and (
             inputs is None
+            # A point or box the model does not read is left out. A stroke is kept, so
+            # the model's own check refuses it by name instead of ignoring what was drawn.
+            or i.kind in {"scribble", "lasso"}
             or ("box" if i.kind == "box" else "positive_point" if i.positive else "negative_point")
             in inputs
         )
@@ -112,23 +122,41 @@ def prompt_for(
     box = choose(boxes) if boxes else None
     if any(v < 0 for item in candidates for point in item.coordinates for v in point):
         raise DomainError("Move or clear hints outside the source image before running inference.")
+    if len({len(point) for item in candidates for point in item.coordinates}) > 1:
+        # Refused here with a sentence: the prompt contract would raise instead.
+        raise DomainError("Viewer input dimensions do not match the source image.")
     points = [
         PromptPoint(coordinates=i.coordinates[0], positive=i.positive)
         for i in candidates
         if i.kind == "point"
     ]
-    if not box and not any(p.positive for p in points):
+    scribbles, lassos = (
+        [
+            PromptStroke(coordinates=i.coordinates, positive=i.positive)
+            for i in candidates
+            if i.kind == kind
+        ]
+        for kind in ("scribble", "lasso")
+    )
+    included = any(p.positive for p in points) or any(s.positive for s in scribbles + lassos)
+    if not box and not included:
         raise DomainError(
-            "Add a box or positive point for this target before running the spatial model."
+            "Add a box, a lasso, a positive point or an include scribble for this target "
+            "before running the spatial model."
+            if inputs is not None and any(kind in inputs for kind in STROKE_INPUTS)
+            else "Add a box or positive point for this target before running the spatial model."
         )
-    return SpatialPrompt(box=box.coordinates if box else None, points=points)
+    return SpatialPrompt(
+        box=box.coordinates if box else None, points=points, scribbles=scribbles, lassos=lassos
+    )
 
 
 def register(registry: ToolRegistry) -> None:
     registry.add(
         "edit_spatial_prompts",
         "Create, move/resize, or clear editable spatial points/boxes in Slicer, OHIF or QuPath "
-        "for nnInteractive, MedSAM2 or SAM. "
+        "for nnInteractive, MedSAM2 or SAM. Also clears scribbles and lassos "
+        "(kind=scribble or lasso); those are drawn in the viewer via set_interaction_mode. "
         "Never edits segmentation masks. Add/move needs explicit user voxel coordinates, "
         "or box_center=true for an explicitly requested point in a box. "
         "To let the user draw a box or click a point without coordinates, "
@@ -177,7 +205,7 @@ def edit(ctx: ToolContext, args: SpatialArgs) -> AssistantReply:
         and (args.target is None or i.target.casefold() == args.target.casefold())
         and (args.kind == "all" or i.kind == args.kind)
         and (
-            i.kind != "point"
+            i.kind not in {"point", "scribble"}
             or args.polarity == "all"
             or i.positive == (args.polarity == "positive")
         )
@@ -193,6 +221,11 @@ def edit(ctx: ToolContext, args: SpatialArgs) -> AssistantReply:
             matches = [choose([i for i in matches if i.selected])]
         remove = [i.id for i in matches]
     else:
+        if args.kind in {"scribble", "lasso"}:
+            raise DomainError(
+                "Draw scribbles and lassos in the viewer. Chat can switch to the tool "
+                "or clear what was drawn."
+            )
         if args.kind == "all" or args.scope != "current_slice" or args.all_targets:
             raise DomainError("Add/move one point or box on the current slice.")
         if args.operation == "add" and args.kind == "point" and args.polarity == "all":

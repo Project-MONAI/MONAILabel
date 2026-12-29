@@ -11,8 +11,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc } from "./ui.js";
+import { counted, escapeHTML as esc, labelDot } from "./ui.js";
 import { randomId } from "./random-id.js";
+
+const ORDINARY_BYTES = 128 * 1024 ** 2;
+const sizeText = (bytes) =>
+  bytes >= 1024 ** 3
+    ? `${+(bytes / 1024 ** 3).toFixed(1)} GiB`
+    : `${Math.round(bytes / 1024 ** 2)} MiB`;
+
+// Why a file cannot be sent, or "" when it can. The server reads ordinary
+// files whole, so only a slide it stores as sent may exceed their limit;
+// slideBytes is the server's limit for those, and 0 when it accepts none.
+export function importRefusal(image, mask, withLabels, slideBytes) {
+  const ordinary = "Each file must be at most 128 MiB.";
+  if (mask?.size > ORDINARY_BYTES) return ordinary;
+  if (image.size <= ORDINARY_BYTES) return "";
+  if (!slideBytes || !/\.(tiff?|svs)$/i.test(image.name)) return ordinary;
+  if (withLabels)
+    return "Whole slides are imported without labels. Choose Images only.";
+  return image.size > slideBytes
+    ? `Whole slides must be at most ${sizeText(slideBytes)}.`
+    : "";
+}
 
 const stem = (name) =>
   name.toLowerCase().replace(/\.(nii\.gz|nii|png|tiff?|jpe?g|svs)$/, "");
@@ -46,17 +67,43 @@ function pairReferenceFiles(images, labels) {
   return pairs;
 }
 
-export function upload(path, form, progress) {
+// A large file on a slow link is not a failure, so the transfer has no total
+// limit. It ends when no bytes move for two minutes, or when the server takes
+// more than thirty minutes to process a finished upload. The account header
+// lets the server refuse a file sent after another account signed in.
+export function upload(path, form, progress, user = "") {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", `/api${path}`);
-    request.timeout = 300000;
+    if (user) request.setRequestHeader("X-Workspace-User", user);
     if (form instanceof File)
       request.setRequestHeader("Content-Type", "application/octet-stream");
+    let timer;
+    let stalled = "";
+    const limit = (ms, text) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        stalled = text;
+        request.abort();
+      }, ms);
+    };
+    const moving = () =>
+      limit(
+        120000,
+        "The upload stalled. Check your connection and retry the import.",
+      );
     request.upload.onprogress = (event) => {
+      moving();
       if (event.lengthComputable) progress(event.loaded / event.total);
     };
+    request.upload.onload = () =>
+      limit(
+        1800000,
+        "The server is still processing this file. Check Datasets before importing it again.",
+      );
+    request.onabort = () => reject(new Error(stalled || "Import cancelled."));
     request.onload = () => {
+      clearTimeout(timer);
       try {
         const result = JSON.parse(request.responseText);
         if (request.status >= 200 && request.status < 300) resolve(result);
@@ -72,12 +119,23 @@ export function upload(path, form, progress) {
         reject(new Error(`Server returned HTTP ${request.status}.`));
       }
     };
-    request.onerror = () =>
+    request.onerror = () => {
+      clearTimeout(timer);
       reject(new Error("Connection lost. Retry the import."));
-    request.ontimeout = () =>
-      reject(new Error("Import timed out. Retry the import."));
+    };
+    moving();
     request.send(form);
   });
+}
+
+// What an import of images added. A file the project already has adds nothing,
+// and saying "imported" for it would leave the list unchanged without a reason.
+export function importedImages(fresh, present) {
+  const had = present
+    ? `${counted(present, "image")} ${present === 1 ? "was" : "were"} already in this project`
+    : "";
+  if (!fresh && had) return `Nothing new was imported: ${had}.`;
+  return `Imported ${counted(fresh, "image")}${had ? `; ${had}` : ""}.`;
 }
 
 export function showDatasets(state, filter, page = 1) {
@@ -92,11 +150,19 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
   const projectId = state.project.id;
   const sets = state.evaluationSets.filter((s) => !s.archived);
   let currentSet = null;
-  const imported = new Set();
+  // Each uploaded file, and whether the project already had it.
+  const imported = new Map();
+  const known = new Set((state.assets || []).map((asset) => asset.id));
   const relatedGroup = `case:${randomId()}`;
   const initialName = state.project.labels.filter((l) => l.id);
+  // The color of a name the project already has. A new name gets its color when the
+  // import adds the label.
+  const colorOf = (name) =>
+    initialName.find(
+      (l) => l.name.trim().toLowerCase() === name.trim().toLowerCase(),
+    )?.color;
   const row = (value = 1, name = "") =>
-    `<div class="reference-label-row"><label>Label value<input type="number" data-label-value min="1" max="65535" value="${value}" required></label><label>Structure<input type="text" data-label-name list="reference-structure-names" maxlength="80" value="${esc(name)}" placeholder="e.g. Spleen" required></label><button type="button" data-remove-structure aria-label="Remove structure" title="Remove structure">×</button></div>`;
+    `<div class="reference-label-row"><label>Label value<input type="number" data-label-value min="1" max="65535" value="${value}" required></label><label>Label name<span class="label-select"><span class="select-dot">${labelDot(colorOf(name))}</span><input type="text" data-label-name list="reference-structure-names" maxlength="80" value="${esc(name)}" placeholder="e.g. Spleen" required></span></label><button type="button" data-remove-structure aria-label="Remove label" title="Remove label">×</button></div>`;
   modal(
     "Import files",
     '<div class="dataset-import-choices">' +
@@ -116,7 +182,7 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
         "images",
         "file",
         "required multiple accept='.nii,.nii.gz,.png,.jpg,.jpeg,.tif,.tiff,.svs'",
-        "Up to 128 MiB per file.",
+        "Up to 128 MiB per file. Pyramidal TIFF and SVS whole slides can be larger.",
       ) +
       "<div data-label-options>" +
       field(
@@ -127,7 +193,7 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
         "Match image filenames, for example case01.nii.gz and case01_mask.nii.gz.",
       ) +
       '<p data-pair-status role="status"></p>' +
-      `<fieldset><legend>Structures in these labels</legend><p class="muted">0 is background. Name each structure covered by these label files.</p><datalist id="reference-structure-names">${initialName.map((l) => `<option value="${esc(l.name)}">`).join("")}</datalist><div data-label-rows>${row(1, initialName.length === 1 ? initialName[0].name : "")}</div><button type="button" data-add-structure>Add structure</button></fieldset>` +
+      `<fieldset><legend>Labels in these files</legend><p class="muted">0 is background. Name each label that these label files cover.</p><datalist id="reference-structure-names">${initialName.map((l) => `<option value="${esc(l.name)}">`).join("")}</datalist><div data-label-rows>${row(1, initialName.length === 1 ? initialName[0].name : "")}</div><button type="button" data-add-structure>Add label</button></fieldset>` +
       '<div data-training-review><label class="reference-import-choice"><input type="checkbox" name="reviewed">These labels have been reviewed</label><p class="muted">Leave unchecked to review them after import.</p></div></div>' +
       "<div data-evaluation-options>" +
       selectField(
@@ -171,12 +237,12 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
               labels[value]
             )
               throw new Error(
-                "Give each structure a unique label value and a name.",
+                "Give each label a unique value and a name.",
               );
             labels[value] = name;
           });
         if (!Object.keys(labels).length)
-          throw new Error("Add the structures covered by these labels.");
+          throw new Error("Add the labels that these files cover.");
       }
       currentSet ||=
         sets.find((s) => s.id === data.get("evaluation_set")) || null;
@@ -190,7 +256,9 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
         list = host.querySelector("ul");
       list.replaceChildren();
       let failed = 0,
-        covered = null;
+        present = 0,
+        covered = null,
+        slideBytes = null;
       const fields = [
         ...document.querySelectorAll("#action-form input, #action-form select"),
       ];
@@ -203,8 +271,12 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
           status.textContent = `Importing ${index + 1} of ${pairs.length}: ${image.name}`;
           progress.value = 0;
           try {
-            if (image.size > 128 * 1024 ** 2 || mask?.size > 128 * 1024 ** 2)
-              throw new Error("Each file must be at most 128 MiB.");
+            if (image.size > ORDINARY_BYTES && slideBytes === null)
+              slideBytes = (
+                await api(`/projects/${projectId}/slide-capabilities`)
+              ).max_bytes;
+            const refusal = importRefusal(image, mask, withLabels, slideBytes);
+            if (refusal) throw new Error(refusal);
             const progressChanged = (value) => {
               progress.value = value;
               item.textContent = `${image.name} — ${value < 1 ? `uploading ${Math.round(value * 100)}%` : "processing…"}`;
@@ -233,6 +305,7 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
                 `/projects/${projectId}/label-imports`,
                 body,
                 progressChanged,
+                state.user?.id,
               );
               currentSet = result.evaluation_set;
               covered = result.covered_labels;
@@ -245,12 +318,19 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
               if (group) params.set("group_id", group);
               const identity = `${params}:${image.size}:${image.lastModified}`;
               if (!imported.has(identity)) {
-                await upload(
+                const asset = await upload(
                   `/projects/${projectId}/assets/upload?${params}`,
                   image,
                   progressChanged,
+                  state.user?.id,
                 );
-                imported.add(identity);
+                imported.set(identity, known.has(asset?.id));
+                known.add(asset?.id);
+              }
+              if (imported.get(identity)) {
+                present++;
+                item.textContent = `${image.name} — already in this project`;
+                continue;
               }
             }
             item.textContent = `${image.name} — imported`;
@@ -261,7 +341,7 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
           }
         }
         if (failed) {
-          status.textContent = `${pairs.length - failed} imported · ${failed} failed. Successful imports are saved; retry to finish.`;
+          status.textContent = `${pairs.length - failed - present} imported · ${present ? `${present} already in this project · ` : ""}${failed} failed. Successful imports are saved. Correct or remove the failed files, then retry.`;
           return false;
         }
         if (evaluation) {
@@ -282,7 +362,9 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
           showDatasets(state, "all", "last");
         }
         message(
-          `Imported ${pairs.length} ${withLabels ? "image/label pairs" : "images"}${evaluation ? ` into ${currentSet.name}. Fixed references are ready for model comparison and excluded from training.` : "."}`,
+          withLabels
+            ? `Imported ${counted(pairs.length, "image/label pair")}${evaluation ? ` into ${currentSet.name}. Fixed references are ready for model comparison and excluded from training.` : "."}`
+            : importedImages(pairs.length - present, present),
         );
       } finally {
         fields.forEach((input, index) => (input.disabled = disabled[index]));
@@ -339,7 +421,7 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
       );
     try {
       form.querySelector("[data-pair-status]").textContent =
-        `${pairReferenceFiles(images, labels).length} image/label pairs matched.`;
+        `${counted(pairReferenceFiles(images, labels).length, "image/label pair")} matched.`;
     } catch (error) {
       form.querySelector("[data-pair-status]").textContent =
         images.length || labels.length ? error.message : "";
@@ -358,6 +440,11 @@ export function importFiles(ui, defaultUse = "pool", setId = "") {
     form
       .querySelector("[data-label-rows]")
       .insertAdjacentHTML("beforeend", row(Math.max(0, ...values) + 1));
+  };
+  form.querySelector("[data-label-rows]").oninput = (event) => {
+    const name = event.target.closest("[data-label-name]");
+    if (name)
+      name.previousElementSibling.innerHTML = labelDot(colorOf(name.value));
   };
   form.querySelector("[data-label-rows]").onclick = (event) => {
     event.target

@@ -13,8 +13,10 @@
 
 from fastapi import APIRouter, Depends
 
+from monailabel.core.colors import normalize, standard_colors
 from monailabel.core.dicom import DicomConnection
 from monailabel.core.errors import Conflict, DomainError
+from monailabel.core.label_work import MaskCheckPlan, MaskCheckRequest, RunMaskCheck
 from monailabel.core.models import (
     Asset,
     BatchAnnotateRequest,
@@ -39,6 +41,10 @@ from monailabel.core.work import (
 )
 from monailabel.server.access import Idempotency, Principal, Service, authorize
 from monailabel.server.batch_annotation import generated_masks
+from monailabel.server.first_annotation import segmenters
+from monailabel.server.labels import resolve_labels
+from monailabel.server.models.anatomy import inherited
+from monailabel.server.models.anatomy import names as anatomy_names
 from monailabel.server.selection import remote_model
 from monailabel.server.selection_pool import pool
 
@@ -57,6 +63,7 @@ def overview(project_id: str, service: Service, user: Principal) -> AgentOvervie
         archives = len(session.list(DicomConnection, project_id)) if manager else 0
         models = session.list(ModelRecord, project_id)
     choices = []
+    taken = {normalize(label.name) for label in project.labels}
     for model in models:
         if (
             model.archived
@@ -65,7 +72,14 @@ def overview(project_id: str, service: Service, user: Principal) -> AgentOvervie
         ):
             continue
         targets = service.models.supported_labels(project, model)
-        if not targets:
+        # A pretrained model segments what it was trained on, also where the project has
+        # no label for it yet. A run of Generate masks can name such a label.
+        names = (
+            [name for name in anatomy_names(model.provider) if normalize(name) not in taken]
+            if inherited(model)
+            else []
+        )
+        if not targets and not names:
             continue
         kinds = []
         if not service.models.requires_2d(model):
@@ -79,6 +93,8 @@ def overview(project_id: str, service: Service, user: Principal) -> AgentOvervie
                 kinds=kinds,
                 remote=remote_model(model),
                 entropy=model.provider == "monai-unet" and bool(model.state_key),
+                names=names,
+                colors=standard_colors(names),
             )
         )
     return AgentOverview(
@@ -89,6 +105,17 @@ def overview(project_id: str, service: Service, user: Principal) -> AgentOvervie
         excluded=dict(available.excluded),
         models=choices,
         archives=archives,
+        checkers=[model.id for model in service.mask_checks.able(models)],
+        # The hosted vision models that can be shown slices of a volume to find a label,
+        # and the local models that draw its mask from the boxes they give.
+        locators=[
+            model.id
+            for model in models
+            if not model.archived
+            and model.provider in service.models.locators
+            and service.models.configured(model)
+        ],
+        segmenters=[model.id for model in segmenters(models)],
     )
 
 
@@ -108,6 +135,21 @@ def submit_generated(
     return service.batch_annotations.submit_generated(project_id, body, user.id)
 
 
+@router.post("/generated-masks/check/preview")
+def preview_check(
+    project_id: str, body: MaskCheckRequest, service: Service, user: Principal
+) -> MaskCheckPlan:
+    return service.mask_checks.plan(project_id, body, user.id).preview
+
+
+@router.post("/generated-masks/check", status_code=202)
+def check_generated(
+    project_id: str, body: RunMaskCheck, service: Service, user: Principal, key: Idempotency = None
+) -> Job:
+    """Ask a vision model for advice. It changes no mask and records no decision."""
+    return service.mask_checks.start(project_id, body, user.id, key)
+
+
 @router.post("/agents/run", status_code=202)
 def run(
     project_id: str, body: RunAgent, service: Service, user: Principal, key: Idempotency = None
@@ -123,12 +165,40 @@ def run(
         raise DomainError("Confirm remote processing before sending images to these models.")
     if not plan.preview.limit:
         raise DomainError("No eligible images match these settings.")
+    if plan.preview.added:
+        # The confirmed run names labels the project lacks. They become labels now, and
+        # the run goes on as one for labels of the project, which is how it is checked
+        # again when its job starts and when it ends.
+        _, named = resolve_labels(
+            service.store,
+            project_id,
+            body.request.targets,
+            plan.models[0].id,
+            # A first annotation is drawn by a local model, not by the hosted one named here.
+            set_defaults=plan.first is None,
+        )
+        options = body.request.options
+        request = body.request.model_copy(
+            update={
+                "targets": [],
+                "options": options.model_copy(
+                    update={
+                        "label_ids": [
+                            *options.label_ids,
+                            *(i for i in named if i not in options.label_ids),
+                        ]
+                    }
+                ),
+            }
+        )
+        plan = service.selection.preview(project_id, request, preparer_id=user.id)
     if body.request.task == "prepare":
         return service.batch_annotations.start(
             project_id,
             BatchAnnotateRequest(
                 limit=plan.preview.limit,
-                model_id=plan.models[0].id,
+                # A first annotation is recorded under the model that draws its pixels.
+                model_id=plan.first.preview.segmenter_id if plan.first else plan.models[0].id,
                 label_ids=list(plan.targets),
                 prompt=plan.project.instructions,
             ),
@@ -136,7 +206,7 @@ def run(
             prepared=plan,
             key=key,
         )
-    return service.selection.start(plan, key)
+    return service.selection.start(plan, key, user_id=user.id)
 
 
 @router.post("/agents/learning")
@@ -206,7 +276,7 @@ def learning_advice(
     elif latest and not comparison:
         reason = "Compare the latest version against a baseline on accepted held-out cases."
     elif regressions or any(value < 0 for value in deltas.values()):
-        reason = "Inspect regressions before changing annotation defaults."
+        reason = "Inspect regressions before you use the new version."
     else:
         reason = "Collect more accepted examples before retraining."
     return LearningAdvice(

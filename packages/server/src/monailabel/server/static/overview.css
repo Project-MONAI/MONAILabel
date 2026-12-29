@@ -184,6 +184,12 @@ limitations under the License.
   margin-inline: 24px;
   padding: 20px 0;
 }
+/* How an account that waits for a role in someone else's project gets one. */
+.first-project .joining {
+  margin: 0 24px;
+  padding: 14px 0 18px;
+  border-top: 1px solid var(--line);
+}
 .running-summary {
   display: flex;
   gap: 10px;
@@ -540,6 +546,39 @@ details.case-assignments {
 .mask-flags p {
   margin: 5px 0 0;
 }
+/* Check mask: the whole-image figures and the slice-by-slice flags, each under its name. */
+[data-quality-results] h3 {
+  margin: 14px 0 6px;
+  font-size: 14px;
+}
+.mask-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mask-advice {
+  margin: 3px 0 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.mask-advice summary {
+  padding: 2px 0;
+  color: var(--deep);
+}
+.mask-advice details p {
+  margin: 5px 0 0;
+}
+.mask-advice small {
+  display: block;
+}
+.mask-advice .advice-needs_correction strong,
+.mask-advice .advice-cannot_tell strong,
+.mask-advice .advice-partial {
+  color: #8d4a07;
+}
+.mask-advice .advice-ends {
+  margin: 5px 0;
+}
 @container workspace (max-width:480px) {
   .mask-row {
     display: grid;
@@ -551,7 +590,8 @@ details.case-assignments {
     grid-column: 2;
   }
   .pending-reviews button,
-  .mask-toolbar .primary {
+  .mask-actions,
+  .mask-actions button {
     width: 100%;
   }
 }
@@ -575,6 +615,268 @@ details.case-assignments {
 }
 .agent-plan .warning {
   color: #913e0e;
+}
+/* The names a model takes, under the Labels field of Generate masks. A name that the
+   field holds is marked. */
+.label-choices {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+}
+.label-choices summary {
+  color: var(--muted);
+  font-weight: 600;
+}
+.label-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  /* Four rows and the top of a fifth, so that a long list is seen to go on. */
+  max-height: 140px;
+  margin-top: 8px;
+  padding: 2px 2px 4px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.label-chip {
+  min-height: 0;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+.label-chip[hidden] {
+  display: none;
+}
+.label-chip[aria-pressed="true"] {
+  border-color: var(--green);
+  background: var(--mint);
+  color: var(--deep);
+  font-weight: 650;
+}
+/* New label: where the label stands on the left, the step to confirm on the right. */
+dialog:has(.label-agent) {
+  width: 940px;
+}
+.label-agent {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: 0 24px;
+  align-items: start;
+}
+.label-agent .agent-plan {
+  margin: 0;
+}
+/* The label and, beside it, whether New label goes on with it by itself. */
+.label-agent-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0 16px;
+  /* The row's own margin meets what follows as the label's did before it had a row. */
+  margin-bottom: 16px;
+}
+.label-agent-top > label {
+  flex: 1 1 180px;
+  margin: 0;
+}
+.label-going-switch {
+  margin: 0 0 9px;
+  white-space: nowrap;
+}
+.label-route,
+.label-step-sentence {
+  margin: 8px 0;
+  font-size: 13px;
+}
+.label-override {
+  margin: 8px 0 2px;
+}
+.label-override-state,
+.label-note {
+  margin: 2px 0 8px;
+  font-size: 12px;
+}
+.label-steps {
+  list-style: none;
+  margin: 12px 0 8px;
+  padding: 0;
+}
+.label-steps li {
+  padding: 3px 10px;
+  border-left: 3px solid var(--line);
+  font-size: 13px;
+  color: var(--muted);
+}
+.label-steps li.available {
+  color: var(--ink);
+}
+.label-steps li.current {
+  border-left-color: var(--green);
+  background: var(--mint);
+  color: var(--deep);
+  font-weight: 600;
+}
+.label-steps label {
+  margin: 0;
+  font-weight: inherit;
+  color: inherit;
+}
+/* A step that is behind the label. The word is text, so a screen reader says it too. */
+.label-steps li.done {
+  border-left-color: var(--green);
+}
+.label-step-done {
+  flex: none;
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--deep);
+}
+.label-step-working {
+  flex: none;
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--deep);
+}
+/* Beside a step that can be chosen the row's own gap sets it apart. */
+.label-steps label .label-step-done,
+.label-steps label .label-step-working {
+  margin-left: 0;
+}
+/* How New label stands with a label: in a word, with the work under way. */
+.badge.label-going.working {
+  background: var(--mint);
+  color: var(--deep);
+}
+.badge.label-going.review,
+.badge.label-going.people,
+.badge.label-going.manager {
+  background: #fff3d9;
+  color: #845100;
+}
+.badge.label-going.stopped {
+  background: #fdebef;
+  color: #a42d44;
+}
+.badge.label-going.done {
+  background: #def5ef;
+  color: #066456;
+}
+.label-job {
+  margin: 6px 0;
+}
+.label-job small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.label-standing {
+  color: var(--deep);
+}
+.label-standing-approval {
+  margin-top: 6px;
+  font-size: 13px;
+}
+.label-going-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 13px;
+}
+.label-going-list li {
+  padding: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.label-going-list .badge {
+  margin: 0 6px 0 4px;
+}
+.label-going-list span:not(.badge) {
+  color: var(--muted);
+}
+.label-review {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 18px;
+  margin: 2px 0 8px;
+}
+.label-review button {
+  font-size: 13px;
+}
+.label-add {
+  margin: 8px 0 0;
+}
+.label-limit {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0 0;
+}
+.label-limit span {
+  flex: none;
+}
+.label-limit input {
+  width: 96px;
+  flex: none;
+}
+.label-record,
+.label-settings {
+  margin: 6px 0 0;
+}
+.label-record > summary,
+.label-settings > summary {
+  padding: 6px 0;
+}
+.label-blocker,
+.label-accepts {
+  color: #913e0e;
+}
+.label-record h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+.label-record .table-wrap {
+  max-height: 230px;
+  box-shadow: none;
+}
+.label-record td small {
+  display: block;
+  color: var(--muted);
+}
+/* On a narrow screen a table scrolls sideways instead of breaking its words. */
+.label-record table {
+  min-width: 480px;
+  overflow-wrap: normal;
+}
+.label-settings-grid {
+  display: grid;
+  gap: 0 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+}
+.label-settings-grid label {
+  margin: 8px 0;
+}
+.label-auto-accept label,
+.label-sends label {
+  margin: 4px 0;
+}
+.label-auto-accept p,
+.label-sends p {
+  margin: 4px 0;
+  font-size: 12px;
+}
+@media (max-width: 760px) {
+  .label-agent {
+    grid-template-columns: 1fr;
+  }
+  .label-agent .agent-plan {
+    margin-top: 12px;
+  }
 }
 .agent-preview {
   display: grid;
@@ -625,3 +927,121 @@ details.case-assignments {
     grid-template-columns: 1fr;
   }
 }
+.label-settings-shown {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.agent-source {
+  margin: 4px 0 0;
+}
+.work-agents {
+  margin: 4px 2px 16px;
+}
+.agent-option h3 .link-button,
+.label-going-list .link-button {
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+}
+.agent-option h3 .link-button:hover:enabled,
+.label-going-list .link-button:hover:enabled {
+  color: var(--green);
+}
+
+/* The labels a project has, each with how far its cases are and how it is annotated. */
+.labels-card .section-heading {
+  margin-bottom: 12px;
+}
+.labels-card > .muted {
+  margin: 12px 0 0;
+}
+.label-table th[scope="row"] {
+  background: none;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.label-table td,
+.label-table th {
+  padding: 11px 12px;
+  vertical-align: middle;
+}
+.label-table td:first-child,
+.label-table th:first-child {
+  padding-left: 0;
+}
+.label-table thead th {
+  background: none;
+  border-bottom-color: var(--line);
+  padding-top: 0;
+  padding-bottom: 8px;
+}
+.label-table .label-note {
+  max-width: 56ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.label-table .label-edit {
+  width: 1%;
+  padding-right: 0;
+  text-align: right;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+.label-table tr:last-child th {
+  border-bottom: 0;
+}
+.labels-card > .link-button {
+  margin-top: 10px;
+}
+/* On a narrow page a row is a block: the name with its button, then what is known. */
+@media (max-width: 760px) {
+  .label-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+  .label-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid #e5ebf2;
+  }
+  .label-table tr:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .label-table td,
+  .label-table th {
+    padding: 0;
+    border: 0;
+  }
+  .label-table th[scope="row"] {
+    grid-column: 1;
+    white-space: normal;
+  }
+  .label-table td {
+    grid-column: 1 / -1;
+  }
+  .label-table td[data-th]::before {
+    content: attr(data-th) ": ";
+    color: var(--muted);
+  }
+  .label-table .label-edit {
+    grid-column: 2;
+    grid-row: 1;
+    width: auto;
+  }
+  .label-table .label-note {
+    max-width: none;
+  }
+}
+

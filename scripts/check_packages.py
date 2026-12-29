@@ -126,11 +126,29 @@ def check_artifacts(directory: Path) -> str:
         ):
             assert archive.read(file), file
         static = "monailabel/server/static/"
-        for notice in ("vendor/LICENSE-markdown-it.txt", "model-icons/LICENSE-MONAI.txt"):
+        for notice in (
+            "vendor/LICENSE-markdown-it.txt",
+            "vendor/swagger-ui-5.36.0/LICENSE",
+            "vendor/swagger-ui-5.36.0/NOTICE",
+            "vendor/swagger-ui-5.36.0/swagger-ui-bundle.js.LICENSE.txt",
+            "vendor/redoc-2.5.4/LICENSE",
+            "vendor/redoc-2.5.4/redoc.standalone.js.LICENSE.txt",
+            "vendor/redoc-2.5.4/d87bcbdbea8f8f5aa26f.worker.js.LICENSE.txt",
+            "model-icons/LICENSE-MONAI.txt",
+        ):
             assert archive.read(static + notice), notice
         unchanged = {
             "vendor/markdown-it-15.0.2.min.mjs": (
                 "85feb50fd6ce1b7c49acb02b0337eb622ecc4fc2ed4ae0dcbb8c084556d463b6"
+            ),
+            "vendor/swagger-ui-5.36.0/swagger-ui-bundle.js": (
+                "b164c5a22535e40dae08c00271674a67e437ec195098c55fcedf8ffac7ac3c88"
+            ),
+            "vendor/swagger-ui-5.36.0/swagger-ui.css": (
+                "7eb9f5a125e4bc9b3f0b71869b66d1a3d7c501f972f53d44ef91c2ae6c5bda5e"
+            ),
+            "vendor/redoc-2.5.4/redoc.standalone.js": (
+                "dcaf76612bc4a3fbcc923a8966dee2f6146a5f32e5ce1b6f02dd60cbbf89500b"
             ),
             "model-icons/monai.ico": (
                 "688eda1b17149da490b063300f7836fd5df42004bf6bd5bf1688a6e7596850bc"

@@ -21,20 +21,30 @@ from monailabel.core.inspection import (
     Inspection,
     ReadingPair,
 )
-from monailabel.core.models import Annotation, Asset, Proposal, ReviewDecision
+from monailabel.core.models import Annotation, Asset, Project, Proposal, ReviewDecision
 from monailabel.core.ports import Mask
 from monailabel.server.storage import Artifacts, Session
 
 
-def check_labels(metadata: Inspection, ids: set[int], mask: Mask) -> None:
+def check_labels(metadata: Inspection, names: dict[int, str], mask: Mask) -> None:
+    """Refuse answers that the mask contradicts, naming each label that disagrees."""
     labels = [*metadata.present, *metadata.absent, *metadata.uncertain]
-    if not set(labels) <= ids or len(labels) != len(set(labels)):
-        raise DomainError("Choose one status per project structure.")
+    if not set(labels) <= names.keys() or len(labels) != len(set(labels)):
+        raise DomainError("Choose one status for each label of the project.")
     if not metadata.present and not metadata.absent:
-        raise DomainError("Inspect at least one structure or explicitly confirm its absence.")
+        raise DomainError("Inspect at least one label or explicitly confirm its absence.")
     counts = label_counts(mask)
-    if any(not counts[i] for i in metadata.present) or any(counts[i] for i in metadata.absent):
-        raise Conflict("The mask changed. Recheck which structures are present or absent.")
+    wrong = [
+        f'"{names[i]}" is marked present, but the mask has none of it.'
+        for i in metadata.present
+        if not counts[i]
+    ] + [
+        f'"{names[i]}" is marked absent, but the mask contains it.'
+        for i in metadata.absent
+        if counts[i]
+    ]
+    if wrong:
+        raise Conflict(" ".join(wrong[:3]) + " Recheck which labels are present or absent.")
 
 
 def open_pair(session: Session, asset: Asset) -> ReadingPair | None:
@@ -63,7 +73,8 @@ def check_submission(
         raise Conflict("Independent readings are in progress. Reconcile them before submitting.")
     if not metadata:
         return None
-    check_labels(metadata, ids, mask)
+    labels = session.get(Project, asset.project_id).labels
+    check_labels(metadata, {label.id: label.name for label in labels if label.id in ids}, mask)
     if metadata.pair_id:
         if metadata.accept or metadata.proposal_id:
             raise DomainError("Submit the consensus for separate review without a model proposal.")
@@ -82,7 +93,7 @@ def check_submission(
         if set(pair.labels) != ids - {0} or set(metadata.present + metadata.absent) != set(
             pair.labels
         ):
-            raise DomainError("Reconcile every structure in the original reading protocol.")
+            raise DomainError("Reconcile every label in the original reading protocol.")
     if metadata.accept:
         last = next(
             (
@@ -124,7 +135,10 @@ def save_effort(
         if previous.proposal_id:
             proposal = session.get(Proposal, previous.proposal_id)
     changes: dict[int, tuple[int, int]] = {}
-    if proposal and len(proposal.model_ids) == 1 and not proposal.image_region:
+    # What a person changed is measured whichever models made the mask. Only a mask of
+    # one model is counted against that model: a mask that a second model corrected
+    # belongs to neither alone.
+    if proposal and proposal.model_ids and not proposal.image_region:
         predicted = artifacts.array(proposal.mask_key)
         if proposal.slice:
             predicted = np.take(predicted, proposal.slice.index, axis=proposal.slice.axis)
@@ -140,7 +154,9 @@ def save_effort(
             project_id=annotation.project_id,
             asset_id=annotation.asset_id,
             annotation_id=annotation.id,
-            model_id=proposal.model_ids[0] if proposal and changes else None,
+            model_id=proposal.model_ids[0]
+            if proposal and changes and len(proposal.model_ids) == 1
+            else None,
             proposal_id=proposal.id if proposal else None,
             changes=changes,
             edits=edits,

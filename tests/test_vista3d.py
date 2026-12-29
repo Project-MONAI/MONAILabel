@@ -451,7 +451,7 @@ def test_vista_geometry_and_project_id_mapping_with_native_monai_transforms(
         provider="vista3d",
         read_only=True,
         label_ids=[0, 5, 9],
-        config={"device": "cpu", "patch_size": 32},
+        config={"patch_size": 32},
     )
     labels = [
         Label(id=5, name=target, color="#00ff00"),
@@ -521,7 +521,6 @@ def test_vista_binary_loss_and_optimizer_continuation(tmp_path, monkeypatch):
     monkeypatch.setattr(Network, "forward", counted_forward)
     trainer = runtime.VistaTrainer(
         {
-            "device": "cpu",
             "patch_size": 32,
             "epochs": 1,
             "steps_per_epoch": 1,

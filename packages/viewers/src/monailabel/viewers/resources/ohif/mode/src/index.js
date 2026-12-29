@@ -29,6 +29,24 @@ export default {
       routeName: "monailabel",
       displayName: "MONAI Label · Annotation",
       extensions: extensionDependencies,
+      onModeEnter(context) {
+        mode.onModeEnter.call(this, context);
+        // OHIF binds the mode's hotkeys right after this hook, so the
+        // assistant's shortcuts are listed and rebindable with OHIF's own.
+        const shortcuts = context.extensionManager.getModuleEntry(
+          "@monailabel/extension.utilityModule.shortcuts",
+        );
+        context.servicesManager.services.customizationService.setCustomizations(
+          {
+            "ohif.hotkeyBindings": {
+              $push: shortcuts.exports.hotkeyBindings(),
+            },
+            // The mask's segments are the project's labels. One added here
+            // would have an id the project lacks, which no draft may hold.
+            "panelSegmentation.showAddSegment": { $set: false },
+          },
+        );
+      },
       routes: mode.routes.map((route) => ({
         ...route,
         layoutTemplate(context) {

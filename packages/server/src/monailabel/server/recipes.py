@@ -11,15 +11,19 @@
 
 """Recipe factories: framework imports happen only when a neural job executes."""
 
+from collections.abc import Callable
 from functools import cached_property
 from importlib.util import find_spec
 
 from pydantic import JsonValue, ValidationError
 
+from monailabel.core.colors import standard_colors
 from monailabel.core.errors import DomainError
 from monailabel.core.models import RecipeInfo
 from monailabel.core.ports import Segmenter, Trainer, VolumeSegmenter, VolumeTrainer
-from monailabel.providers.local import GaussianSegmenter, GaussianTrainer
+from monailabel.providers.local import GaussianSegmenter
+from monailabel.providers.recipes import trainer as local_trainer
+from monailabel.providers.sam import MODELS as SAM_MODELS
 from monailabel.providers.vista3d import REVISION as VISTA_REVISION
 from monailabel.providers.vista3d import targets as vista_targets
 from monailabel.server.storage import Artifacts
@@ -28,10 +32,15 @@ from monailabel.totalsegmentator.catalog import MODELS as TOTAL_MODELS
 from monailabel.totalsegmentator.catalog import targets as total_targets
 from monailabel.totalsegmentator.config import TotalConfig
 
+# Wraps a recipe's local trainer in one that may run it elsewhere.
+Remote = Callable[[str, dict[str, JsonValue], Trainer | VolumeTrainer], Trainer | VolumeTrainer]
+
 
 class Recipes:
     def __init__(self, artifacts: Artifacts):
         self.artifacts = artifacts
+        # Set where training workers are served: it may send a run to one of them.
+        self.remote: Remote | None = None
 
     @cached_property
     def catalog(self) -> dict[str, RecipeInfo]:
@@ -49,6 +58,12 @@ class Recipes:
             nnunet_defaults = NNUNetConfig(modality="CT").model_dump(
                 mode="json", exclude={"modality"}
             )
+        sam_available = find_spec("monailabel.sam") is not None
+        sam_defaults: dict[str, JsonValue] = {}
+        if sam_available:
+            from monailabel.sam.config import SamTrainConfig
+
+            sam_defaults = SamTrainConfig().model_dump(mode="json")
         recipes = [
             RecipeInfo(
                 id="nnunet-v2",
@@ -69,6 +84,7 @@ class Recipes:
                     default_config=TotalConfig().model_dump(mode="json"),
                     supported_targets=list(total_targets(provider)),
                     target_class_ids=total_targets(provider),
+                    target_colors=standard_colors(total_targets(provider)),
                     documentation_url=DOCUMENTATION,
                 )
                 for provider, (name, _) in TOTAL_MODELS.items()
@@ -82,6 +98,7 @@ class Recipes:
                 setup="uv run monailabel-server",
                 supported_targets=list(vista_targets()),
                 target_class_ids=vista_targets(),
+                target_colors=standard_colors(vista_targets()),
                 documentation_url=f"https://huggingface.co/MONAI/vista3d/blob/{VISTA_REVISION}/docs/inference.md",
             ),
             RecipeInfo(
@@ -92,18 +109,39 @@ class Recipes:
                 default_config=unet_defaults,
                 setup="uv run monailabel-server",
             ),
+            *[
+                RecipeInfo(
+                    id=provider,
+                    name=f"{spec.name} · prompted fine-tuning",
+                    description=f"Fine-tune the {spec.name} mask decoder on reviewed "
+                    + (
+                        "volume slices. Versions keep the base weights' research and "
+                        "education terms."
+                        if spec.volume
+                        else "images, regions, video frames and volume slices."
+                    )
+                    + " A version answers box and point prompts on one image or slice; "
+                    "the base model stays read-only.",
+                    available=sam_available,
+                    default_config=sam_defaults,
+                    setup="uv run monailabel",
+                    documentation_url=f"https://huggingface.co/{spec.repository}/blob/{spec.revision}/README.md",
+                )
+                for provider, spec in SAM_MODELS.items()
+            ],
             RecipeInfo(
                 id="pixel-gaussian",
-                name="Intensity baseline · demo",
+                name="Intensity baseline",
                 description="A small Gaussian model for checking the learning workflow.",
                 available=True,
-                demo_only=True,
             ),
         ]
         return {recipe.id: recipe for recipe in recipes}
 
-    def list(self, *, include_demo: bool = False) -> list[RecipeInfo]:
-        return [r for r in self.catalog.values() if include_demo or not r.demo_only]
+    def list(self) -> list[RecipeInfo]:
+        # The intensity baseline checks the learning workflow. A request can train it by
+        # name; it is not offered as a recipe for a project's models.
+        return [r for r in self.catalog.values() if r.id != "pixel-gaussian"]
 
     def validate(self, recipe: str, config: dict[str, JsonValue]) -> dict[str, JsonValue]:
         info = self.catalog.get(recipe)
@@ -115,7 +153,7 @@ class Recipes:
             )
         if recipe == "pixel-gaussian":
             if config:
-                raise DomainError("The demonstration baseline does not accept recipe settings.")
+                raise DomainError("The intensity baseline does not accept recipe settings.")
             return {}
         try:
             if recipe == "nnunet-v2":
@@ -131,6 +169,10 @@ class Recipes:
                 from monailabel.monai.vista_config import VistaConfig
 
                 return VistaConfig.model_validate(config).model_dump(mode="json")
+            if recipe in SAM_MODELS:
+                from monailabel.sam.config import SamTrainConfig
+
+                return SamTrainConfig.model_validate(config).model_dump(mode="json")
             from monailabel.monai.config import UNetConfig
 
             return UNetConfig.model_validate(config).model_dump(mode="json")
@@ -138,27 +180,13 @@ class Recipes:
             raise DomainError(f"Invalid {recipe} settings: {error}") from error
 
     def trainer(self, recipe: str, config: dict[str, JsonValue]) -> Trainer | VolumeTrainer:
-        if recipe == "nnunet-v2":
-            from monailabel.monai.nnunet_runtime import NNUNetTrainer
-
-            return NNUNetTrainer(config, self.artifacts)
-        if recipe in TOTAL_MODELS:
-            from monailabel.totalsegmentator.runtime import TotalTrainer
-
-            return TotalTrainer(recipe, config, self.artifacts)
-        if recipe == "pixel-gaussian":
-            return GaussianTrainer()
-        if recipe == "vista3d":
-            from monailabel.monai.vista_runtime import VistaTrainer
-
-            return VistaTrainer(config, self.artifacts)
-        from monailabel.monai.runtime import ImageUNetTrainer, UNetTrainer
-
-        if config.get("spatial_dims") == 2:
-            return ImageUNetTrainer(config, self.artifacts)
-        return UNetTrainer(config, self.artifacts)
+        local = local_trainer(recipe, config, self.artifacts)
+        return self.remote(recipe, config, local) if self.remote else local
 
     def segmenter(self, recipe: str, state: dict[str, JsonValue]) -> Segmenter | VolumeSegmenter:
+        if recipe in SAM_MODELS:
+            # Its versions answer viewer prompts through the spatial provider instead.
+            raise DomainError(f"{SAM_MODELS[recipe].name} versions segment from viewer prompts.")
         self.validate(recipe, state.get("config", {}) if recipe == "nnunet-v2" else {})  # type: ignore[arg-type]
         if recipe == "nnunet-v2":
             from monailabel.monai.nnunet_runtime import NNUNetSegmenter

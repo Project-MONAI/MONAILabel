@@ -13,6 +13,9 @@
 
 uv run python examples/evaluate_coordinators.py --variant 4b --output /tmp/4b.json
 uv run python examples/evaluate_coordinators.py --variant lightning --output /tmp/lightning.json
+
+Add --base-url (and --key-env for a bearer key) to test a model server that is already
+running. The harness then sends requests only: it never starts, stops or changes a container.
 """
 
 import argparse
@@ -22,16 +25,24 @@ import time
 from pathlib import Path
 from typing import Any, cast
 
-from monailabel.core.chat import ChatMessage
+from monailabel.core.chat import ChatMessage, ChatProvider
 from monailabel.core.errors import DomainError
 from monailabel.core.models import AssistantContext, User
 from monailabel.providers.chat.config import CoordinatorConfig
+from monailabel.providers.chat.http import HttpChat
 from monailabel.providers.spatial import MODELS as SPATIAL_MODELS
 from monailabel.server.assistant_tools import catalog
-from monailabel.server.assistant_tools.base import ToolContext
-from monailabel.server.assistant_tools.workspace import direct_command
+from monailabel.server.assistant_tools.base import (
+    ToolContext,
+    require_review,
+    require_submission,
+)
+from monailabel.server.assistant_tools.workspace import COMPLETE, direct_command
 from monailabel.server.coordinator_runtime import CoordinatorRuntime
 from monailabel.server.instructions import (
+    ANSWER_TOOLS,
+    EXPLANATION,
+    LISTING,
     WORKFLOW_TOOL_REMINDER,
     SkillSession,
     coordinator_instructions,
@@ -223,6 +234,10 @@ def metadata(client: str, story: str | None = None, step: str = "") -> dict[str,
     return result
 
 
+# Tools whose result is only a message for the user.
+REPLY_TOOLS = {"clarify_request", "explain_unavailable"}
+
+
 def normalize(value: Any) -> Any:
     if isinstance(value, str):
         return value.casefold()
@@ -260,6 +275,14 @@ def main() -> None:
     parser.add_argument("--variant", choices=["4b", "9b", "lightning"], default="lightning")
     parser.add_argument("--model", help="Explicit hosted assistant model.")
     parser.add_argument("--gpu", default="0", help="GPU for a managed local assistant.")
+    parser.add_argument(
+        "--base-url",
+        help="API base URL of a model server that is already running. With a local "
+        "--variant its request settings are kept; no container is started or changed.",
+    )
+    parser.add_argument(
+        "--key-env", help="Environment variable holding the bearer key for --base-url."
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--story", choices=["radiology", "pathology", "endoscopy"])
@@ -269,7 +292,7 @@ def main() -> None:
     parser.add_argument("--thinking", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--suite",
-        choices=["golden", "regression", "viewer-edits", "quickstart", "agents"],
+        choices=["golden", "regression", "viewer-edits", "quickstart", "agents", "ambiguous"],
         default="golden",
     )
     args = parser.parse_args()
@@ -283,14 +306,36 @@ def main() -> None:
             max_tokens=(8192 if args.variant == "lightning" else 4096) if thinking else 2048,
         )
     else:
+        existing = {"base_url": args.base_url, "key_env": args.key_env}
         config = CoordinatorConfig.from_env(
-            provider=args.provider, model=args.model, thinking=args.thinking
+            provider=args.provider,
+            model=args.model,
+            thinking=args.thinking,
+            **{name: value for name, value in existing.items() if value},
         )
-    provider = CoordinatorRuntime(config)
-    provider.prepare()
-    if provider.state != "ready":
-        raise RuntimeError(provider.detail)
-    config = provider.http.config
+    provider: ChatProvider
+    if args.provider == "local" and args.base_url:
+        # Check the address as for any existing endpoint, then keep the variant's request
+        # settings. Only the destination and its key differ from a managed runtime, and
+        # nothing here reaches Docker.
+        checked = CoordinatorConfig(
+            provider="compatible",
+            model=args.model or config.model_name,
+            base_url=args.base_url,
+            key_env=args.key_env,
+        )
+        config = config.model_copy(
+            update={"base_url": checked.base_url, "model": args.model, "key_env": args.key_env}
+        )
+        provider = HttpChat(config)
+    elif args.provider == "local" and args.key_env:
+        parser.error("--key-env needs --base-url for a local variant.")
+    else:
+        runtime = CoordinatorRuntime(config)
+        runtime.prepare()
+        if runtime.state != "ready":
+            raise RuntimeError(runtime.detail)
+        provider, config = runtime, runtime.http.config
     root = Path(__file__).parents[1]
     if args.suite == "quickstart":
         cases = quickstart_cases()
@@ -302,6 +347,8 @@ def main() -> None:
         ]
     elif args.suite == "agents":
         cases = json.loads((root / "tests/fixtures/agent_prompts.json").read_text())
+    elif args.suite == "ambiguous":
+        cases = json.loads((root / "examples/prompts/ambiguous.json").read_text())["cases"]
     elif args.suite == "viewer-edits":
         cases = json.loads((root / "tests/fixtures/viewer_edit_prompts.json").read_text())
     else:
@@ -318,6 +365,7 @@ def main() -> None:
         if args.suite == "quickstart":
             data = workspace_data(case, data)
         data["context"].update(case.get("context_overrides", {}))
+        data.update(case.get("workspace_data", {}))
         context = AssistantContext.model_validate(data["context"])
         source_kind = "video" if context.video else data.get("sample", {}).get("kind")
         tools = catalog(
@@ -335,6 +383,7 @@ def main() -> None:
             project=case["context"] != "workspace",
             in_workspace=not (context.viewer_actions or context.video),
             source_kind=source_kind,
+            explanation=bool(EXPLANATION.match(case["prompt"])),
             inspect=lambda collection, data=data: json.dumps(
                 {collection: data.get(collection, [])}
             ),
@@ -350,8 +399,9 @@ def main() -> None:
             + json.dumps({key: value for key, value in data.items() if key != "dataset_templates"})
         )
         start = time.monotonic()
+        # Each case opens a conversation: no earlier turn explains its words.
         native_command = direct_command(
-            case["prompt"], context, project=case["context"] != "workspace"
+            case["prompt"], context, project=case["context"] != "workspace", first=True
         )
         try:
             messages = [
@@ -363,6 +413,9 @@ def main() -> None:
             valid = True
             repairs = 0
             repair_tool = None
+            # The last lookup, whose listing the workspace returns when no action follows.
+            lookup = None
+            complete = False
             for _attempt in range(8):
                 response = (
                     ChatMessage(role="assistant", tool_calls=[native_command])
@@ -414,7 +467,27 @@ def main() -> None:
                         )
                     continue
                 if len(calls) != 1:
-                    if not calls and skill_session.needs_action and repairs < 2:
+                    # A text reply ends the turn as it does in the workspace.
+                    if (
+                        not calls
+                        and lookup
+                        and (
+                            complete
+                            or LISTING.match(case["prompt"])
+                            or skill_session.needs_action
+                            or not skill_session.active
+                            or not response.content.strip()
+                        )
+                    ):
+                        response = ChatMessage(role="assistant", tool_calls=[lookup[0]])
+                        actual_args = lookup[1]
+                        break
+                    if not calls and skill_session.needs_action:
+                        if repairs >= 2:
+                            raise ValueError(
+                                "The coordinator loaded a workflow but did not perform "
+                                "the requested action."
+                            )
                         repairs += 1
                         messages.append(
                             ChatMessage(
@@ -424,10 +497,8 @@ def main() -> None:
                         )
                         continue
                     break
-                available = {tool.name for tool in skill_session.definitions()}
-                if _attempt == 0 and native_command:
-                    available.add(native_command.name)
-                if calls[0].name not in available:
+                # As in the workspace, any registered tool can run once it is named.
+                if calls[0].name not in tools.tools:
                     messages.append(
                         ChatMessage(
                             role="tool",
@@ -439,6 +510,25 @@ def main() -> None:
                     )
                     continue
                 call = calls[0]
+                if skill_session.explanation and call.name not in ANSWER_TOOLS:
+                    # As in the workspace, a question never runs an action.
+                    if repairs >= 2:
+                        raise ValueError("That was a question, so nothing was started.")
+                    repairs += 1
+                    messages.append(
+                        ChatMessage(
+                            role="tool",
+                            tool_call_id=call.id,
+                            content=json.dumps(
+                                {
+                                    "error": "The user asked a question. No operation was started.",
+                                    "guidance": "Answer in plain words how the user can do this. "
+                                    "Do not call an action tool.",
+                                }
+                            ),
+                        )
+                    )
+                    continue
                 error = None
                 try:
                     actual_args = (
@@ -473,6 +563,9 @@ def main() -> None:
                         ("evaluation_set_name", "evaluation_sets"),
                     ):
                         name = actual_args.get(field)
+                        # The training tool itself asks which setup an unknown name means.
+                        if field == "learner_name" and call.name == "start_training":
+                            continue
                         if name and not any(
                             normalize(item["name"]) == normalize(name)
                             for item in data.get(collection, [])
@@ -510,6 +603,7 @@ def main() -> None:
                     if repair_tool == call.name:
                         repair_tool = None
                     collection = actual_args["collection"]
+                    lookup, complete = (call, actual_args), collection in COMPLETE
                     messages.append(
                         ChatMessage(
                             role="tool",
@@ -519,6 +613,8 @@ def main() -> None:
                     )
                     continue
                 break
+            else:
+                raise ValueError("The coordinator reached its planning limit.")
             calls = response.tool_calls
             if (
                 calls
@@ -527,12 +623,36 @@ def main() -> None:
             ):
                 # Both import tools normalize this explicit all-cases selection.
                 actual_args["limit"] = None
-            passed = valid and (
-                not calls
-                if case["tool"] is None
-                else len(calls) == 1 and calls[0].name == case["tool"]
+            # A case may accept other outcomes: a tool name, None for a text reply, or
+            # "refusal" where the tool rejects words that do not ask for its action. Where
+            # no tool is expected, saying that chat has no such action is the same outcome.
+            outcome = calls[0].name if len(calls) == 1 else None
+            refusal = None
+            try:
+                if outcome == "viewer_edit" and actual_args.get("operation") == "submit":
+                    require_submission(case["prompt"])
+                if outcome == "review_annotation":
+                    require_review(case["prompt"], actual_args["verdict"])
+            except DomainError as error:
+                outcome, refusal = "refusal", str(error)
+            accept = case.get("accept", ["explain_unavailable"] if case["tool"] is None else [])
+            passed = valid and len(calls) <= 1 and outcome in [case["tool"], *accept]
+            # A reply-only tool performs no operation, so its message can be checked.
+            reply = (
+                (response.content or "Please describe what you want to annotate or configure.")
+                if not calls
+                else refusal
+                if refusal
+                else tools.tools[outcome].invoke(calls[0]).message
+                if passed and outcome in REPLY_TOOLS
+                else None
             )
-            if passed and calls:
+            if passed and reply is not None:
+                text = reply.casefold()
+                passed = all(part.casefold() in text for part in case.get("reply", [])) and not any(
+                    part.casefold() in text for part in case.get("not_reply", [])
+                )
+            if passed and calls and outcome == case["tool"]:
                 for key, value in case["arguments"].items():
                     actual = actual_args.get(key)
                     if (
@@ -602,6 +722,8 @@ def main() -> None:
                 trace=trace,
                 seconds=round(time.monotonic() - start, 3),
                 response=response.model_dump(exclude={"metadata"}),
+                outcome=outcome,
+                reply=reply,
             )
         except Exception as error:
             item = dict(

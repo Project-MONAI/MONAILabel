@@ -11,10 +11,38 @@
 
 """Slicer-native spatial hints. Loaded in Slicer's Python; no server or model dependencies."""
 
+import geometry
 import numpy as np
 import qt
 import slicer
+import stroke_hints
 import vtk
+
+# Interaction mode -> (hint kind, whether it marks tissue to include).
+TOOLS = {
+    "positive": ("point", True),
+    "negative": ("point", False),
+    "box": ("box", True),
+    "positive_scribble": ("scribble", True),
+    "negative_scribble": ("scribble", False),
+    "lasso": ("lasso", True),
+}
+
+
+def input_key(mode):
+    """The model input that an interaction mode needs."""
+    return mode + "_point" if mode in ("positive", "negative") else mode
+
+
+def tool(key):
+    """The hint kind and polarity that a model input stands for."""
+    return next(found for mode, found in TOOLS.items() if input_key(mode) == key)
+
+
+def mode_of(kind, positive=True):
+    # A box and a lasso always mark tissue to include.
+    include = bool(positive) or kind in ("box", "lasso")
+    return next(mode for mode, found in TOOLS.items() if found == (kind, include))
 
 
 def observe_selection(node):
@@ -46,17 +74,21 @@ def inventory(dock):
         raise ValueError("Harden the volume transform before editing spatial hints.")
     selected = dock.selected_hint()
     nodes = [n for n in dock.region_nodes if n.GetScene() == slicer.mrmlScene]
-    if selected and selected not in nodes:
+    # Slicer selects a new markup at once. A stroke is a hint when the drag has ended.
+    if selected and selected not in nodes and selected != stroke_hints.unfinished(dock):
         nodes.append(selected)
     matrix = dock.source_matrix(inverse=True)
-    objects, handles = [], {}
+    objects, handles, strokes = [], {}, []
     for node in nodes:
         if node.GetAttribute("MONAILabel.AssetID") not in (None, dock.asset["id"]):
             continue
         if node.GetAttribute("MONAILabel.ProjectID") not in (None, dock.project_id):
             continue
+        stroke = stroke_hints.kind(node)
         if not (
-            node.IsA("vtkMRMLMarkupsFiducialNode") or node.IsA("vtkMRMLMarkupsClosedCurveNode")
+            stroke
+            or node.IsA("vtkMRMLMarkupsFiducialNode")
+            or node.IsA("vtkMRMLMarkupsClosedCurveNode")
         ):
             continue
         if node.GetParentTransformNode():
@@ -86,6 +118,21 @@ def inventory(dock):
                     )
                 )
                 handles[identifier] = (node, i)
+        elif stroke:
+            # A lasso that lost vertices no longer outlines anything to send.
+            if len(points) >= (3 if stroke == "lasso" else 1):
+                strokes.append(len(objects))
+                objects.append(
+                    dict(
+                        id=base,
+                        target=target,
+                        kind=stroke,
+                        coordinates=[p for _, p in points],
+                        positive=stroke_hints.positive(node),
+                        selected=node == selected,
+                    )
+                )
+                handles[base] = (node, None)
         elif points:
             coords = np.asarray([p for _, p in points])
             objects.append(
@@ -99,7 +146,12 @@ def inventory(dock):
                 )
             )
             handles[base] = (node, None)
-    return sorted(objects, key=lambda item: item["id"]), handles
+    # Vertices added by hand count too: one request carries a bounded number of them.
+    fitted = geometry.fit_strokes([objects[index]["coordinates"] for index in strokes])
+    for index, coordinates in zip(strokes, fitted, strict=True):
+        objects[index]["coordinates"] = coordinates
+    # In the order they were drawn: the model takes each stroke as one more interaction.
+    return objects, handles
 
 
 def same_slice(a, b):
@@ -197,6 +249,7 @@ def cancel_placement(dock):
     dock.interaction_mode = "navigate"
     for button in getattr(dock, "hint_buttons", {}).values():
         button.setChecked(False)
+    stroke_hints.stop(dock)
     pending = getattr(dock, "hint_placement", None)
     if pending is None:
         return
@@ -211,7 +264,10 @@ def cancel_placement(dock):
 
 
 def place(dock, kind, positive=True):
-    """Native point placement persists across slices; two corners create a slice box."""
+    """Native point placement persists across slices; two corners create a slice box.
+
+    A scribble or a lasso is drawn by dragging, and its tool also stays until it is put down.
+    """
     if dock.asset is None or dock.volume is None:
         raise ValueError("Open an image before adding a spatial prompt.")
     if dock.future or dock.job_id or dock.loading:
@@ -224,17 +280,21 @@ def place(dock, kind, positive=True):
     cancel_placement(dock)
     dock.configure_interaction()
     specification = getattr(dock, "hint_specification", None)
-    input_kind = "box" if kind == "box" else "positive_point" if positive else "negative_point"
+    mode = mode_of(kind, positive)
+    input_kind = input_key(mode)
     if not specification or input_kind not in specification["inputs"]:
         raise ValueError("The selected model does not accept this input.")
     target = getattr(dock, "interaction_target", "")
     if not target:
         raise ValueError("Choose or type a target label before placing hints.")
-    dock.interaction_mode = "box" if kind == "box" else "positive" if positive else "negative"
+    dock.interaction_mode = mode
     show_target(dock, target)
     dock.hint_panel.show()
     for key, button in dock.hint_buttons.items():
         button.setChecked(key == input_kind)
+    if kind in ("scribble", "lasso"):
+        stroke_hints.start(dock, kind, positive, target, lambda: cancel_placement(dock))
+        return
     asset_id = dock.asset["id"]
     name = "Box corners" if kind == "box" else "Positive points" if positive else "Negative points"
     node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)

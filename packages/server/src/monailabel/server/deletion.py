@@ -35,6 +35,39 @@ from monailabel.server.storage import Artifacts, Session, Store, referenced_asse
 
 logger = logging.getLogger(__name__)
 ARTIFACT_KEY = re.compile(r"[0-9a-f]{64}\.(npy|json|bin)")
+# Learning history outlives the deletion of files it did not use.
+HISTORY = frozenset(
+    {"Snapshot", "EvaluationSetVersion", "ModelRecord", "Evaluation", "TrainingReport"}
+)
+STATUS_TEXT = ("progress_message", "error")
+# Names tempfile gives interrupted artifact writes and export builds.
+TEMPORARY = re.compile(r"(tmp|export-)[a-z0-9_]{8}")
+
+
+def strip(value: Any, gone: set[str], assets: set[str]) -> Any:
+    """Copy a retained record without removed identifiers or entries about removed files."""
+    if isinstance(value, dict):
+        return {k: strip(v, gone, assets) for k, v in value.items() if k not in gone}
+    if isinstance(value, list):
+        return [
+            strip(v, gone, assets)
+            for v in value
+            if not (isinstance(v, str) and v in gone)
+            and not (
+                isinstance(v, dict)
+                and isinstance(v.get("asset_id"), str)
+                and v["asset_id"] in assets
+            )
+        ]
+    return value
+
+
+def mentions(value: object, names: re.Pattern[str]) -> bool:
+    if isinstance(value, str):
+        return bool(names.search(value))
+    if isinstance(value, dict):
+        return any(mentions(item, names) for item in value.values())
+    return isinstance(value, list) and any(mentions(item, names) for item in value)
 
 
 class Deletion:
@@ -74,12 +107,6 @@ class Deletion:
         if any(model.preset for model in models):
             raise DomainError("Preloaded base models cannot be deleted.")
         ids = {model.id for model in models}
-        project = session.get(Project, project_id)
-        if project.annotation_model_id in ids or ids.intersection(project.defaults.values()):
-            raise DomainError(
-                "A trained version is an annotation default. Choose another default before "
-                "deleting this model."
-            )
         if any(
             other.id != learner.id and not other.archived and other.initial_model_id in ids
             for other in session.list(Learner, project_id)
@@ -88,10 +115,35 @@ class Deletion:
                 "Another training setup uses a version of this model as its starting model. "
                 "Delete that setup first."
             )
+        Deletion.forget_defaults(session, project_id, ids)
         for record in records:
             session.update(
                 record.model_copy(update={"archived": True, "version": record.version + 1})
             )
+
+    @staticmethod
+    def forget_defaults(session: Session, project_id: str, ids: set[str]) -> None:
+        """Clear the project's default wherever it names one of these models.
+
+        A model that is a default can be deleted: no page chooses a default any more, so
+        nothing could take its place first. What pointed at it then points at nothing,
+        and a request without a model is asked to choose one.
+        """
+        project = session.get(Project, project_id)
+        defaults = {label: model for label, model in project.defaults.items() if model not in ids}
+        if project.annotation_model_id not in ids and defaults == project.defaults:
+            return
+        session.update(
+            project.model_copy(
+                update={
+                    "annotation_model_id": None
+                    if project.annotation_model_id in ids
+                    else project.annotation_model_id,
+                    "defaults": defaults,
+                    "version": project.version + 1,
+                }
+            )
+        )
 
     @staticmethod
     def rows(session: Session, project_id: str) -> list[tuple[str, str, dict[str, Any]]]:
@@ -131,6 +183,12 @@ class Deletion:
                 "INSERT INTO deleted_resources(kind,id) VALUES('Project',?)", (project_id,)
             )
             self.remove(session, self.rows(session, project_id))
+            # The count of images sent to hosted models is kept outside the project's rows,
+            # so that deleting samples and jobs leaves it alone. It goes with the project.
+            session.connection.execute(
+                "DELETE FROM records WHERE kind='HostedUse' AND json_extract(data,'$.project')=?",
+                (project_id,),
+            )
             session.connection.execute(
                 "DELETE FROM records WHERE kind='Project' AND id=?", (project_id,)
             )
@@ -182,11 +240,47 @@ class Deletion:
                 )
             self.detach_unused_evaluation(session, project_id, assets, identifiers)
             all_rows = self.rows(session, project_id)
+            # A run over several files stays, without the removed ones. One that is about
+            # a removed file, or stored files built from it (an export), goes with it.
+            names = re.compile(
+                r"(?<![\w.-])(?:"
+                + (
+                    "|".join(
+                        sorted((re.escape(a.name) for a in assets if a.name), key=len, reverse=True)
+                    )
+                    or "(?!)"
+                )
+                + r")(?!\w)"
+            )
+            shared: set[str] = set()
+            for kind, identifier, data in all_rows:
+                if kind == "Job" and referenced_assets(data) & identifiers:
+                    stripped = strip(data, identifiers, identifiers)
+                    others = referenced_assets(stripped)
+                    if (
+                        others
+                        and not others & identifiers
+                        and not ARTIFACT_KEY.search(json.dumps(data))
+                        # Keep a run only when nothing left in it names a removed file;
+                        # its status text is cleared below.
+                        and not mentions(
+                            {k: v for k, v in stripped.items() if k not in STATUS_TEXT}, names
+                        )
+                    ):
+                        shared.add(identifier)
             rows = [
                 row
                 for row in all_rows
                 if (row[0] in {"Asset", "VideoAsset"} and row[1] in identifiers)
-                or referenced_assets(row[2]) & identifiers
+                or (
+                    row[0] not in HISTORY
+                    and row[1] not in shared
+                    and (
+                        row[2].get("asset_id") in identifiers
+                        if row[0] == "Conversation"
+                        else referenced_assets(row[2]) & identifiers
+                    )
+                )
             ]
             # Receipts, decisions and logs may refer only to another removed record.
             relation_keys = {
@@ -220,7 +314,11 @@ class Deletion:
                 additional = [
                     row
                     for row in all_rows
-                    if row[1] not in removed_ids and refers(row[2], removed_ids)
+                    if row[1] not in removed_ids
+                    and row[0] not in HISTORY
+                    and row[0] != "Conversation"
+                    and row[1] not in shared
+                    and refers(row[2], removed_ids)
                 ]
                 if not additional:
                     break
@@ -230,7 +328,51 @@ class Deletion:
                 [(identifier,) for identifier in identifiers],
             )
             self.remove(session, rows)
-            prune_labels(session, project, rows, self.rows(session, project_id), self.artifacts)
+            # Retained runs and chats lose what was keyed to, or named, a removed file.
+            gone = identifiers | removed_ids
+            for kind, identifier, data in all_rows:
+                updated: dict[str, Any] | None = None
+                if identifier in shared:
+                    updated = strip(data, gone, identifiers)
+                    for key in STATUS_TEXT:
+                        if mentions(updated.get(key), names):
+                            updated[key] = "" if key == "progress_message" else None
+                elif kind == "JobLog" and data.get("job_id") in shared:
+                    if mentions(data.get("message"), names):
+                        self.remove(session, [(kind, identifier, data)])
+                elif kind == "Conversation" and identifier not in removed_ids:
+                    turns = data.get("turns") or []
+                    kept = [
+                        turn
+                        for turn in turns
+                        if not (referenced_assets(turn) & identifiers or refers(turn, removed_ids))
+                    ]
+                    if len(kept) != len(turns):
+                        kept = [turn for turn in kept if not mentions(turn, names)]
+                        updated = data | {"turns": kept}
+                        for turn in turns:
+                            if turn not in kept:
+                                # Its receipt would replay the removed reply on a retry.
+                                session.connection.execute(
+                                    "DELETE FROM records WHERE kind='ToolExecution' "
+                                    "AND json_extract(data, '$.conversation_id')=? "
+                                    "AND json_extract(data, '$.request_hash')=?",
+                                    (identifier, turn.get("request_hash")),
+                                )
+                if updated is not None and updated != data:
+                    session.connection.execute(
+                        "UPDATE records SET data=? WHERE kind=? AND id=?",
+                        (json.dumps(updated), kind, identifier),
+                    )
+            # A retained run is a record, not a reason to keep a structure that only the
+            # removed files used, so structures are pruned as if it had gone with them.
+            prune_labels(
+                session,
+                project,
+                rows + [row for row in all_rows if row[1] in shared],
+                [row for row in self.rows(session, project_id) if row[1] not in shared],
+                self.artifacts,
+            )
         return DeletionResult(project_id=project_id, asset_ids=sorted(identifiers))
 
     @staticmethod
@@ -290,9 +432,24 @@ def cleanup_storage(store: Store, artifacts: Artifacts) -> None:
     that in-flight upload or a shared checkpoint. Follow JSON manifests before deleting any
     bytes, and conservatively retain everything if a reference cannot be inspected.
     """
+    # A stopped server leaves partial writes and export builds; nothing else has these names.
+    for path in (*artifacts.root.glob("*"), *artifacts.root.glob("[0-9a-f][0-9a-f]/*")):
+        if not TEMPORARY.fullmatch(path.name) or path.is_symlink():
+            continue
+        try:
+            if path.name.startswith("tmp"):
+                if path.is_file():
+                    path.unlink()
+            elif (
+                path.parent == artifacts.root
+                and path.is_dir()
+                and {item.name for item in path.iterdir()} <= {"dataset.zip"}
+            ):
+                (path / "dataset.zip").unlink(missing_ok=True)
+                path.rmdir()
+        except OSError:
+            logger.warning("Deferred removal of an interrupted write until the next restart.")
     with store.transaction() as session:
-        if not session.connection.execute("SELECT 1 FROM deleted_resources LIMIT 1").fetchone():
-            return
         records = [json.loads(r[0]) for r in session.connection.execute("SELECT data FROM records")]
     reachable: set[str] = set()
     pending: list[str] = []
@@ -325,4 +482,4 @@ def cleanup_storage(store: Store, artifacts: Artifacts) -> None:
             except OSError:
                 logger.warning("Deferred removal of an unused artifact until the next restart.")
     if removed:
-        logger.info("Reclaimed %s unused artifacts after workspace deletion.", removed)
+        logger.info("Reclaimed %s unused artifacts.", removed)

@@ -96,7 +96,7 @@ def test_conversation_cannot_cross_user_or_sample(http, client, seeded):
 def test_unknown_multiple_or_invalid_tools_never_create_jobs(http, client, seeded):
     setup, assets = seeded
     planner = http.app.state.services.assistants.provider
-    body = dict(message="Proceed", context={"asset_id": assets[0]["id"]})
+    body = dict(message="Annotate this volume", context={"asset_id": assets[0]["id"]})
     path = f"/api/projects/{setup['project_id']}/assistant"
     planner.queue = [tool("execute_python", code="print('hello')")]
     assert http.post(path, json=body).status_code == 422
@@ -111,7 +111,7 @@ def test_unknown_multiple_or_invalid_tools_never_create_jobs(http, client, seede
     ]
     assert http.post(path, json=body).status_code == 502
     planner.queue = [
-        tool("annotate", targets=["Structure A"], scope="full", invented=1) for _ in range(4)
+        tool("annotate", targets=["Region A"], scope="full", invented=1) for _ in range(4)
     ]
     assert http.post(path, json=body).status_code == 422
     assert client.get(f"/api/projects/{setup['project_id']}/jobs") == []
@@ -129,7 +129,10 @@ def test_coordinator_cannot_invent_geometry_or_skip_revision_check(http, client,
     planner.queue = [tool("annotate", scope="full")]
     response = http.post(
         path,
-        json={"message": "Proceed", "context": {"asset_id": assets[0]["id"], "base_revision": 8}},
+        json={
+            "message": "Annotate this volume",
+            "context": {"asset_id": assets[0]["id"], "base_revision": 8},
+        },
     )
     assert response.status_code == 409
     assert client.get(f"/api/projects/{setup['project_id']}/jobs") == []
@@ -252,7 +255,12 @@ def test_hosted_provider_tool_round_trip_and_key_reference(provider, monkeypatch
     ]
     reply = chat.complete(messages, tools, require_tool=True)
     assert reply.tool_calls[0].arguments == {"collection": "models"}
-    assert seen[0]["tool_choice"] == ({"type": "any"} if provider == "anthropic" else "required")
+    # Current Claude models reject forced tool choice; the adapter checks for the call instead.
+    assert seen[0]["tool_choice"] == (
+        {"type": "auto", "disable_parallel_tool_use": True}
+        if provider == "anthropic"
+        else "required"
+    )
     chat.complete(
         messages + [reply, ChatMessage(role="tool", tool_call_id="call1", content='{"models":[]}')],
         tools,

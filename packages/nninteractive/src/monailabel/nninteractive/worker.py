@@ -19,12 +19,14 @@
 import json
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from nnInteractive.inference.inference_session import nnInteractiveInferenceSession
+from scipy import ndimage  # type: ignore[import-untyped]
 
 
 def refine(root: Path, session: nnInteractiveInferenceSession, result: np.ndarray) -> None:
@@ -50,11 +52,18 @@ def refine(root: Path, session: nnInteractiveInferenceSession, result: np.ndarra
                 (1, session.add_scribble_interaction),
                 (3, session.add_lasso_interaction),
             ]:
-                pixels = hints == (code if positive else code + 1)
-                if pixels.any():
-                    actions.append((method, pixels, positive))
-        for index, (method, value, positive) in enumerate(actions):
-            method(value, include_interaction=positive, run_prediction=index == len(actions) - 1)
+                # The hints do not say where one mark ends, so marks that do not touch are
+                # taken apart: marks on separate objects sent as one came out partial.
+                marks, count = ndimage.label(
+                    hints == (code if positive else code + 1), structure=np.ones((3, 3, 3))
+                )
+                for number in range(1, count + 1):
+                    actions.append((method, partial(np.equal, marks, number), positive))
+        # The model predicts around its latest interaction only, so each one gets its own
+        # prediction: an object marked by an earlier one was otherwise left out.
+        for method, value, positive in actions:
+            # A mark becomes a volume of its own only while it is replayed.
+            method(value() if callable(value) else value, include_interaction=positive)
         np.save(root / "partial.npy", result, allow_pickle=False)
         (root / "partial.npy").replace(root / "mask.npy")
 
@@ -79,18 +88,42 @@ def run(root: Path) -> None:
         refine(root, session, result)
         return
     spatial = request["spatial"]
-    interactions = ([spatial["box"]] if spatial["box"] else []) + sorted(
-        spatial["points"], key=lambda point: not point["positive"]
-    )
-    for index, item in enumerate(interactions):
-        if isinstance(item, list):
-            bounds = [[round(a), round(b) + 1] for a, b in zip(*item, strict=True)]
-            session.add_bbox_interaction(bounds, include_interaction=True)
-        else:
-            session.add_point_interaction(
-                tuple(round(v) for v in item["coordinates"]),
-                include_interaction=item["positive"],
-            )
+    strokes = request.get("strokes", [])
+    drawn = np.load(root / "strokes.npz", allow_pickle=False) if strokes else {}
+
+    def stroke_pixels(number: int) -> np.ndarray:
+        pixels = np.zeros(result.shape, dtype=bool)
+        slices = np.moveaxis(pixels, strokes[number]["axis"], 0)
+        slices[strokes[number]["index"]] = drawn[f"arr_{number}"]
+        return pixels
+
+    interactions: list[tuple[Any, Any, bool]] = []
+    if spatial["box"]:
+        bounds = [[round(a), round(b) + 1] for a, b in zip(*spatial["box"], strict=True)]
+        interactions.append((session.add_bbox_interaction, bounds, True))
+    # Everything to include before any exclusion. Each stroke is its own interaction, as in
+    # the model's reference clients: strokes on separate objects sent as one came out partial.
+    # Points come before strokes: an object marked by a point that was replayed after a
+    # stroke on another object came out partial or missing.
+    for positive in (True, False):
+        for point in spatial["points"]:
+            if point["positive"] == positive:
+                location = tuple(round(v) for v in point["coordinates"])
+                interactions.append((session.add_point_interaction, location, positive))
+        for number, stroke in enumerate(strokes):
+            if stroke["positive"] == positive:
+                method = (
+                    session.add_lasso_interaction
+                    if stroke["lasso"]
+                    else session.add_scribble_interaction
+                )
+                interactions.append((method, number, positive))
+    for index, (method, value, positive) in enumerate(interactions):
+        # A stroke becomes a volume only while it is replayed.
+        method(
+            stroke_pixels(value) if isinstance(value, int) else value,
+            include_interaction=positive,
+        )
         temporary = root / "progress.part"
         temporary.write_text(str((index + 1) / len(interactions)))
         temporary.replace(root / "progress")

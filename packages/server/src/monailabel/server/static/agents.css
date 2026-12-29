@@ -1,0 +1,1629 @@
+/*
+Copyright (c) MONAI Consortium
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+/* The Agents page and the rows that show a run on other pages. The layouts follow the
+   width of the workspace's content, which the assistant panel narrows: wide above
+   1000px, two lines and two columns down to 620px, and one column below that. */
+
+.agents-page {
+  --amber: #845100;
+  --amber-bg: #fff3d9;
+  --red: #a42d44;
+  --red-bg: #fdebef;
+  --done: #066456;
+  --done-bg: #def5ef;
+  min-width: 0;
+}
+.agents-sub {
+  margin: -12px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.agents-section {
+  margin-top: 26px;
+}
+.agents-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 0 0 10px;
+}
+.agents-heading h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.agents-heading p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* One state, one word, one colour. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.45;
+  white-space: nowrap;
+  background: #edf1f6;
+  color: #4b5f75;
+}
+.pill::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.pill.work {
+  background: var(--mint);
+  color: var(--deep);
+}
+.pill.wait {
+  background: #fff3d9;
+  color: #845100;
+}
+.pill.stop {
+  background: #fdebef;
+  color: #a42d44;
+}
+.pill.done {
+  background: #def5ef;
+  color: #066456;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid #bfe6dd;
+  border-radius: 6px;
+  padding: 1px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--deep);
+  background: #f1fbf8;
+  white-space: nowrap;
+  vertical-align: 2px;
+}
+.label-dot {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+/* A bar of parts. Its widths are attributes of the drawing. */
+.meter {
+  display: block;
+  width: 100%;
+  height: 6px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #e6ecf2;
+}
+.meter.tall {
+  height: 12px;
+  border-radius: 6px;
+}
+.meter rect {
+  stroke: #fff;
+  stroke-width: 2px;
+}
+.meter .t,
+.legend .t {
+  fill: #099786;
+  background: #099786;
+}
+.meter .a,
+.legend .a {
+  fill: #e5a235;
+  background: #e5a235;
+}
+.meter .b,
+.legend .b {
+  fill: #5b8fd6;
+  background: #5b8fd6;
+}
+.meter .g,
+.legend .g {
+  fill: #cdd7e1;
+  background: #cdd7e1;
+}
+
+/* The runs, one row each. */
+.run-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.run-row {
+  display: grid;
+  grid-template-columns:
+    minmax(210px, 1.15fr) minmax(250px, 1.5fr) minmax(190px, 1fr)
+    minmax(124px, auto);
+  grid-template-areas: "name progress stat act";
+  gap: 10px 22px;
+  align-items: center;
+  padding: 15px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.run-row:last-child {
+  border-bottom: 0;
+}
+.run-name {
+  grid-area: name;
+  min-width: 0;
+}
+.run-progress {
+  grid-area: progress;
+  min-width: 0;
+}
+.run-stat {
+  grid-area: stat;
+  min-width: 0;
+}
+.run-act {
+  grid-area: act;
+  display: flex;
+  justify-content: flex-end;
+}
+.run-act button {
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
+}
+.run-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 700;
+}
+.run-title .link-button {
+  font: inherit;
+  color: inherit;
+}
+.run-title .link-button:hover:enabled {
+  color: var(--green);
+}
+.run-icon {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #eef3f8;
+  color: #3d5268;
+  flex: none;
+}
+.run-icon svg {
+  width: 14px;
+  height: 14px;
+}
+.run-meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.run-meta .link-button {
+  font-size: inherit;
+}
+/* The steps of a label's round. The row of another agent's job keeps the place empty,
+   so that the bars of all rows stand in one line. */
+.run-pipe {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 14px;
+  margin-bottom: 9px;
+}
+.mini {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.mini i {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid #c5d1dd;
+  background: #fff;
+  flex: none;
+}
+.mini i.d {
+  background: var(--green);
+  border-color: var(--green);
+}
+.mini i.n {
+  border-color: #e39a12;
+  background: #fff3d9;
+  box-shadow: 0 0 0 3px #fff3d9;
+}
+.mini i.w {
+  border-color: var(--green);
+  background: var(--mint);
+  box-shadow: 0 0 0 3px var(--mint);
+}
+.mini i.x {
+  border-color: #c6475d;
+  background: #fdebef;
+  box-shadow: 0 0 0 3px #fdebef;
+}
+.mini i.s {
+  border-style: dashed;
+}
+.mini i.h {
+  border-color: var(--navy);
+  background: var(--navy);
+  box-shadow: 0 0 0 3px #dbe4ee;
+}
+.mini u {
+  width: 14px;
+  height: 2px;
+  background: var(--line);
+  flex: none;
+}
+.mini u.d {
+  background: #7fcfc2;
+}
+.mini-name {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.run-bar .meter {
+  flex: 1;
+  min-width: 40px;
+}
+.run-bar span {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.run-stat p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+
+/* The same row where it is one of a short list, as on Overview: the name with the
+   button beside it, how it stands under them, then the steps and the bar in a line. */
+.run-rows.compact {
+  margin: 0 0 4px;
+  border-bottom: 1px solid var(--line);
+}
+.run-row.compact {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "name act"
+    "stat stat"
+    "progress progress";
+  gap: 7px 14px;
+  padding: 12px 0;
+}
+.run-row.compact .run-stat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.run-row.compact .run-stat p {
+  margin: 0;
+}
+.run-row.compact .run-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+.run-row.compact .run-pipe {
+  flex: 0 1 auto;
+  margin: 0;
+}
+.run-row.compact .run-pipe:empty {
+  display: none;
+}
+.run-row.compact .run-bar {
+  flex: 1 1 160px;
+}
+.run-row.compact .run-act button {
+  width: auto;
+}
+
+/* The agents: the autopilot across the top, then one column for each stage. */
+.agent-symbol {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: #eef3f8;
+  color: #3d5268;
+  flex: none;
+}
+.agent-symbol svg {
+  width: 18px;
+  height: 18px;
+}
+.autopilot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border: 1px solid #bfe6dd;
+  border-radius: var(--radius);
+  background: linear-gradient(90deg, #f1fbf8, #fff 70%);
+  padding: 14px 18px;
+  margin-bottom: 12px;
+}
+.autopilot .agent-symbol {
+  background: var(--mint);
+  color: var(--deep);
+}
+.autopilot-text {
+  flex: 1;
+  min-width: 0;
+}
+.autopilot h3 {
+  margin: 0;
+  font-size: 14.5px;
+}
+.autopilot h3 .link-button,
+.agent-card h4 .link-button {
+  font: inherit;
+  color: inherit;
+}
+.autopilot h3 .link-button:hover:enabled,
+.agent-card h4 .link-button:hover:enabled {
+  color: var(--green);
+}
+.autopilot p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.autopilot-act {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+/* A stage is a heading over its cards, at most two. The cards of every stage lie in the
+   rows of this one grid, and those rows share the height that is left, so each card is
+   as tall as the tallest, beside it and under it. */
+.stage-cols {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: auto 1fr 1fr;
+  gap: 10px 12px;
+}
+.stage-col,
+.stage-col ul {
+  display: grid;
+  grid-template-rows: subgrid;
+}
+.stage-col {
+  grid-row: span 3;
+}
+.stage-col ul {
+  grid-row: span 2;
+}
+/* The last stage ends with its last card, so that no empty row follows the cards. */
+.stage-col:last-child:has(li:only-child) {
+  grid-row: span 2;
+}
+.stage-col:last-child:has(li:only-child) ul {
+  grid-row: span 1;
+}
+.stage-col h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 2px 0;
+  font-size: 11px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #6c8198;
+}
+.stage-col h3 b {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #e3eaf2;
+  color: #3d5268;
+  font-size: 10.5px;
+  letter-spacing: 0;
+}
+.stage-col h3::after {
+  content: "";
+  order: 1;
+  flex: 1;
+  height: 2px;
+  background: var(--line);
+}
+.stage-col h3 span {
+  order: 2;
+  color: #9db0c3;
+  font-size: 13px;
+  line-height: 1;
+}
+.stage-col ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.agent-card {
+  display: grid;
+  /* What the card would work on, or what it needs, stands at its foot. */
+  grid-template-rows: auto 1fr auto;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: var(--shadow);
+}
+.agent-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.agent-card h4 {
+  margin: 0;
+  font-size: 14px;
+}
+.agent-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.agent-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  /* As tall as a button, so that a card with one is no taller than a card without. */
+  min-height: 36px;
+}
+.agent-ready {
+  color: var(--deep);
+  font-size: 12px;
+  font-weight: 650;
+}
+.agent-needs {
+  color: #7a5a12;
+  font-size: 12px;
+  font-weight: 600;
+}
+.finished-runs :is(td, th) {
+  overflow-wrap: break-word;
+  vertical-align: top;
+}
+.finished-runs th:nth-child(2),
+.finished-runs td:nth-child(2),
+.finished-runs td:nth-child(4),
+.finished-runs td:last-child {
+  white-space: nowrap;
+}
+.finished-runs td:nth-child(4) small {
+  white-space: normal;
+}
+.finished-runs td:last-child {
+  text-align: right;
+}
+/* What it ran on, and who started it, as a second line. */
+.finished-runs td small {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.finished-runs td small .link-button {
+  font-size: inherit;
+}
+.finished-runs .run-title {
+  font-size: inherit;
+}
+
+/* The line of the page's title: a run's colour before it, how it stands after it. */
+#page-title.with-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+#page-title.with-state .label-dot {
+  width: 18px;
+  height: 18px;
+}
+#page-title.with-state .pill,
+#page-title.with-state .chip {
+  letter-spacing: 0;
+}
+#page-title.with-state .chip {
+  vertical-align: 0;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+
+/* One run of New label. */
+.run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin: -12px 0 14px;
+}
+.run-head .toolbar {
+  flex: none;
+}
+/* Going on by itself is a switch, and looks like one. */
+.run-head .label-going-switch input {
+  appearance: none;
+  position: relative;
+  width: 32px;
+  height: 18px;
+  margin: 0 6px 0 0;
+  border-radius: 10px;
+  background: #c5d1dd;
+  vertical-align: -4px;
+  cursor: pointer;
+}
+.run-head .label-going-switch input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.12s;
+}
+.run-head .label-going-switch input:checked {
+  background: var(--green);
+}
+.run-head .label-going-switch input:checked::after {
+  left: 16px;
+}
+.run-head .label-going-switch input:focus-visible {
+  outline: 2px solid var(--deep);
+  outline-offset: 2px;
+}
+.run-facts {
+  flex: 1 1 320px;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.run-head .label-going-switch {
+  margin: 0 4px 0 0;
+  font-weight: 650;
+  font-size: 13px;
+}
+.handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin: 0 0 14px;
+  padding: 13px 18px;
+  border: 1px solid #f1d38a;
+  border-radius: var(--radius);
+  background: #fffaec;
+}
+.handoff-mark {
+  display: grid;
+  place-items: center;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: 17px;
+  background: #fff3d9;
+  color: #845100;
+  font-weight: 800;
+  font-size: 13px;
+  flex: none;
+}
+.handoff-text {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.handoff-text strong {
+  display: block;
+  font-size: 14.5px;
+  color: #4a3600;
+}
+.handoff-text p {
+  margin: 0;
+  font-size: 13px;
+  color: #5a4a1e;
+}
+.handoff-text p .link-button {
+  font-size: inherit;
+}
+.handoff-text progress {
+  display: block;
+  max-width: 420px;
+  margin-top: 8px;
+}
+.handoff.work {
+  border-color: #bfe6dd;
+  background: #f4fbf9;
+}
+.handoff.work .handoff-mark {
+  background: var(--mint);
+  color: var(--deep);
+}
+.handoff.work strong,
+.handoff.done strong {
+  color: var(--deep);
+}
+.handoff.work p,
+.handoff.done p {
+  color: #3d5268;
+}
+.handoff.stop {
+  border-color: #f0bcc6;
+  background: #fff6f7;
+}
+.handoff.stop .handoff-mark {
+  background: #fdebef;
+  color: #a42d44;
+}
+.handoff.stop strong {
+  color: #7d1f33;
+}
+.handoff.stop p {
+  color: #6b3340;
+}
+.handoff.done {
+  border-color: #b9e4d8;
+  background: #f3fbf8;
+}
+.handoff.done .handoff-mark {
+  background: #def5ef;
+  color: #066456;
+}
+
+/* The round under way: six steps under their four stages, and the loop. */
+.pipe-card {
+  padding: 16px 20px 18px;
+}
+.pipe {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  row-gap: 6px;
+}
+.pipe-stage {
+  margin: 0 5px;
+  padding: 0 0 4px 2px;
+  border-bottom: 2px solid var(--line);
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #6c8198;
+}
+.pipe-stage.data {
+  grid-column: 1 / 2;
+}
+.pipe-stage.annotation {
+  grid-column: 2 / 3;
+}
+.pipe-stage.quality {
+  grid-column: 3 / 5;
+}
+.pipe-stage.learning {
+  grid-column: 5 / 7;
+}
+.pipe-steps {
+  display: contents;
+  list-style: none;
+}
+.pipe-step {
+  position: relative;
+  min-width: 0;
+  padding: 12px 5px 0;
+  text-align: center;
+}
+.pipe-step::before {
+  content: "";
+  position: absolute;
+  top: 25px;
+  left: -50%;
+  width: 100%;
+  height: 2px;
+  background: var(--line);
+}
+.pipe-step:first-child::before {
+  display: none;
+}
+.pipe-step.reached::before {
+  background: #7fcfc2;
+}
+.pipe-node {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 auto 7px;
+  border: 2px solid #c5d1dd;
+  border-radius: 50%;
+  background: #fff;
+  color: #6c8198;
+  font-size: 13px;
+  font-weight: 800;
+}
+.pipe-node svg,
+.handoff-mark svg,
+.need i svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.need i svg {
+  width: 11px;
+  height: 11px;
+}
+.pipe-step.done .pipe-node {
+  border-color: var(--green);
+  background: var(--green);
+  color: #fff;
+}
+.pipe-step.now .pipe-node {
+  border-color: #e39a12;
+  background: #fff3d9;
+  color: #845100;
+  box-shadow: 0 0 0 5px #fff3d9;
+}
+.pipe-step.now.work .pipe-node {
+  border-color: var(--green);
+  background: var(--mint);
+  color: var(--deep);
+  box-shadow: 0 0 0 5px var(--mint);
+}
+.pipe-step.now.stop .pipe-node {
+  border-color: #c6475d;
+  background: #fdebef;
+  color: #a42d44;
+  box-shadow: 0 0 0 5px #fdebef;
+}
+.pipe-step.skip .pipe-node {
+  border-style: dashed;
+  background: #f7f9fc;
+}
+.pipe-step b {
+  display: block;
+  font-size: 13px;
+  line-height: 1.3;
+}
+.pipe-step.now b {
+  color: #845100;
+}
+.pipe-step.now.work b {
+  color: var(--deep);
+}
+.pipe-step.now.stop b {
+  color: #a42d44;
+}
+.pipe-step b .link-button {
+  font: inherit;
+  color: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.pipe-step b .link-button:hover:enabled {
+  color: var(--green);
+}
+/* What a step counts: at most two lines, each one line long. A name that is longer
+   is cut, and its title holds the whole of it. */
+.pipe-step small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pipe-loop {
+  position: relative;
+  grid-column: 2 / 7;
+  height: 22px;
+  margin: 10px 6px 0;
+  border: 1.5px dashed #b9c7d6;
+  border-top: 0;
+  border-radius: 0 0 14px 14px;
+}
+.pipe-loop em {
+  position: absolute;
+  left: 50%;
+  top: 9px;
+  transform: translateX(-50%);
+  max-width: 96%;
+  padding: 0 10px;
+  background: #fff;
+  color: #3d5268;
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+.pipe-loop::before {
+  content: "▲";
+  position: absolute;
+  left: -6px;
+  top: -10px;
+  color: #9db0c3;
+  font-size: 10px;
+}
+
+/* The cards of a run: three and two in a row where the page is wide, two in a row at
+   the width the assistant leaves, and one under another where it is narrow. */
+.run-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.25fr) minmax(0, 0.95fr);
+  grid-template-areas:
+    "cases model rules"
+    "happened happened made";
+  gap: 14px;
+  margin: 14px 0 0;
+  align-items: start;
+}
+.run-cards.few {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-areas:
+    "cases made"
+    "model model";
+}
+.run-cases {
+  grid-area: cases;
+}
+.run-model {
+  grid-area: model;
+}
+.run-rules {
+  grid-area: rules;
+}
+.run-happened {
+  grid-area: happened;
+}
+.run-made {
+  grid-area: made;
+}
+.run-card.run-log {
+  margin-top: 14px;
+}
+.run-card {
+  margin: 0;
+  padding: 18px 20px;
+}
+.run-card h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+.run-card h3 .link-button {
+  font-size: 12.5px;
+}
+.run-card .made-title {
+  margin-top: 16px;
+}
+.card-note {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+}
+.legend {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 14px;
+  margin: 11px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+}
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #3d5268;
+}
+.legend i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: none;
+}
+.legend b {
+  margin-left: auto;
+  color: var(--ink);
+}
+.kv {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  font-size: 13px;
+}
+.kv div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.kv dt {
+  color: #3d5268;
+}
+.kv dd {
+  margin: 0;
+  font-weight: 650;
+  text-align: right;
+}
+.kv dd .link-button {
+  font-size: inherit;
+}
+.need {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+.need li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.need i {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 800;
+  flex: none;
+}
+.need .clear i {
+  background: #def5ef;
+  color: #066456;
+}
+.need .waits i {
+  background: #fff3d9;
+  color: #845100;
+}
+.need .clear {
+  color: #3d5268;
+}
+.timeline {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.round-name {
+  margin: 14px 0 6px;
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #6c8198;
+}
+.round-name:first-child {
+  margin-top: 0;
+}
+.event {
+  display: grid;
+  grid-template-columns: 104px 22px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 5px 0;
+  font-size: 13px;
+}
+.event time {
+  padding-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.event .who {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 800;
+}
+.event .who.agent {
+  background: var(--mint);
+  color: var(--deep);
+}
+.event .who.person {
+  background: #f0ebfe;
+  color: #5c46a1;
+}
+.event .who.wait {
+  background: #fff3d9;
+  color: #845100;
+}
+.event .who.stop {
+  background: #fde7e7;
+  color: #a32323;
+}
+.event small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+.run-log pre {
+  margin: 10px 0 0;
+  max-height: 220px;
+  overflow: auto;
+}
+
+/* The chart of scores. Lines and dots carry the series; the words stay in ink, at the
+   size of the page's small text whatever the width of the card. */
+.score-chart {
+  margin: 0;
+}
+.score-chart figcaption {
+  color: var(--muted);
+  font-size: 12px;
+}
+.score-chart > svg {
+  display: block;
+  margin-top: 2px;
+  overflow: visible;
+}
+.score-chart text {
+  paint-order: stroke;
+  stroke: #fff;
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.chart-grid {
+  stroke: #e9eef4;
+  stroke-width: 1;
+}
+/* The score a run asks for is a rule, not a series: a dashed line in grey. */
+.chart-need {
+  stroke: #6c8198;
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+}
+.chart-tick,
+.chart-need-label {
+  fill: var(--muted);
+  font-size: 11px;
+}
+.chart-need-label {
+  fill: #3d5268;
+  font-weight: 600;
+}
+.chart-value {
+  fill: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.chart-name {
+  fill: #3d5268;
+  font-size: 11.5px;
+}
+.chart-line {
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.chart-dot circle:first-child {
+  stroke: #fff;
+  stroke-width: 2;
+}
+.chart-hit {
+  fill: transparent;
+}
+.chart-dot:hover circle:first-child {
+  stroke: var(--ink);
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  color: #3d5268;
+  font-size: 12px;
+}
+.chart-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.chart-legend svg {
+  width: 9px;
+  height: 9px;
+  flex: none;
+}
+.chart-note {
+  margin: 6px 0 0;
+  color: #3d5268;
+  font-size: 12px;
+}
+
+/* One agent: its five answers, with its start and its place in a round beside them. */
+.kind-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: -12px 0 14px;
+}
+.kind-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.kind-side {
+  display: grid;
+  gap: 14px;
+}
+.answers {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  font-size: 13.5px;
+}
+.answers > div {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+}
+.answers dt {
+  color: #6c8198;
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.answers dd {
+  margin: 0;
+  line-height: 1.45;
+}
+.answers .link-button,
+.kind-uses .link-button {
+  font-size: inherit;
+}
+.kind-start h3 .agent-ready {
+  font-weight: 650;
+}
+.kind-start button.primary {
+  width: 100%;
+  justify-content: center;
+}
+.kind-live {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+.agent-unavailable {
+  margin: 0;
+  color: #7a5a12;
+  font-size: 13px;
+}
+.kind-round {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.kind-round small {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.kind .case-ranking {
+  margin: 0;
+}
+
+/* Two lines for a run, two columns of agents, and the cards of a run one under another. */
+/* The parts of a run's page: a row of tabs under the round, and the part that is
+   open. */
+.run-tabs {
+  flex-wrap: wrap;
+  margin: 16px 0 14px;
+}
+.run-tabs button {
+  white-space: nowrap;
+}
+.run-tabs b {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #e6edf4;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+.run-tabs + .run-cards,
+.run-tabs + .run-card.run-log {
+  margin-top: 0;
+}
+.run-tab {
+  display: grid;
+  gap: 14px;
+}
+.run-tab .agents-section {
+  margin-top: 8px;
+}
+/* A table of a part breaks between words, and says the second fact of a cell small. */
+.run-table :is(td, th) {
+  overflow-wrap: break-word;
+  vertical-align: top;
+}
+.run-table td small {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+/* The filters of the cases: each says how many it keeps. */
+.case-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.case-chips button {
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  color: #3d5268;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.case-chips button b {
+  margin-left: 7px;
+  color: var(--muted);
+  font-weight: 700;
+}
+.case-chips button[aria-pressed="true"] {
+  border-color: var(--green);
+  background: var(--green);
+  color: #fff;
+}
+.case-chips button[aria-pressed="true"] b {
+  color: #fff;
+}
+.case-chips button:disabled {
+  opacity: 0.55;
+}
+.case-table td:last-child {
+  text-align: right;
+  white-space: nowrap;
+}
+.case-table td:last-child .row-actions {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+/* Thirty rows of two buttons each: the buttons are small, and a row is one line. */
+.case-table td {
+  vertical-align: middle;
+}
+.case-table .row-actions button {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+/* The page of one job: what it is beside the latest lines of its log. */
+.job-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  align-items: start;
+  gap: 14px;
+}
+.job-run .handoff progress {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  margin-top: 6px;
+}
+.job-run .kv dd {
+  max-width: 68%;
+}
+.job-log pre {
+  margin: 0;
+}
+.run-settings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+.run-settings-head p {
+  margin: 0;
+}
+.run-settings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px;
+}
+.run-settings .kv dd {
+  max-width: 62%;
+}
+.event .who.hold {
+  background: #fff3d9;
+  color: #845100;
+}
+
+@container workspace (max-width: 1000px) {
+  .run-row {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(124px, auto);
+    grid-template-areas:
+      "name stat act"
+      "progress progress progress";
+  }
+  /* The steps and the bar share the second line. */
+  .run-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px 22px;
+  }
+  .run-pipe {
+    flex: 0 0 340px;
+    min-width: 0;
+    margin: 0;
+  }
+  .run-bar {
+    flex: 1;
+    min-width: 0;
+  }
+  .stage-cols {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  /* The arrow of a stage points at the next one only where that stands beside it. */
+  .stage-col:nth-child(2n) h3 span {
+    display: none;
+  }
+  .run-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "cases rules"
+      "model model"
+      "happened made";
+  }
+  .pipe-loop em {
+    white-space: normal;
+    line-height: 1.3;
+    top: 6px;
+    width: max-content;
+  }
+}
+@container workspace (max-width: 760px) {
+  .run-cards,
+  .run-cards.few {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "cases" "model" "rules" "happened" "made";
+  }
+  .kind-grid,
+  .run-settings,
+  .job-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .run-pipe {
+    flex-basis: 300px;
+  }
+  .autopilot {
+    flex-wrap: wrap;
+  }
+  .autopilot-act {
+    flex: 1 1 100%;
+    justify-content: space-between;
+    white-space: normal;
+  }
+  /* The steps of the round become a list from top to bottom. */
+  .pipe {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0;
+  }
+  .pipe-stage {
+    display: none;
+  }
+  .pipe-step {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    column-gap: 12px;
+    padding: 7px 0;
+    text-align: left;
+  }
+  .pipe-step::before {
+    top: -50%;
+    left: 13px;
+    width: 2px;
+    height: 100%;
+  }
+  .pipe-node {
+    grid-row: 1 / span 3;
+    margin: 0;
+  }
+  .pipe-step b,
+  .pipe-step small {
+    grid-column: 2;
+  }
+  .pipe-loop {
+    grid-column: 1;
+    height: auto;
+    margin: 8px 0 0;
+    border: 0;
+  }
+  .pipe-loop::before {
+    display: none;
+  }
+  .pipe-loop em {
+    position: static;
+    display: block;
+    transform: none;
+    max-width: none;
+    width: auto;
+    padding: 0;
+    text-align: left;
+  }
+}
+/* One column. */
+@container workspace (max-width: 620px) {
+  .run-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "name" "stat" "progress" "act";
+  }
+  .run-progress {
+    display: block;
+  }
+  .run-pipe {
+    margin-bottom: 9px;
+  }
+  .run-pipe:empty {
+    display: none;
+  }
+  .run-act {
+    justify-content: stretch;
+  }
+  .stage-cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .stage-col h3 span {
+    display: none;
+  }
+  /* A run of the table is a block of two lines: what ran and how it ended, then what
+     it made and when. */
+  .finished-runs thead {
+    display: none;
+  }
+  .finished-runs tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 12px;
+    padding: 11px 14px;
+    border-bottom: 1px solid #e5ebf2;
+  }
+  .finished-runs tr:last-child {
+    border-bottom: 0;
+  }
+  .finished-runs td {
+    padding: 0;
+    border: 0;
+  }
+  .finished-runs td:nth-child(3) {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .finished-runs td:nth-child(4) {
+    grid-column: 1;
+    grid-row: 3;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .finished-runs td:nth-child(4) small {
+    display: inline;
+    margin-left: 6px;
+  }
+  .finished-runs td:last-child {
+    grid-column: 2;
+    grid-row: 2 / span 2;
+    align-self: end;
+  }
+  .answers > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
+  /* A row of a part's table is a block, each cell under the name of its column. */
+  .run-table thead {
+    display: none;
+  }
+  .run-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+    padding: 12px 14px;
+    border-bottom: 1px solid #e5ebf2;
+  }
+  .run-table tr:last-child {
+    border-bottom: 0;
+  }
+  .run-table td {
+    padding: 0;
+    border: 0;
+  }
+  .case-table td:last-child {
+    align-self: end;
+    text-align: left;
+  }
+  .case-table td:last-child::before {
+    display: none;
+  }
+  .case-table td:last-child .row-actions {
+    justify-content: flex-start;
+  }
+  .run-table td::before {
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    content: attr(data-th);
+  }
+  .event {
+    grid-template-columns: 62px 22px minmax(0, 1fr);
+  }
+}

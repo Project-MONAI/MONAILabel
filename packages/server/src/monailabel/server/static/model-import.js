@@ -11,6 +11,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+import { counted } from "./ui.js";
+
+// A service whose key the server has comes first, in the order the server lists them.
+// The others follow in the order of the providers guide, the NVIDIA gateway last: most
+// people have a key of the model's own provider.
+const WITHOUT_KEY = ["openai", "anthropic", "gemini", "nvidia"];
+export function orderedServices(services) {
+  const place = (s) => WITHOUT_KEY.indexOf(s.id) + 1 || WITHOUT_KEY.length + 1;
+  return [
+    ...services.filter((s) => s.configured),
+    ...services
+      .filter((s) => !s.configured)
+      .sort((a, b) => place(a) - place(b)),
+  ];
+}
+
 // Hosted discovery uses server-held credentials and fixed provider endpoints.
 export async function importHostedModel(ui, back, preset = null) {
   const {
@@ -230,7 +246,7 @@ export async function importHostedModel(ui, back, preset = null) {
       catalogConnection = connection;
       catalog = response.models;
       status.textContent = catalog.length
-        ? `${catalog.length} compatible model${catalog.length === 1 ? "" : "s"}.${response.excluded ? ` ${response.excluded} other models hidden.` : ""}`
+        ? `${counted(catalog.length, "compatible model")}.${response.excluded ? ` ${counted(response.excluded, "other model")} hidden.` : ""}`
         : "No compatible annotation models are available with this key.";
       results.hidden = !catalog.length;
       filterModels();
@@ -254,8 +270,12 @@ export async function importHostedModel(ui, back, preset = null) {
     }
     if (preset && form.elements.service.value === "automatic") {
       root.querySelector("#hosted-key").innerHTML = "";
+      // The gateway is named only where the server has its key.
       status.textContent =
-        "Use the latest compatible release available to the server keys. NVIDIA is preferred for the same release.";
+        "Use the latest compatible release available to the server keys." +
+        (services.some((s) => s.id === "nvidia" && s.configured)
+          ? " NVIDIA is preferred for the same release."
+          : "");
       submit.disabled = false;
       return;
     }
@@ -288,7 +308,7 @@ export async function importHostedModel(ui, back, preset = null) {
   form.elements.model_search.addEventListener("input", filterModels);
   form.elements.model.addEventListener("change", () => selectionChanged(true));
   try {
-    services = await api(`${catalogPrefix}/model-services`);
+    services = orderedServices(await api(`${catalogPrefix}/model-services`));
     if (!active()) return;
     root.querySelector("#hosted-service").innerHTML = selectField(
       "Model service",
@@ -305,7 +325,7 @@ export async function importHostedModel(ui, back, preset = null) {
     );
     form.elements.service.value = preset
       ? ""
-      : (services.find((s) => s.configured) || services[0]).id;
+      : services[0].id;
     if (preset)
       form.elements.max_output_tokens.value =
         preset.config.max_output_tokens || 16384;

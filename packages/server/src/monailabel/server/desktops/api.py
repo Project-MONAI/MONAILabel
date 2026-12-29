@@ -23,7 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
 from monailabel.core.errors import DomainError
-from monailabel.core.models import Asset
+from monailabel.core.models import Asset, User
 from monailabel.server.access import Principal, Service
 from monailabel.server.desktops.models import DesktopSession
 from monailabel.server.network import same_origin
@@ -55,20 +55,29 @@ def desktops(user: Principal) -> FileResponse:
 def sessions(service: Service, user: Principal) -> list[dict[str, Any]]:
     result = []
     for desktop in service.store.list(DesktopSession):
-        if desktop.user_id == user.id and not desktop.ended:
-            # Retain an end action even if a project was removed or access revoked.
-            try:
-                item = summary(desktop, service)
+        own = desktop.user_id == user.id
+        # Administrators and project managers can end other accounts' desktops.
+        if desktop.ended or not (own or service.desktops.manages(user, desktop.project_id)):
+            continue
+        # Retain an end action even if a project was removed or access revoked.
+        try:
+            item = summary(desktop, service)
+            if own:
                 service.desktops.owned(desktop.id, user)
-            except DomainError:
-                item = {
-                    "id": desktop.id,
-                    "viewer": desktop.viewer,
-                    "name": "Unavailable sample",
-                    "url": None,
-                    "mode": desktop.mode,
-                }
-            result.append(item)
+            else:
+                # Only the owner can open the display.
+                item["url"] = None
+        except DomainError:
+            item = {
+                "id": desktop.id,
+                "viewer": desktop.viewer,
+                "name": "Unavailable sample",
+                "url": None,
+                "mode": desktop.mode,
+            }
+        with suppress(DomainError):
+            item["owner"] = service.store.get(User, desktop.user_id).username
+        result.append(item)
     return result
 
 
@@ -128,10 +137,13 @@ async def display(websocket: WebSocket, identifier: str) -> None:
 
     try:
         desktop = await run_in_threadpool(authorize)
-        await run_in_threadpool(service.desktops.renew, desktop)
-        reader, writer = await asyncio.open_unix_connection(
-            service.desktops.runtime.socket(identifier)
-        )
+        await run_in_threadpool(service.desktops.renew, desktop, token or "")
+        connection = await run_in_threadpool(service.desktops.runtime.display_socket, identifier)
+        try:
+            reader, writer = await asyncio.open_unix_connection(sock=connection)
+        except BaseException:
+            connection.close()
+            raise
     except (DomainError, OSError):
         await websocket.close(code=1008)
         return

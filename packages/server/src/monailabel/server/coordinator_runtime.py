@@ -62,11 +62,21 @@ class CoordinatorRuntime:
         self.name = f"monailabel-coordinator-{config.variant}-{suffix}"
         self.stopping = threading.Event()
         self.thread: threading.Thread | None = None
+        # A hosted endpoint that was briefly unavailable is checked again after this delay.
+        self.retry, self.retry_delay = False, 5.0
         self.http = HttpChat(config, key=self.local_key if config.provider == "local" else None)
 
     def start(self) -> None:
-        self.thread = threading.Thread(target=self.prepare, name="coordinator-setup", daemon=True)
+        self.thread = threading.Thread(target=self._start, name="coordinator-setup", daemon=True)
         self.thread.start()
+
+    def _start(self) -> None:
+        delay = self.retry_delay
+        self.prepare()
+        # One failed check at startup must not disable a hosted assistant until restart.
+        while self.retry and not self.stopping.wait(delay):
+            self.prepare()
+            delay = min(delay * 2, 60)
 
     def close(self) -> None:
         self.stopping.set()
@@ -159,6 +169,7 @@ class CoordinatorRuntime:
 
     def prepare(self) -> None:
         """Prepare synchronously for CLI checks; server startup uses a background thread."""
+        self.retry = False
         try:
             if self.config.provider != "local":
                 self._verify_tool_calling()
@@ -193,6 +204,9 @@ class CoordinatorRuntime:
                 if isinstance(error, (RuntimeError, DomainError))
                 else "Local coordinator setup failed. See " + str(self.cache / "setup.log")
             )
+            if self.config.provider != "local" and getattr(error, "transient", False):
+                self.retry = True
+                self.detail += " MONAI Label will check again shortly."
             log.error(self.detail)
 
     def _verify_tool_calling(self) -> None:
@@ -201,7 +215,10 @@ class CoordinatorRuntime:
         probe = HttpChat(
             self.http.config.model_copy(
                 update={
-                    "max_tokens": 512 if self.config.provider == "openai" else 256,
+                    # Claude models reason before the call, within the same budget.
+                    "max_tokens": {"openai": 512, "anthropic": self.http.config.max_tokens}.get(
+                        self.config.provider, 256
+                    ),
                     "thinking": False,
                     "temperature": 0,
                 }
@@ -340,8 +357,9 @@ class CoordinatorRuntime:
                 "_original_repr=ServerArgs.__repr__; "
                 "ServerArgs.__repr__=lambda self:_original_repr(self).replace("
                 "repr(os.environ['VLLM_API_KEY']),repr('<redacted>')); "
-                "sys.argv=['sglang.launch_server',*sys.argv[1:],'--api-key',"
-                "os.environ['VLLM_API_KEY']]; "
+                # One argument: a key that begins with a dash would be read as an option.
+                "sys.argv=['sglang.launch_server',*sys.argv[1:],"
+                "'--api-key='+os.environ['VLLM_API_KEY']]; "
                 "runpy.run_module('sglang.launch_server',run_name='__main__')"
             )
             return "python", [
@@ -431,7 +449,10 @@ class CoordinatorRuntime:
         inspection = subprocess.run(
             ["docker", "inspect", self.name], capture_output=True, text=True, timeout=30
         )
-        if inspection.returncode == 0:
+        repository_path = self.profile.repository.replace("/", "--")
+        snapshot = f"/cache/hub/models--{repository_path}/snapshots/{self.profile.revision}"
+        create = inspection.returncode != 0
+        if not create:
             info = json.loads(inspection.stdout)[0]
             if info["Config"].get("Labels", {}).get("monailabel.coordinator") != config_id:
                 raise RuntimeError(
@@ -439,13 +460,21 @@ class CoordinatorRuntime:
                     f"before changing GPU/runtime."
                 )
             if not info["State"]["Running"]:
-                self._run(["docker", "start", self.name])
-        else:
+                executable, args = self._engine(snapshot, self._hub())
+                made = info["Config"]
+                if (made.get("Entrypoint") or []) == [executable] and (
+                    made.get("Cmd") or []
+                ) == args:
+                    self._run(["docker", "start", self.name])
+                else:
+                    # A stopped runtime keeps the start command of the build that made
+                    # it, so a correction to that command would never reach it.
+                    self._run(["docker", "rm", self.name])
+                    create = True
+        if create:
             hub = self._hub()
             user_args = ["--user", f"{os.getuid()}:{os.getgid()}"] if os.name != "nt" else []
             self._download(hub, user_args)
-            repository_path = self.profile.repository.replace("/", "--")
-            snapshot = f"/cache/hub/models--{repository_path}/snapshots/{self.profile.revision}"
             executable, args = self._engine(snapshot, hub)
             environment = dict(os.environ, VLLM_API_KEY=self.local_key())
             self._run(

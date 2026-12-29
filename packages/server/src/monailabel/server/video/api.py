@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Annotated
 
+import fastapi
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
@@ -38,6 +39,8 @@ from monailabel.core.video import (
 )
 from monailabel.server.access import Principal, Service, authorize
 from monailabel.server.labels import resolve_labels
+from monailabel.server.review_units.decisions import ViewerDecision
+from monailabel.server.video import review
 from monailabel.server.video.assets import MAX_VIDEO_BYTES
 from monailabel.server.video.models import VideoEditor
 
@@ -115,6 +118,65 @@ def revisions(video_id: str, service: Service) -> list[TrackAnnotation]:
     ]
 
 
+# What a reviewer compares the submitted revision with. Each of these reads saved
+# records only: none starts a model, and none changes a revision or a draft.
+Revision = Annotated[int, Query(ge=0, le=2**31)]
+
+
+@router.get("/videos/{video_id}/changes")
+def changes(
+    video_id: str,
+    service: Service,
+    base_revision: Revision,
+    unit_id: Annotated[str | None, Query(max_length=64)] = None,
+    unit_revision: Annotated[int | None, Query(ge=1, le=2**31)] = None,
+) -> review.VideoChanges:
+    """What the revision under review changed, in the whole video or in one frame range."""
+    if (unit_id is None) != (unit_revision is None):
+        raise DomainError("Name a frame range together with its revision.")
+    return review.changes(
+        service.store,
+        service.artifacts,
+        service.store.get(VideoAsset, video_id),
+        base_revision,
+        unit_id,
+        unit_revision,
+    )
+
+
+@router.get("/videos/{video_id}/revisions/{revision}/tracks")
+def revision_tracks(
+    video_id: str, revision: Annotated[int, fastapi.Path(ge=1, le=2**31)], service: Service
+) -> review.RevisionTracks:
+    return review.revision_tracks(
+        service.store, service.artifacts, service.store.get(VideoAsset, video_id), revision
+    )
+
+
+@router.get("/videos/{video_id}/coverage")
+def coverage(video_id: str, service: Service) -> review.VideoCoverage:
+    return review.coverage(
+        service.store, service.artifacts, service.store.get(VideoAsset, video_id)
+    )
+
+
+@router.get("/videos/{video_id}/model-proposals")
+def model_proposals(
+    video_id: str, service: Service, base_revision: Revision
+) -> review.ModelProposals:
+    """The stored model results the revision under review was drawn from."""
+    return review.model_proposals(
+        service.store, service.artifacts, service.store.get(VideoAsset, video_id), base_revision
+    )
+
+
+@router.get("/videos/{video_id}/model-proposals/{proposal_id}")
+def model_proposal(video_id: str, proposal_id: str, service: Service) -> review.ProposalShapes:
+    return review.proposal_shapes(
+        service.store, service.store.get(VideoAsset, video_id), proposal_id
+    )
+
+
 @router.post("/videos/{video_id}/review", status_code=201)
 def submit_tracks(
     video_id: str, body: TrackSubmission, service: Service, user: Principal
@@ -124,12 +186,13 @@ def submit_tracks(
 
 @router.post("/videos/{video_id}/decision")
 def decide(video_id: str, body: VideoDecision, service: Service, user: Principal) -> ReviewDecision:
-    from monailabel.core.models import DecisionRequest
-
     return service.videos.decide(
         video_id,
         body.base_revision,
-        DecisionRequest(verdict=body.verdict, comment=body.comment),
+        # Keep whether the page named the decision it saw, even when that is "none".
+        ViewerDecision.model_validate(
+            body.model_dump(exclude={"base_revision"}, exclude_unset=True)
+        ),
         user,
     )
 
@@ -153,6 +216,10 @@ def editors(video_id: str, service: Service) -> list[VideoEditor]:
 
 class EditorSubmission(Contract):
     editor_id: str = Field(min_length=1)
+    # Proposals the editor page applied and then took back in this session.
+    undone_proposal_ids: list[Annotated[str, Field(max_length=64)]] = Field(
+        default_factory=list, max_length=1000
+    )
 
 
 @router.post("/videos/{video_id}/cvat-submit", status_code=201)
@@ -163,7 +230,9 @@ def submit_editor(
     service.auth.require(
         user, editor.project_id, "review" if editor.mode == "review" else "annotate"
     )
-    return service.video_editors.submit(video_id, body.editor_id, user)
+    return service.video_editors.submit(
+        video_id, body.editor_id, user, undone=body.undone_proposal_ids
+    )
 
 
 @router.post("/videos/{video_id}/editors/{editor_id}/target")
@@ -207,6 +276,7 @@ def track_video(
     service.auth.require(
         user, asset.project_id, "review" if editor.mode == "review" else "annotate"
     )
+    service.video_editors.require_healthy()
     return service.video_tracking.start(video_id, body)
 
 
@@ -219,6 +289,7 @@ def find_and_track_video(
     service.auth.require(
         user, asset.project_id, "review" if editor.mode == "review" else "annotate"
     )
+    service.video_editors.require_healthy()
     return service.video_tracking.find(video_id, body)
 
 
@@ -231,6 +302,7 @@ def interactive_video(
     service.auth.require(
         user, asset.project_id, "review" if editor.mode == "review" else "annotate"
     )
+    service.video_editors.require_healthy()
     return service.video_tracking.interactive(video_id, body)
 
 

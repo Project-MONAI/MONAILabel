@@ -98,13 +98,21 @@ def test_chat_manages_sets_without_releasing_reserved_cases(http, client):
     assert renamed.status_code == 200, renamed.text
     assert (
         change(
-            "Add another case", "extend_evaluation_set", record, asset_ids=[added["id"]]
+            "Add another case to the evaluation set",
+            "extend_evaluation_set",
+            record,
+            asset_ids=[added["id"]],
         ).status_code
         == 409
     )
     (record,) = client.get(sets)
     assert record["name"] == "Holdout"
-    extended = change("Add another case", "extend_evaluation_set", record, asset_ids=[added["id"]])
+    extended = change(
+        "Add another case to the evaluation set",
+        "extend_evaluation_set",
+        record,
+        asset_ids=[added["id"]],
+    )
     assert extended.status_code == 200, extended.text
     (record,) = client.get(sets)
     assert len(record["member_groups"]) == 2

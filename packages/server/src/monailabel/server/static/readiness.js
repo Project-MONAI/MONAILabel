@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc, badge } from "./ui.js";
+import { counted, groupName, escapeHTML as esc, badge } from "./ui.js";
 
 function readinessHTML(report) {
   const rows = report.cases;
@@ -24,10 +24,10 @@ function readinessHTML(report) {
   return `<div class="card readiness-report">
     <strong>${report.ready ? "Ready for training" : "Action needed"}</strong>
     ${report.blocker ? `<p>${esc(report.blocker)}</p>` : ""}
-    <p>${counts[0]} training cases in ${report.training_groups} groups · ${counts[1]} held out in ${report.validation_groups} groups · ${counts[2]} excluded</p>
-    <details><summary>Review ${rows.length} cases · ${sampleCount} samples</summary>
+    <p>${counted(counts[0], "training case")} in ${counted(report.training_groups, "group")} · ${counts[1]} held out in ${counted(report.validation_groups, "group")} · ${counts[2]} excluded</p>
+    <details><summary>Review ${counted(rows.length, "case")} · ${counted(sampleCount, "sample")}</summary>
     <div class="table-wrap"><table class="compact-table"><thead><tr><th>Case / group</th><th>Use</th><th>Reason</th></tr></thead>
-    <tbody>${rows.map((a) => `<tr><td>${esc(a.name)}<small>${esc(a.group_id)}</small></td><td>${badge(a.use)}</td><td>${esc(a.reason)}</td></tr>`).join("")}</tbody></table></div></details>
+    <tbody>${rows.map((a) => `<tr><td>${esc(a.name)}<small>${esc(groupName(a.group_id))}</small></td><td>${badge(a.use)}</td><td>${esc(a.reason)}</td></tr>`).join("")}</tbody></table></div></details>
     <p class="muted">Preview only. Starting training checks the latest data again.</p></div>`;
 }
 

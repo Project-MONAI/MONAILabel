@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 import numpy as np
 
+from monailabel.core.colors import standard_colors
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import (
     Asset,
@@ -30,20 +31,31 @@ from monailabel.core.ports import (
     Classifier,
     EntropyProvider,
     Image,
+    LabelLocator,
     Mask,
+    MaskReviewer,
     PromptedSegmenter,
     Segmenter,
     Volume,
     VolumeSegmenter,
 )
 from monailabel.core.video import VideoAsset
-from monailabel.providers.catalog.presets import DEFAULT_HOSTED_PRESET, SUPPORTED_PRESETS
+from monailabel.providers.catalog.presets import HOSTED_PRESETS, SUPPORTED_PRESETS
 from monailabel.providers.classification import RemoteClassifier
+from monailabel.providers.localization import RemoteLocator
+from monailabel.providers.mask_review import RemoteMaskReviewer
 from monailabel.providers.remote import RemoteSegmenter, parse_config
 from monailabel.providers.spatial import MODELS as SPATIAL_MODELS
 from monailabel.providers.spatial import capabilities
 from monailabel.providers.vision import VISION_PROVIDERS
 from monailabel.server.deletion import Deletion
+from monailabel.server.hosted_use import (
+    CountedClassifier,
+    CountedLocator,
+    CountedLook,
+    CountedSegmenter,
+    HostedLedger,
+)
 from monailabel.server.models.anatomy import ANATOMY_MODELS, inherited
 from monailabel.server.models.anatomy import supports as supports_target
 from monailabel.server.models.anatomy import targets as anatomy_targets
@@ -72,6 +84,28 @@ class Models:
         self.classifiers: dict[str, Classifier] = {
             name: RemoteClassifier(credentials) for name in VISION_PROVIDERS
         }
+        self.reviewers: dict[str, MaskReviewer] = {
+            name: RemoteMaskReviewer(credentials) for name in VISION_PROVIDERS
+        }
+        self.locators: dict[str, LabelLocator] = {
+            name: RemoteLocator(credentials) for name in VISION_PROVIDERS
+        }
+        # Every image that these registries send to a hosted model is counted before it
+        # leaves, in a ledger that names no case and outlives the samples and jobs.
+        self.hosted = HostedLedger(store, credentials)
+        for name, segmenter in list(self.providers.items()):
+            self.providers[name] = CountedSegmenter(
+                segmenter,
+                self.hosted,
+                pictures=name != "http-mask",
+                named=name in VISION_PROVIDERS,
+            )
+        for name, classifier in list(self.classifiers.items()):
+            self.classifiers[name] = CountedClassifier(classifier, self.hosted)
+        for name, reviewer in list(self.reviewers.items()):
+            self.reviewers[name] = CountedLook(reviewer, self.hosted)
+        for name, locator in list(self.locators.items()):
+            self.locators[name] = CountedLocator(locator, self.hosted)
 
     @staticmethod
     def _check_active(model: ModelRecord, project_id: str) -> None:
@@ -97,9 +131,11 @@ class Models:
                 group = "Vision-language models"
             else:
                 group = "Other models"
-        targets = None
+        targets = colors = None
         if inherited(model):
             targets = sorted(anatomy_targets(model.provider))
+            # A label of the project is drawn in its own color; these are for the rest.
+            colors = standard_colors(targets)
         elif not self.promptable(model):
             project = project or self.store.get(Project, str(model.project_id))
             targets = [
@@ -108,6 +144,7 @@ class Models:
         return model.model_copy(
             update={
                 "supported_targets": targets,
+                "target_colors": colors,
                 "catalog_group": group,
                 "interaction": spec,
                 "annotation_scopes": spec.output_scopes if spec else model.annotation_scopes,
@@ -135,7 +172,13 @@ class Models:
 
     def configured(self, model: ModelRecord) -> bool:
         if model.provider in self.recipes.catalog:
-            return bool(model.state_key) or (model.provider in ANATOMY_MODELS and model.read_only)
+            # A promptable base runs from its pinned weights; its fine-tuned versions
+            # always have a checkpoint.
+            return (
+                bool(model.state_key)
+                or (model.provider in ANATOMY_MODELS and model.read_only)
+                or self.requires_spatial(model)
+            )
         if model.provider not in {
             "http-mask",
             "huggingface",
@@ -206,11 +249,11 @@ class Models:
         if len(specialized) == 1:
             return specialized[0].id
         if not specialized:
-            defaults = (
-                (DEFAULT_HOSTED_PRESET, "vista3d")
-                if asset.kind == "volume3d"
-                else (DEFAULT_HOSTED_PRESET,)
-            )
+            # Whichever hosted preset is connected, in the presets' own order: no one
+            # provider's model is expected. A volume then has the local VISTA3D.
+            defaults = [spec.key for spec in HOSTED_PRESETS]
+            if asset.kind == "volume3d":
+                defaults.append("vista3d")
             for preset in defaults:
                 standard = next((model for model in candidates if model.preset == preset), None)
                 if standard:
@@ -275,16 +318,13 @@ class Models:
                     session, project_id, model.learner_id, request.related_versions
                 )
                 return session.get(ModelRecord, identifier)
-            project = session.get(Project, project_id)
-            if identifier == project.annotation_model_id or identifier in project.defaults.values():
-                raise DomainError(
-                    "Choose a different annotation default before deleting this model."
-                )
             if any(
                 learner.initial_model_id == identifier and not learner.archived
                 for learner in session.list(Learner, project_id)
             ):
                 raise DomainError("Delete the training setup using this starting model first.")
+            # A default that is deleted leaves the project without that default.
+            Deletion.forget_defaults(session, project_id, {identifier})
             updated = model.model_copy(update={"archived": True, "version": model.version + 1})
             session.update(updated)
         return updated
@@ -351,8 +391,7 @@ class Models:
     def validate_targets(cls, model: ModelRecord, names: list[str]) -> None:
         if not cls.promptable(model):
             raise DomainError(
-                "This model has fixed targets. Select a promptable model "
-                "to annotate a new structure."
+                "This model has fixed targets. Select a promptable model to annotate a new label."
             )
         if model.provider in ANATOMY_MODELS:
             missing = [name for name in names if not supports_target(model.provider, name)]
@@ -384,15 +423,15 @@ class Models:
     def requires_spatial(model: ModelRecord) -> bool:
         return model.provider in SPATIAL_MODELS
 
-    @staticmethod
-    def spatial_provider(model: ModelRecord) -> PromptedSegmenter:
+    def spatial_provider(self, model: ModelRecord) -> PromptedSegmenter:
         if model.provider == "nninteractive":
             from monailabel.nninteractive.runtime import NNInteractiveSegmenter
 
             return NNInteractiveSegmenter()
         from monailabel.sam.runtime import SamSegmenter
 
-        return SamSegmenter()
+        # Fine-tuned versions read their trained tensors from project storage.
+        return SamSegmenter(self.artifacts)
 
     def register(self, project_id: str, request: ModelRegister) -> ModelRecord:
         project = self.store.get(Project, project_id)
@@ -424,7 +463,11 @@ class Models:
     def regional_entropy(
         self, model: ModelRecord, image: Image, affine: list[list[float]] | None
     ) -> dict[int, tuple[float, int | None]]:
-        if model.state_key and model.provider in self.recipes.catalog:
+        if (
+            model.state_key
+            and model.provider in self.recipes.catalog
+            and not self.requires_spatial(model)
+        ):
             segmenter = self.recipes.segmenter(model.provider, self.artifacts.json(model.state_key))
             if isinstance(segmenter, EntropyProvider):
                 return segmenter.regional_entropy(image, affine, model)

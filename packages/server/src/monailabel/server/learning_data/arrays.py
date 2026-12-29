@@ -27,7 +27,14 @@ from monailabel.core.errors import DomainError
 from monailabel.core.geometry import region_pixels, region_slice
 from monailabel.core.models import Sample
 from monailabel.core.ports import IGNORE_LABEL, Image, TrainingMask
-from monailabel.core.video import PolygonKeyframe, TrackDocument, TrackKeyframe
+from monailabel.core.video import (
+    MaskKeyframe,
+    PolygonKeyframe,
+    TrackDocument,
+    TrackKeyframe,
+    mask_pixels,
+)
+from monailabel.server.slides.reader import Readers
 from monailabel.server.storage import Artifacts
 
 
@@ -48,24 +55,35 @@ def polygon_mask(document: TrackDocument, frame: int, width: int, height: int) -
         right, bottom = min(width, int(np.ceil(box[2]))), min(height, int(np.ceil(box[3])))
         mask[top:bottom, left:right] = IGNORE_LABEL
     for track in document.tracks:
-        if not isinstance(track.keyframes[0], PolygonKeyframe):
+        if isinstance(track.keyframes[0], TrackKeyframe):
             continue
         previous = next((key for key in reversed(track.keyframes) if key.frame <= frame), None)
-        if previous is None or previous.outside or not isinstance(previous, PolygonKeyframe):
+        if previous is None or previous.outside:
             continue
-        points = previous.points
-        following = next((key for key in track.keyframes if key.frame > frame), None)
-        if previous.frame != frame and following is not None and not following.outside:
-            if not isinstance(following, PolygonKeyframe) or len(following.points) != len(points):
-                raise DomainError(
-                    f"Frame {frame} needs an explicit polygon keyframe before training; "
-                    "its neighboring polygons have different vertices."
-                )
-            fraction = (frame - previous.frame) / (following.frame - previous.frame)
-            points = [a + fraction * (b - a) for a, b in zip(points, following.points, strict=True)]
-        canvas = PILImage.new("L", (width, height), 0)
-        ImageDraw.Draw(canvas).polygon(list(zip(points[::2], points[1::2], strict=True)), fill=1)
-        selected = np.asarray(canvas, dtype=bool)
+        if isinstance(previous, MaskKeyframe):
+            # A mask is held as it is until the next keyframe.
+            selected = mask_pixels(previous, width, height)
+        else:
+            assert isinstance(previous, PolygonKeyframe)
+            points = previous.points
+            following = next((key for key in track.keyframes if key.frame > frame), None)
+            if previous.frame != frame and following is not None and not following.outside:
+                if not isinstance(following, PolygonKeyframe) or len(following.points) != len(
+                    points
+                ):
+                    raise DomainError(
+                        f"Frame {frame} needs an explicit polygon keyframe before training; "
+                        "its neighboring polygons have different vertices."
+                    )
+                fraction = (frame - previous.frame) / (following.frame - previous.frame)
+                points = [
+                    a + fraction * (b - a) for a, b in zip(points, following.points, strict=True)
+                ]
+            canvas = PILImage.new("L", (width, height), 0)
+            ImageDraw.Draw(canvas).polygon(
+                list(zip(points[::2], points[1::2], strict=True)), fill=1
+            )
+            selected = np.asarray(canvas, dtype=bool)
         if np.any(selected & (mask > 0) & (mask != track.label_id)):
             raise DomainError(
                 f"Frame {frame} has overlapping segmentation classes. Correct it before training."
@@ -95,6 +113,7 @@ class SampleArrays(Sequence[tuple[Image, TrainingMask]]):
         self.temporary = tempfile.TemporaryDirectory(prefix="monailabel-training-")
         self.include_masks = include_masks
         self.frames: dict[tuple[str, int], Path] = {}
+        self.slides = Readers(artifacts)
         self._read = lru_cache(maxsize=2)(self._read_sample)
         self._document = lru_cache(maxsize=2)(
             lambda key: TrackDocument.model_validate_json(self.artifacts.read(key))
@@ -119,6 +138,7 @@ class SampleArrays(Sequence[tuple[Image, TrainingMask]]):
     def close(self) -> None:
         self._read.cache_clear()
         self._document.cache_clear()
+        self.slides.close()
         self.temporary.cleanup()
 
     def _decode(self, key: str, indices: list[int], directory: Path) -> None:
@@ -141,6 +161,8 @@ class SampleArrays(Sequence[tuple[Image, TrainingMask]]):
             "+genpts",
             "-protocol_whitelist",
             "file,pipe",
+            "-format_whitelist",
+            "mov,matroska,webm,avi",
             "-i",
             str(self.artifacts.path(key)),
             "-map",
@@ -218,10 +240,17 @@ class SampleArrays(Sequence[tuple[Image, TrainingMask]]):
                 if self.include_masks
                 else np.zeros((frame.height, frame.width), dtype=np.uint8)
             )
+        elif sample.slide and sample.image_region:
+            # Only the region is read from the slide file. Its label map is already that size.
+            with self.slides.reader(sample.image_key) as reader:
+                image = reader.pixels(sample.image_region)
+            mask = self.artifacts.array(sample.mask_key)
+            if mask.shape != image.shape[:2]:
+                raise DomainError("A slide region and its label map differ in size.")
         else:
             image = self.artifacts.array(sample.image_key)
             mask = self.artifacts.array(sample.mask_key)
-        if sample.image_region:
+        if sample.image_region and not sample.slide:
             selection = region_slice(sample.image_region)
             image, mask = image[selection], mask[selection]
         mask = np.where(np.isin(mask, [IGNORE_LABEL, *self.labels]), mask, 0).astype(np.int16)

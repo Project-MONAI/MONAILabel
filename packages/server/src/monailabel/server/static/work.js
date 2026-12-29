@@ -12,32 +12,32 @@ limitations under the License.
 */
 
 import {
-  canPredict,
   rankedCases,
-  rankedReason,
-  rankingGuide,
-  diversityHint,
-  agentHistory,
   generatedMasks,
   maskQueue,
+  shapeFlags,
 } from "./agents.js";
 import { home } from "./overview.js";
+import { fromNewLabel } from "./label-agent.js";
 import {
   annotationGuide,
   badge,
   button,
+  counted,
   escapeHTML as esc,
+  groupName,
+  labelTagOf,
   modelTitle,
 } from "./ui.js";
 import {
   reviewButtons,
   samples,
   viewerButtons,
-  sampleDimensions,
 } from "./workspace-lists.js";
 import { collaboration, caseAction } from "./annotation-work.js";
 import { corrections } from "./corrections.js";
 import { pendingReviews, reviewItems } from "./review-items.js";
+import { DIFFERENT_REVIEWER, ownSubmission } from "./review-controls.js";
 
 const assigned = (state, task, id) =>
   state.assignments.find((a) => a.task === task && a.asset_id === id);
@@ -63,8 +63,12 @@ function pendingWork(
   return state.assignments.flatMap((item) => {
     const a = byId.get(item.asset_id);
     if (!a || state.pairs?.some((p) => p.asset_id === a.id)) return [];
+    // A review the account may not decide is not ready for it; the Reviews
+    // page still lists it with the reason.
     if (item.task === "review")
-      return (pending.get(a.id) || []).map((asset) => ({ item, asset }));
+      return (pending.get(a.id) || [])
+        .filter((asset) => !ownSubmission(state, asset))
+        .map((asset) => ({ item, asset }));
     return ["unannotated", "changes_requested"].includes(statusOf(a))
       ? [{ item, asset: a }]
       : [];
@@ -79,8 +83,39 @@ function readyForMe(state, pending, masks = generatedMasks(state)) {
   );
 }
 
+// "Ready for me" in the order it is worked through. A viewer's next sample follows
+// the same rule on the server (work_queue.py); a test compares the two.
+export const workQueue = (state, statusOf) =>
+  readyForMe(state, pendingWork(state, statusOf));
+
+// What the reviewer wrote when a case came back. The annotator reads it here: a
+// viewer opened to annotate shows nothing of review.
+export function reviewerNote(state, asset, status) {
+  const comment =
+    status === "changes_requested" &&
+    state.decisionsByAnnotation?.get(asset.annotation_id)?.comment?.trim();
+  return comment
+    ? `<p class="reviewer-note"><strong>Reviewer:</strong> ${esc(comment)}</p>`
+    : "";
+}
+
 const rowTable = (labels, rows) =>
   `<div class="table-wrap"><table class="compact-table"><thead><tr>${labels.map((s) => `<th scope="col">${s}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+
+// What Check mask shows for one saved mask. The two checks are named apart: a label in
+// one piece in the whole image can be several regions on one slice. The slice-by-slice
+// part is what My Work showed for the mask when it was generated.
+export function maskReport(state, name, q, open = false) {
+  const whole = q.structures.flatMap((s) => s.flags);
+  const { flags, found, more } = shapeFlags(state, q.slices || []);
+  return `<details ${whole.length || found || open ? "open" : ""}><summary>${esc(name)} · revision ${q.revision} · Whole image: ${counted(whole.length, "flag")} · Slice by slice: ${counted(found, "shape flag")}</summary><h3>Whole image</h3>${rowTable(
+    ["Label", "Pixels / voxels", "Checks"],
+    q.structures.map(
+      (s) =>
+        `<tr><td>${labelTagOf(state.project, s.label_id, s.name)}</td><td>${s.count.toLocaleString()} · ${(100 * s.fraction).toFixed(2)}%<small>${counted(s.components, "component")}</small></td><td>${esc(s.flags.join(" · ") || "No flags")}</td></tr>`,
+    ),
+  )}<h3>Slice by slice</h3><div class="mask-flags">${found ? `<p>${counted(found, "shape flag")}</p>${flags.map((f) => `<p>${f}</p>`).join("")}${more}` : "<p>No shape flags</p>"}</div></details>`;
+}
 
 export function dashboard(state, statusOf) {
   const all = samples(state);
@@ -115,7 +150,7 @@ export function dashboard(state, statusOf) {
     const job = state.jobs.find(
       (j) => j.kind === "evaluate" && j.result?.evaluation_id === e.id,
     );
-    return `<tr><td>${title(e.candidate_id)}<small>vs ${title(e.baseline_id)}</small></td>
+    return `<tr><td>${title(e.candidate_id)}<small>vs ${title(e.baseline_id)}${e.prompt_protocol ? ` · ${esc(e.prompt_protocol)} prompts` : ""}</small></td>
       <td>${e.candidate.mean_dice.toFixed(3)}</td><td>${e.baseline.mean_dice.toFixed(3)}</td>
       <td>${new Set(e.validation_assets).size}</td><td>${job ? button("Results", "job-details", job.id) : ""}</td></tr>`;
   };
@@ -154,67 +189,8 @@ export function dashboard(state, statusOf) {
   );
 }
 
-function caseRanking(state, latest, ranked, byId) {
-  if (!ranked.length) {
-    const status = latest?.status;
-    const canRank =
-      state.roles.includes("manager") &&
-      (state.agents?.available.length || status === "failed");
-    const canPrepare = canPredict(state, state.agents?.preparable);
-    if (!canRank && !canPrepare) return "";
-    return `<section class="card">
-      <div class="section-heading"><h2>${canRank ? "Choose cases" : "Batch segmentation"}</h2>
-        <div class="toolbar">${canRank ? button("Rank cases", "work-rank") : ""}${canPrepare ? button("Generate masks", "agent-prepare") : ""}</div>
-      </div>
-      <p class="muted">${canRank ? "Rank unannotated cases, one per patient or slide." : ""}${canPrepare ? " Choose a model to generate masks for eligible cases." : ""}</p>
-      ${canRank && status === "succeeded" ? '<p class="muted">No cases remain available in the previous ranking.</p>' : ""}
-      ${canRank && status && status !== "succeeded" ? badge(status) + " " + esc(latest.error || "") : ""}
-    </section>`;
-  }
-  const strategy = latest.request?.strategy;
-  const showReason = !["representative", "cold_start", "random"].includes(
-    strategy,
-  );
-  const filtered = ranked.length < latest.result.items.length;
-  const rows = ranked.map((item, index) => {
-    const asset = byId.get(item.asset_id);
-    const dimensions = esc(sampleDimensions(asset));
-    return `<tr data-work-mode="annotate">
-      <td class="rank-number">${item.rank}</td>
-      <td class="rank-sample"><strong>${esc(asset.name)}</strong>${!index ? `<span class="rank-start">${item.rank === 1 ? "Start here" : "Up next"}</span>` : ""}${showReason ? `<small>${dimensions}</small>` : ""}</td>
-      <td class="rank-detail">${showReason ? rankedReason(item) : dimensions}${diversityHint(item)}</td>
-      <td><div class="row-actions">${viewerButtons(state, asset)}${button("Assign", "work-ranked-one", asset.id)}</div></td>
-    </tr>`;
-  });
-  return `<section class="card case-ranking" aria-labelledby="ranking-title">
-    <div class="section-heading">
-      <h2 id="ranking-title">Ranked cases <span>${ranked.length}${filtered ? " left" : ""}</span></h2>
-      ${button("Rank again", "work-rank")}
-      <div class="toolbar">
-        ${button("Assign all", "work-ranked")}
-        ${
-          canPredict(
-            state,
-            ranked.map((item) => item.asset_id),
-          )
-            ? button("Generate masks", "agent-ranked", latest.id, "primary")
-            : ""
-        }
-      </div>
-    </div>
-    ${rankingGuide(
-      strategy,
-      ranked.some((item) => item.diversity != null),
-      filtered,
-    )}
-    <table aria-labelledby="ranking-title">
-      <thead><tr><th scope="col">Rank</th><th scope="col">Case</th><th scope="col">${showReason ? "Why selected" : "Image details"}</th><th scope="col">Actions</th></tr></thead>
-      <tbody>${rows.join("")}</tbody>
-    </table>
-  </section>`;
-}
-
-function pendingReviewCard(pending) {
+// `note` says which agent the submissions come from, where one is known.
+function pendingReviewCard(pending, note = "") {
   if (!pending.length) return "";
   const names = pending.slice(0, 3).map((item) => esc(item.name));
   if (pending.length > names.length)
@@ -222,7 +198,7 @@ function pendingReviewCard(pending) {
   return `<section class="card pending-reviews" aria-labelledby="pending-title">
     <div>
       <h2 id="pending-title">Pending review <span>${pending.length}</span></h2>
-      <p>${names.join(" · ")}</p>
+      <p>${names.join(" · ")}</p>${note}
     </div>
     <button data-page="review" data-review-filter="pending">Open review queue</button>
   </section>`;
@@ -250,16 +226,17 @@ function caseAssignments(state, byId, statusOf) {
   </details>`;
 }
 
+// My Work is the queue of the person who is signed in: generated masks to inspect and
+// send, assignments, reviews to decide and saved edits. What the project's agents are
+// doing, their rankings and their runs are on the Agents page; where masks or reviews
+// here come from New label, one line says so and leads there.
 export function myWork(state, statusOf, pending) {
   const ready = pendingWork(state, statusOf, pending);
   const manager = state.roles.includes("manager");
   const byId = new Map(samples(state).map((a) => [a.id, a]));
-  const latest = [...state.jobs].reverse().find((j) => j.kind === "select");
-  const ranked = manager ? rankedCases(state, latest) : [];
   const masks = generatedMasks(state);
   const inQueue = new Set(masks.map((m) => m.asset.id));
   const rows = readyForMe(state, ready, masks);
-  const ranking = caseRanking(state, latest, ranked, byId);
   const saved = state.drafts.filter(
     (draft) =>
       byId.has(draft.asset_id) &&
@@ -276,12 +253,7 @@ export function myWork(state, statusOf, pending) {
       )}</section>`
     : "";
   const inbox =
-    rows.length ||
-    (!ranked.length &&
-      !masks.length &&
-      !pending.length &&
-      !saved.length &&
-      (!manager || !latest || !state.assignments.length))
+    rows.length || (!masks.length && !pending.length && !saved.length)
       ? `<section class="card">
     <div class="section-heading"><h2>Ready for me · ${rows.length}</h2>${rows.length ? button("Open next", "work-next", "", "primary") : '<button data-page="datasets">Browse datasets</button>'}</div>
     ${rows.length ? '<p class="muted">Submitted work moves to review. A request for changes returns the case to its annotator.</p>' : ""}
@@ -291,7 +263,7 @@ export function myWork(state, statusOf, pending) {
             ["Sample", "Task", "Status", "Open"],
             rows.map(
               ({ item, asset: a }) =>
-                `<tr data-work-mode="${item.task}"><td>${esc(a.name)}<small>${esc(a.group_id)}</small></td><td>${item.task === "review" ? "Review" : "Annotate"}</td><td>${badge(statusOf(a))}</td><td><div class="row-actions">${item.task === "review" ? reviewButtons(state, a) : viewerButtons(state, a)}${item.task === "review" ? button("Decide", "work-decide", a.annotation_id) : ""}</div></td></tr>`,
+                `<tr data-work-mode="${item.task}"><td>${esc(a.name)}<small>${esc(groupName(a.group_id))}</small></td><td>${item.task === "review" ? "Review" : "Annotate"}</td><td>${badge(statusOf(a))}${item.task === "review" ? "" : reviewerNote(state, a, statusOf(a))}</td><td><div class="row-actions">${item.task === "review" ? reviewButtons(state, a) : viewerButtons(state, a)}${item.task === "review" ? button("Decide", "work-decide", a.annotation_id) : ""}</div></td></tr>`,
             ),
           )
         : '<p class="muted">No assignments are ready right now.</p>'
@@ -299,18 +271,23 @@ export function myWork(state, statusOf, pending) {
   </section>`
       : "";
   return [
-    pendingReviewCard(pending),
-    maskQueue(state, masks),
+    pendingReviewCard(
+      pending,
+      fromNewLabel(state, pending.length, (item) => item.submitted),
+    ),
+    maskQueue(
+      state,
+      masks,
+      fromNewLabel(state, masks.length, (item) => item.mine),
+    ),
     inbox,
     recovery,
-    ranked.length ? ranking : "",
     annotationGuide(state.project),
     collaboration(state, byId, rowTable),
     manager && state.assignments.length
       ? caseAssignments(state, byId, statusOf)
       : "",
-    ranked.length ? "" : ranking,
-    manager ? agentHistory(state, true, masks.length > 0) : "",
+    '<p class="muted work-agents">What the agents of this project are doing, their rankings and their runs are under <button type="button" class="link-button" data-page="agents">Agents</button>.</p>',
   ].join("");
 }
 
@@ -341,8 +318,8 @@ export async function workAction(name, id, ui) {
       }
       ${
         inspect
-          ? `<div>${button("Record checked structures", "case-coverage", id)}
-          <p class="muted">Submit from here if you need to record which structures you inspected, including those you confirmed were absent.</p></div>`
+          ? `<div>${button("Record checked labels", "case-coverage", id)}
+          <p class="muted">Submit from here if you need to record which labels you inspected, including those you confirmed were absent.</p></div>`
           : ""
       }
       <div class="toolbar"><a href="/api/assets/${asset.id}/drafts/${id}?mode=${draft.mode}&amp;${volume ? "nifti" : "png"}=true" download="mask.${volume ? "nii" : "png"}">Download</a>${button("Discard saved edits", "work-discard", id, "danger")}</div>`,
@@ -365,7 +342,7 @@ export async function workAction(name, id, ui) {
       "Discard saved edits",
     );
   }
-  const queue = () => readyForMe(state, pendingWork(state, statusOf));
+  const queue = () => workQueue(state, statusOf);
   if (name.startsWith("case-")) return caseAction(name, id, ui);
   if (name === "work-corrections") return corrections(ui, rowTable);
   if (name === "work-next") {
@@ -376,7 +353,7 @@ export async function workAction(name, id, ui) {
       return workAction("work-decide", asset.annotation_id, ui);
     return modal(
       `Annotate ${asset.name}`,
-      `<p>${esc(asset.group_id)} · ${badge(statusOf(asset))}</p><div data-work-mode="annotate">${viewerButtons(state, asset)}</div>`,
+      `<p>${groupName(asset.group_id) ? `${esc(groupName(asset.group_id))} · ` : ""}${badge(statusOf(asset))}</p><div data-work-mode="annotate">${viewerButtons(state, asset)}</div>`,
       async () => true,
       "Close",
     );
@@ -385,6 +362,7 @@ export async function workAction(name, id, ui) {
     const a = reviewItems(state).find((a) => a.annotation_id === id);
     if (!a || statusOf(a) !== "pending")
       throw new Error("This review has changed.");
+    if (ownSubmission(state, a)) throw new Error(DIFFERENT_REVIEWER);
     const more = queue().some(
       ({ item, asset }) => item.task === "review" && asset.annotation_id !== id,
     );
@@ -433,7 +411,7 @@ export async function workAction(name, id, ui) {
       throw new Error("Submit a whole-image annotation to check its mask.");
     modal(
       "Mask quality",
-      '<p class="muted">Checks saved whole-image masks. Empty or separate structures can be valid. Flags never change a decision.</p><p data-quality-status role="status"></p><div data-quality-results></div>',
+      '<p class="muted">Checks saved whole-image masks in two ways. <strong>Whole image</strong> counts each label and its separate pieces in the whole image. <strong>Slice by slice</strong> lists the shape flags of the same revision, as My Work shows them for a generated mask. A label in one piece can be several regions on one slice. An empty label or one in separate pieces can be valid. Flags never change a decision.</p><p data-quality-status role="status"></p><div data-quality-results></div>',
       async () => true,
       "Close",
     );
@@ -444,16 +422,9 @@ export async function workAction(name, id, ui) {
       progress.textContent = `Checking ${i + 1} of ${cases.length}…`;
       try {
         const q = await api(`/annotations/${a.annotation_id}/quality`);
-        const flags = q.structures.flatMap((s) => s.flags);
         output.insertAdjacentHTML(
           "beforeend",
-          `<details ${flags.length || id ? "open" : ""}><summary>${esc(a.name)} · revision ${q.revision} · ${flags.length} flags</summary>${rowTable(
-            ["Structure", "Pixels / voxels", "Checks"],
-            q.structures.map(
-              (s) =>
-                `<tr><td>${esc(s.name)}</td><td>${s.count.toLocaleString()} · ${(100 * s.fraction).toFixed(2)}%<small>${s.components} components</small></td><td>${esc(s.flags.join(" · ") || "No flags")}</td></tr>`,
-            ),
-          )}</details>`,
+          maskReport(state, a.name, q, Boolean(id)),
         );
       } catch (e) {
         output.insertAdjacentHTML(
@@ -462,7 +433,7 @@ export async function workAction(name, id, ui) {
         );
       }
     }
-    progress.textContent = `Finished checking ${cases.length} saved masks.`;
+    progress.textContent = `Finished checking ${counted(cases.length, "saved mask")}.`;
     return;
   }
   const edit = state.assignments.find((a) => a.id === id);
@@ -498,15 +469,28 @@ export async function workAction(name, id, ui) {
     async (form) => {
       const task = form.get("task") || initial;
       if (!form.get("member")) throw new Error("Choose a project member.");
-      await api(prefix + "/assignments", "PUT", {
+      const member =
+        form.get("member") === "remove" ? null : form.get("member");
+      const made = await api(prefix + "/assignments", "PUT", {
         task,
-        membership_id:
-          form.get("member") === "remove" ? null : form.get("member"),
+        membership_id: member,
         targets: choices[task],
         ...(selection ? { selection_job_id: selection.id } : {}),
       });
+      // Where the project requires a different reviewer, the server leaves out
+      // the cases this member submitted and assigns the rest.
+      const left =
+        member && Array.isArray(made) ? choices[task].length - made.length : 0;
+      if (left > 0) {
+        const name =
+          state.members.find((m) => m.id === member)?.username || "This member";
+        ui.notice?.(
+          `Assigned ${made.length} of ${counted(choices[task].length, "case")}. ${left} left out: ${name} submitted ${left === 1 ? "it" : "them"}, and this project requires a different reviewer.`,
+        );
+      }
       state.selectedFiles.clear();
-      state.page = "work";
+      // Cases assigned from a ranking leave it, and the ranking stays on the page.
+      if (!selection) state.page = "work";
     },
     "Save assignment",
   );
@@ -534,7 +518,9 @@ export async function workAction(name, id, ui) {
             .join("") +
           (count ? '<option value="remove">Remove assignment</option>' : ""),
       ) +
-      (count ? `<p>${count} existing assignments will be replaced.</p>` : "") +
+      (count
+        ? `<p>${counted(count, "existing assignment")} will be replaced.</p>`
+        : "") +
       (!members.length
         ? "<p>Add a member with this role under Team first.</p>"
         : "");

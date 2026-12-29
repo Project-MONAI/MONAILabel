@@ -20,7 +20,6 @@ from pathlib import Path
 import httpx
 
 from monailabel.client.client import Client
-from monailabel.client.demo import run_demo
 from monailabel.client.verify import verify_export
 from monailabel.core import __version__
 from monailabel.core.errors import DomainError
@@ -32,10 +31,6 @@ def main() -> None:
     parser.add_argument("--version", action="version", version=f"MONAI Label {__version__}")
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("demo", help="Run the synthetic NIfTI learning/handoff verification")
-    commands.add_parser(
-        "seed", help="Create an unreviewed synthetic project for manual exploration"
-    )
     commands.add_parser("projects")
     login = commands.add_parser("login", help="Sign in and save a local session token")
     login.add_argument("--username", required=True)
@@ -81,10 +76,6 @@ def main() -> None:
             if args.command == "login":
                 client.login(args.username, getpass.getpass("Password: "), setup=args.setup)
                 result = {"signed_in": args.username}
-            elif args.command == "demo":
-                result = run_demo(client)
-            elif args.command == "seed":
-                result = client.post("/api/demo")
             elif args.command == "projects":
                 result = client.get("/api/projects")
             elif args.command == "wait":

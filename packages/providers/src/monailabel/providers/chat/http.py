@@ -11,6 +11,7 @@
 
 """Tool calling through native OpenAI/Claude APIs or compatible Chat Completions."""
 
+import hashlib
 import json
 import logging
 import os
@@ -27,6 +28,18 @@ from .config import CoordinatorConfig
 from .responses import parse_response, response_payload
 
 logger = logging.getLogger(__name__)
+
+# Current Claude models reject forced tool choice, so the requirement is stated instead.
+TOOL_REQUIRED = "A tool call is required for this step. Call one available tool now."
+THINKING = {"thinking", "redacted_thinking"}
+
+
+class Unavailable(DomainError):
+    """The coordinator could not answer; a transient failure may pass on retry."""
+
+    def __init__(self, message: str, *, transient: bool = False):
+        super().__init__(message, code="coordinator_unavailable", status=503)
+        self.transient = transient
 
 
 class HttpChat:
@@ -62,8 +75,16 @@ class HttpChat:
         key = self.key()
         native = self.config.provider == "anthropic"
         responses = self.config.provider == "openai"
+        omitted = 0
         if native:
-            payload = self._claude(messages, tools)
+            payload, omitted = self._claude(messages, tools)
+            if omitted:
+                logger.info(
+                    "Coordinator model=%s left out %s earlier reasoning block(s): the "
+                    "instructions, tools or earlier messages changed after they were produced",
+                    self.config.model_name,
+                    omitted,
+                )
         elif responses:
             payload = response_payload(self.config, messages, tools)
         else:
@@ -71,7 +92,8 @@ class HttpChat:
         if require_tool:
             if not tools:
                 raise DomainError("A required tool call needs at least one available tool.")
-            payload["tool_choice"] = {"type": "any"} if native else "required"
+            if not native:
+                payload["tool_choice"] = "required"
             if (
                 self.config.provider == "local"
                 and self.config.variant == "4b"
@@ -96,6 +118,20 @@ class HttpChat:
                 timeout=self.config.timeout, transport=self.transport, follow_redirects=False
             ) as client:
                 response = client.post(url, json=payload, headers=headers)
+                reset = False
+                if native and self._stale_thinking(response):
+                    # The API tied this reasoning to another request although its recorded
+                    # context matched. Resend once without it, as the API's diagnostic directs.
+                    stripped = self._claude(messages, tools, thinking=False)[0]["messages"]
+                    reset = stripped != payload["messages"]
+                    if reset:
+                        logger.warning(
+                            "Coordinator model=%s earlier reasoning was rejected as bound to "
+                            "another conversation; resent once without it",
+                            self.config.model_name,
+                        )
+                        payload["messages"] = stripped
+                        response = client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
                 if len(response.content) > 2_000_000:
                     raise ValueError("Response is too large")
@@ -136,7 +172,19 @@ class HttpChat:
                     status=502,
                 )
             if native:
-                parsed = self._parse_claude(result)
+                parsed = self._parse_claude(
+                    result,
+                    reset,
+                    context=self._context(payload["system"], payload["tools"], payload["messages"]),
+                    omitted=omitted,
+                )
+                if require_tool and not parsed.tool_calls and messages[-1].content != TOOL_REQUIRED:
+                    # Automatic tool choice does not guarantee a call: ask once more.
+                    return self.complete(
+                        [*messages, ChatMessage(role="user", content=TOOL_REQUIRED)],
+                        tools,
+                        require_tool=True,
+                    )
             elif responses:
                 parsed = parse_response(result)
             else:
@@ -158,6 +206,7 @@ class HttpChat:
                 if status >= 500
                 else "Check its model, API base URL, credentials and tool-calling support."
             )
+            exhausted = False
             if status == 429:
                 # Inspect only known error codes; upstream messages may contain private data.
                 try:
@@ -173,16 +222,21 @@ class HttpChat:
                     if exhausted
                     else "The API rate limit was reached. Wait before retrying."
                 )
-            raise DomainError(
+            if status in {400, 413} and self._context_overflow(error.response):
+                raise DomainError(
+                    "This conversation is too long for the assistant's model. Start a new "
+                    "conversation, or ask a narrower question.",
+                    code="coordinator_context_limit",
+                    status=422,
+                ) from None
+            raise Unavailable(
                 f"Coordinator endpoint returned HTTP {status}. {guidance}",
-                code="coordinator_unavailable",
-                status=503,
+                transient=status >= 500 or (status == 429 and not exhausted),
             ) from None
         except httpx.HTTPError:
-            raise DomainError(
+            raise Unavailable(
                 "Cannot reach the coordinator. Check its runtime or hosted endpoint.",
-                code="coordinator_unavailable",
-                status=503,
+                transient=True,
             ) from None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError, ValidationError):
             raise DomainError(
@@ -244,16 +298,79 @@ class HttpChat:
                 ToolCall(
                     id=call["id"],
                     name=call["function"]["name"],
-                    arguments=json.loads(call["function"]["arguments"]),
+                    # Some servers send "" for a tool that takes no arguments.
+                    arguments=json.loads(call["function"]["arguments"] or "{}"),
                 )
                 for call in calls
             ],
             metadata={"openai_tool_calls": calls} if calls else {},
         )
 
-    def _claude(self, messages: list[ChatMessage], tools: list[ToolDefinition]) -> dict[str, Any]:
+    @staticmethod
+    def _error_text(response: httpx.Response) -> str:
+        """Upstream error text for classification only; it is never logged or shown."""
+        try:
+            body = response.json()
+            detail = body.get("error", body)
+            if isinstance(detail, dict):
+                detail = f"{detail.get('message')} {detail.get('code')}"
+            return detail.casefold() if isinstance(detail, str) else ""
+        except (ValueError, AttributeError):
+            return ""
+
+    @classmethod
+    def _context_overflow(cls, response: httpx.Response) -> bool:
+        text = cls._error_text(response)
+        return any(
+            phrase in text
+            for phrase in (
+                "context length",
+                "context window",
+                "context_length_exceeded",
+                "prompt is too long",
+                "input tokens",
+                "token count",
+                "too many tokens",
+            )
+        )
+
+    @classmethod
+    def _stale_thinking(cls, response: httpx.Response) -> bool:
+        text = cls._error_text(response) if response.status_code == 400 else ""
+        return "signature" in text and "thinking" in text
+
+    @staticmethod
+    def _context(system: str, tools: list[dict[str, Any]], messages: list[dict[str, Any]]) -> str:
+        """Identify what Claude ties new reasoning to: instructions, tool set and prior messages.
+
+        Tools form a set keyed by name and JSON key order carries no meaning. Reasoning sent
+        in those messages is included, so a block is replayed only beside the blocks that
+        were present when it was produced.
+        """
+        canonical = json.dumps(
+            [system, sorted(tools, key=lambda tool: str(tool["name"])), messages],
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def _claude(
+        self, messages: list[ChatMessage], tools: list[ToolDefinition], *, thinking: bool = True
+    ) -> tuple[dict[str, Any], int]:
+        """Build the request, and count reasoning blocks left out for a changed context."""
+        system = "\n\n".join(m.content for m in messages if m.role == "system")
+        declared = [
+            {"name": t.name, "description": t.description, "input_schema": t.parameters}
+            for t in tools
+        ]
         wire: list[dict[str, Any]] = []
-        for message in messages:
+        omitted = 0
+        # Reasoning removed by an earlier recovery must stay out of later requests.
+        reset = max(
+            (i for i, m in enumerate(messages) if m.metadata.get("claude_thinking_reset")),
+            default=-1,
+        )
+        for index, message in enumerate(messages):
             if message.role == "system":
                 continue
             role = "user" if message.role == "tool" else message.role
@@ -267,7 +384,21 @@ class HttpChat:
                     }
                 )
             elif message.metadata.get("claude_content"):
-                blocks = message.metadata["claude_content"]  # type: ignore[assignment]
+                replayed: Any = message.metadata["claude_content"]
+                reasoning = sum(block["type"] in THINKING for block in replayed)
+                keep = thinking and index >= reset
+                if (
+                    keep
+                    and reasoning
+                    and message.metadata.get("claude_context")
+                    != self._context(system, declared, wire)
+                ):
+                    # Loading a skill changes the tool list, and Claude rejects reasoning
+                    # replayed under other instructions, tools or earlier messages. Leave
+                    # it out before sending; the text and tool calls stay exactly as received.
+                    keep = False
+                    omitted += reasoning
+                blocks = [block for block in replayed if keep or block["type"] not in THINKING]
             else:
                 if message.content:
                     blocks.append({"type": "text", "text": message.content})
@@ -279,19 +410,22 @@ class HttpChat:
                 wire[-1]["content"].extend(blocks)
             else:
                 wire.append({"role": role, "content": blocks})
-        return {
+        result: dict[str, Any] = {
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "system": "\n\n".join(m.content for m in messages if m.role == "system"),
+            "system": system,
             "messages": wire,
-            "tools": [
-                {"name": t.name, "description": t.description, "input_schema": t.parameters}
-                for t in tools
-            ],
+            "tools": declared,
         }
+        if tools:
+            # The coordinator executes one tool per response.
+            result["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
+        return result, omitted
 
     @staticmethod
-    def _parse_claude(result: dict[str, Any]) -> ChatMessage:
+    def _parse_claude(
+        result: dict[str, Any], reset: bool = False, *, context: str = "", omitted: int = 0
+    ) -> ChatMessage:
         if result.get("stop_reason") not in {"end_turn", "tool_use"}:
             raise ValueError("Unfinished response")
         blocks = result["content"]
@@ -303,5 +437,9 @@ class HttpChat:
                 for b in blocks
                 if b["type"] == "tool_use"
             ],
-            metadata={"claude_content": blocks},
+            # claude_context identifies the request these blocks answer. The two counters
+            # tell a planned omission from the recovery after a rejected request.
+            metadata={"claude_content": blocks, "claude_context": context}
+            | ({"claude_thinking_omitted": omitted} if omitted else {})
+            | ({"claude_thinking_reset": True} if reset else {}),
         )

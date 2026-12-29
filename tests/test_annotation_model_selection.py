@@ -18,7 +18,7 @@ from PIL import Image
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import DomainError
-from monailabel.core.models import Asset, Label, ModelRecord, Project
+from monailabel.core.models import Asset, Job, Label, ModelRecord, Project
 from monailabel.core.ports import Prediction
 
 
@@ -102,17 +102,26 @@ def test_nuclei_region_uses_compatible_model_and_preserves_saved_mask(
             tool_calls=[ToolCall(id="nuclei", name="annotate", arguments=arguments)],
         )
     ]
-    reply = client.post(
-        f"/api/projects/{project_id}/assistant",
-        {
-            "message": "Annotate this region for nuclie",
-            "context": {
-                "asset_id": asset_id,
-                "image_region": {"x": 4, "y": 5, "width": 8, "height": 6},
-            },
-        },
-    )
-    chosen = models[selected or "nvidia-astra"]
+    body = {
+        "message": "Annotate this region for nuclie",
+        "context": {
+            "asset_id": asset_id,
+            "image_region": {"x": 4, "y": 5, "width": 8, "height": 6},
+        }
+        # A model selected in the viewer is honoured without being typed again.
+        | ({"model_id": models[selected].id} if selected else {}),
+    }
+    if not selected:
+        # Nobody selected or named a model, and every model here is hosted: none is
+        # chosen for the person, nothing is sent and the refusal names no model.
+        refused = http.post(f"/api/projects/{project_id}/assistant", json=body)
+        assert refused.status_code == 422
+        assert refused.json()["code"] == "model_choice_required"
+        assert not any(model.name in refused.text for model in models.values())
+        assert calls == [] and service.store.list(Job, project_id) == []
+        return
+    reply = client.post(f"/api/projects/{project_id}/assistant", body)
+    chosen = models[selected]
     assert chosen.name in reply["message"]
     result = client.wait(reply["job_id"])
     assert calls == [((6, 8, 3), chosen.id, ["Background", "Nuclei"])]
@@ -161,6 +170,50 @@ def test_radiology_respects_project_choice_and_otherwise_defaults_to_astra(
     assert (
         service.models.select_for_targets(project, volume, ["Spleen"], models["nvidia-astra"].id)
         == models["nvidia-astra"].id
+    )
+
+
+@pytest.mark.parametrize(
+    "connected",
+    [
+        ("claude-fable",),
+        ("gemini-flash",),
+        ("gemini-flash", "claude-fable"),
+        ("gemini-flash", "claude-fable", "nvidia-astra"),
+    ],
+)
+def test_automatic_takes_whichever_hosted_preset_is_connected(http, pathology, connected):
+    """No provider's model is expected: a key of Anthropic or Google alone is enough."""
+    project_id, asset_id, models = pathology
+    service = http.app.state.services
+    names = {"claude-fable": "Claude Fable 5.2", "gemini-flash": "Gemini 3.8 Flash"}
+    presets = {"nvidia-astra": models["nvidia-astra"]}
+    with service.store.transaction() as session:
+        session.update(models["custom-claude"].model_copy(update={"archived": True}))
+        if "nvidia-astra" not in connected:
+            session.update(models["nvidia-astra"].model_copy(update={"archived": True}))
+        for key in connected:
+            if key in names:
+                presets[key] = models["nvidia-astra"].model_copy(
+                    update={"id": key, "name": names[key], "preset": key}
+                )
+                session.insert(presets[key])
+    # The presets' own order, whatever order they were connected in.
+    first = next(
+        presets[key] for key in ("nvidia-astra", "claude-fable", "gemini-flash") if key in connected
+    )
+    project = service.store.get(Project, project_id)
+    image = service.store.get(Asset, asset_id)
+    assert service.models.select_for_targets(project, image, ["Nuclei"], None) == first.id
+    # A volume of a project with no model chosen takes it before the local VISTA3D.
+    volume = image.model_copy(update={"kind": "volume3d"})
+    unset = project.model_copy(update={"annotation_model_id": None})
+    assert service.models.select_for_targets(unset, volume, ["Spleen"], None) == first.id
+    with service.store.transaction() as session:
+        for key in connected:
+            session.update(presets[key].model_copy(update={"archived": True}))
+    assert (
+        service.models.select_for_targets(unset, volume, ["Spleen"], None) == models["vista3d"].id
     )
 
 

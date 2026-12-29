@@ -17,9 +17,10 @@ from functools import cache
 from pathlib import Path
 
 import httpx
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from platformdirs import user_cache_path
 
+from monailabel.core.cancellation import poll
 from monailabel.core.errors import DomainError
 from monailabel.providers.vista3d import CHECKSUM, REVISION, WEIGHT_BYTES, WEIGHT_URL
 
@@ -33,7 +34,14 @@ def pretrained_weights() -> Path:
     )
     root.mkdir(parents=True, exist_ok=True)
     path = root / "model.pt"
-    with FileLock(str(root / "download.lock"), timeout=1800):
+    lock = FileLock(str(root / "download.lock"), timeout=1800)
+    try:
+        lock.acquire()
+    except Timeout as exc:
+        raise DomainError(
+            "Another VISTA3D download is still running. Retry when it finishes."
+        ) from exc
+    try:
         if not path.exists():
             temporary = root / "model.part"
             digest = hashlib.sha256()
@@ -45,6 +53,7 @@ def pretrained_weights() -> Path:
                 ):
                     response.raise_for_status()
                     for chunk in response.iter_bytes(1024 * 1024):
+                        poll()
                         size += len(chunk)
                         if size > WEIGHT_BYTES:
                             raise DomainError("VISTA3D download exceeded its pinned size.")
@@ -54,6 +63,10 @@ def pretrained_weights() -> Path:
                     raise DomainError("VISTA3D checkpoint checksum verification failed.")
                 temporary.chmod(0o444)
                 temporary.replace(path)
+            except httpx.HTTPError as exc:
+                raise DomainError(
+                    "Could not download the pinned VISTA3D checkpoint. Retry online."
+                ) from exc
             finally:
                 temporary.unlink(missing_ok=True)
         with path.open("rb") as stream:
@@ -62,4 +75,6 @@ def pretrained_weights() -> Path:
                 or hashlib.file_digest(stream, "sha256").hexdigest() != CHECKSUM
             ):
                 raise DomainError("Cached VISTA3D weights differ from the pinned checkpoint.")
+    finally:
+        lock.release()
     return path

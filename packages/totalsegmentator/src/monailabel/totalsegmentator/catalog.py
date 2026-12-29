@@ -45,5 +45,5 @@ def mapping(provider: str, labels: list[Label]) -> dict[int, int]:
         raise DomainError(f"{MODELS[provider][0]} does not support: " + ", ".join(missing))
     result = {label.id: names[normalize(label.name)] for label in labels if label.id}
     if len(set(result.values())) != len(result):
-        raise DomainError("Use only one project label for each anatomical structure.")
+        raise DomainError("Use only one project label for each TotalSegmentator label.")
     return result

@@ -16,13 +16,13 @@ import nibabel as nib
 import numpy as np
 from chat_fixture import request_tool
 from PIL import Image as PILImage
+from volume_fixture import learning_cycle, reference_mask
 
-from monailabel.client.demo import run_demo
 from monailabel.core.models import Asset, ModelRecord, Snapshot
 
 
 def test_full_learning_and_handoff(client, http, hosted_presets):
-    result = run_demo(client, report=lambda _: None)
+    result = learning_cycle(client)
     evaluation = client.get(f"/api/evaluations/{result['evaluation_id']}")
     assert evaluation["candidate"]["mean_dice"] > 0.98
     assert evaluation["baseline"]["mean_dice"] < 0.6
@@ -88,7 +88,7 @@ def test_revisions_decisions_and_snapshot_eligibility(client, http, seeded):
     assert snapshot["samples"][0]["revision"] == 1
     assert http.post(f"/api/assets/{asset['id']}/review", json=body).status_code == 409
     # Editing accepted work starts a new review cycle; the old snapshot is immutable.
-    reference = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
+    reference = reference_mask(asset["id"])
     new = client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 1, "mask": reference, "covered_labels": [0, 1, 2]},
@@ -175,7 +175,7 @@ def test_snapshot_excludes_partial_labels(client, http, seeded):
 
 
 def test_validation_lineage_cannot_leak(client, http):
-    result = run_demo(client, report=lambda _: None)
+    result = learning_cycle(client)
     service = http.app.state.services
     model = service.store.get(ModelRecord, result["model_id"])
     validation = next(

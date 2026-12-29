@@ -14,7 +14,11 @@ limitations under the License.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { generatedMasks } from "../../packages/server/src/monailabel/server/static/agents.js";
-import { modelTitle } from "../../packages/server/src/monailabel/server/static/ui.js";
+import {
+  assistantModel,
+  jobName,
+  modelTitle,
+} from "../../packages/server/src/monailabel/server/static/ui.js";
 import {
   activity,
   datasets,
@@ -124,6 +128,39 @@ test("review and cancellation controls match the current project permissions", (
       cancelCount,
     );
   }
+});
+
+test("a reviewer can cancel only the model comparison they started", () => {
+  const state = mixedState();
+  state.searches.activity = "";
+  state.pages.activity = 1;
+  state.activityFilter = "all";
+  state.roles = ["reviewer"];
+  state.cancellableAnnotationJobs = [];
+  state.user = { id: "reviewer-1" };
+  const job = (id, kind, user) => ({
+    id,
+    kind,
+    status: "running",
+    progress: 0,
+    created_at: "2025-01-01",
+    request: { user_id: user },
+  });
+  state.jobs = [
+    job("mine", "model_comparison", "reviewer-1"),
+    job("theirs", "model_comparison", "reviewer-2"),
+    job("other", "annotate", "reviewer-1"),
+  ];
+  const html = activity(state);
+  assert.deepEqual(
+    [...html.matchAll(/data-action="cancel" data-id="([^"]+)"/g)].map(
+      (match) => match[1],
+    ),
+    ["mine"],
+  );
+  // Without a known account nothing is offered.
+  state.user = null;
+  assert.ok(!activity(state).includes('data-action="cancel"'));
 });
 
 test("mixed samples share one paginated dataset table and selection", () => {
@@ -274,6 +311,25 @@ test("submitted units replace the full source and use the latest decision for ea
     pendingReviews(state, (a) => reviewStatus(state, a, latest)),
     [rows[1]],
   );
+
+  // One unit sent back needs changes; two need them.
+  const sentBack = (...annotations) => {
+    const index = reviewIndex(
+      units,
+      annotations.map((annotation_id) => ({
+        annotation_id,
+        verdict: "changes_requested",
+      })),
+    );
+    return reviewSummary(index, asset, (a) =>
+      index.decisionsByAnnotation.get(a.annotation_id),
+    );
+  };
+  assert.equal(
+    sentBack("first"),
+    "1 pending · 1 needs changes · 1 not submitted",
+  );
+  assert.equal(sentBack("first", "second"), "2 need changes · 1 not submitted");
 });
 
 test("pending reviews count submitted ranges separately, regardless of assignments or filters", () => {
@@ -361,6 +417,78 @@ test("video selections cannot be sent to fixed image evaluation endpoints", asyn
   assert.equal(called, false);
 });
 
+test("adding samples to an evaluation set names the cases and waits for confirmation", async () => {
+  const state = mixedState();
+  state.project = { id: "project" };
+  state.assets[3].name = "<b>Case 3</b>";
+  state.selectedFiles = new Set(state.assets.slice(0, 7).map((a) => a.id));
+  state.evaluationSets = [
+    { id: "set", name: "Held out", version: 4, member_groups: [] },
+  ];
+  state.evaluationVersions = [];
+  const calls = [];
+  const notices = [];
+  const dialogs = [];
+  const ui = {
+    state,
+    api: async (...call) => calls.push(call),
+    modal: (title, html, submit, label) =>
+      dialogs.push({ title, html, submit, label }),
+    notice: (text) => notices.push(text),
+    latestDecision: () => null,
+  };
+  const { document } = globalThis;
+  globalThis.document = { querySelector: () => ({}) };
+  try {
+    // The list of sets says how many samples the button would reserve.
+    await evaluationSetAction("evaluation-sets", null, ui);
+    assert.match(dialogs.pop().html, />Add 7 selected samples</);
+
+    await evaluationSetAction("evaluation-set-extend", "set", ui);
+    const { title, html, submit, label } = dialogs.pop();
+    assert.deepEqual(calls, []);
+    assert.equal(title, "Add 7 cases to Held out?");
+    assert.equal(label, "Reserve 7 cases");
+    assert.equal(html.match(/<li>/g).length, 6);
+    assert.match(html, /<li>Image 0<\/li>/);
+    assert.match(html, /<li>&lt;b&gt;Case 3&lt;\/b&gt;<\/li>/);
+    assert.match(html, /<li>and 2 more<\/li>/);
+    assert.match(
+      html,
+      /all samples of the same patient or slide become evaluation-only and cannot return to training/,
+    );
+
+    // Confirming reserves exactly the listed cases and returns to the sets.
+    const after = await submit();
+    assert.deepEqual(calls, [
+      [
+        "/projects/project/evaluation-sets/set/extend",
+        "POST",
+        {
+          base_version: 4,
+          asset_ids: [...state.selectedFiles],
+          include_all: true,
+        },
+      ],
+    ]);
+    assert.deepEqual(notices, ["7 cases reserved for evaluation in Held out."]);
+    after();
+    assert.equal(dialogs.pop().title, "Evaluation sets");
+
+    state.selectedFiles = new Set(["image-1"]);
+    await evaluationSetAction("evaluation-set-extend", "set", ui);
+    assert.equal(dialogs.pop().label, "Reserve 1 case");
+    state.selectedFiles = new Set();
+    await assert.rejects(
+      evaluationSetAction("evaluation-set-extend", "set", ui),
+      /Select image samples in Datasets first\./,
+    );
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.document = document;
+  }
+});
+
 test("training versions keep distinct labels across comparisons and agent choices", () => {
   const models = [
     { id: "alpha", name: "Spleen", learner_id: "ct", version: 17 },
@@ -371,4 +499,31 @@ test("training versions keep distinct labels across comparisons and agent choice
   assert.equal(modelTitle(models, "beta"), "Spleen · v2");
   assert.equal(modelTitle(models, "base"), "VISTA3D");
   assert.notEqual(modelTitle(models, "archived1"), modelTitle(models, "older"));
+});
+
+test("the assistant panel names the model answering in chat and where it runs", () => {
+  assert.equal(
+    assistantModel({
+      provider: "local",
+      model: "nvidia/NVIDIA-Nemotron-3-Nano-4B",
+    }),
+    "NVIDIA-Nemotron-3-Nano-4B · local",
+  );
+  assert.equal(
+    assistantModel({ provider: "openai", model: "gpt-6-astra" }),
+    "gpt-6-astra · OpenAI",
+  );
+  // A gateway's model path is kept whole: its prefix says who serves the model.
+  assert.equal(
+    assistantModel({ provider: "compatible", model: "aws/anthropic/claude" }),
+    "aws/anthropic/claude · custom endpoint",
+  );
+  assert.equal(assistantModel({ provider: "injected", model: "test" }), "test");
+  assert.equal(assistantModel(undefined), "");
+});
+
+test("Activity names the job that annotates an area of a slide", () => {
+  assert.equal(jobName("annotate_area"), "Area annotation");
+  // A kind without a name of its own is shown as its words.
+  assert.equal(jobName("some_new_kind"), "some new kind");
 });

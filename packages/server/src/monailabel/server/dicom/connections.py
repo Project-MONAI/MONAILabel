@@ -13,6 +13,7 @@
 
 import base64
 import json
+import logging
 from collections import Counter
 from typing import Literal
 
@@ -26,13 +27,15 @@ from monailabel.core.dicom import (
     RemoteDicomSeries,
 )
 from monailabel.core.errors import Cancelled, Conflict, DomainError
-from monailabel.core.models import Asset, DicomSeries, Job, JobStatus, Project, Split
+from monailabel.core.models import Asset, DicomSeries, Job, JobStatus, Project
 from monailabel.dicom.web import DicomwebClient, endpoint
 from monailabel.server.dicom.imports import prepare_series
-from monailabel.server.evaluation_sets import EvaluationSets
+from monailabel.server.evaluation_sets import EvaluationSets, cohort_split
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.secrets import Secrets
 from monailabel.server.storage import Artifacts, Store
+
+logger = logging.getLogger(__name__)
 
 
 def shortlist(rows: list[RemoteDicomSeries], limit: int, truncated: bool) -> DicomSearch:
@@ -224,9 +227,13 @@ class DicomConnections:
                                     )
                                 if groups:
                                     asset = asset.model_copy(update={"group_id": groups.pop()})
+                                # Later series follow a patient a percentage set divided.
+                                split = cohort_split(session, project_id, asset.group_id, assets)
+                                if split:
+                                    asset = asset.model_copy(update={"split": split})
                                 if any(
                                     a.group_id in {asset.group_id, series.study_uid}
-                                    and a.split != Split.POOL
+                                    and a.split != asset.split
                                     for a in assets
                                 ):
                                     raise Conflict(
@@ -249,6 +256,22 @@ class DicomConnections:
                             )
                 except DomainError as exc:
                     failed.append({"series_uid": ref.series_uid, "error": str(exc)})
+                except Cancelled:
+                    raise
+                except Exception:
+                    # One series the reader cannot handle must not discard the others.
+                    logger.exception(
+                        "DICOM import %s failed on series %s of %s",
+                        context.job_id,
+                        index + 1,
+                        len(selected),
+                    )
+                    failed.append(
+                        {
+                            "series_uid": ref.series_uid,
+                            "error": "This series could not be imported; inspect server logs.",
+                        }
+                    )
                 with self.store.transaction() as session:
                     job = session.get(Job, context.job_id)
                     if job.status == JobStatus.CANCELLED:

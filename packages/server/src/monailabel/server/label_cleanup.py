@@ -11,11 +11,13 @@
 
 """Remove deleted samples' unused structures without changing surviving label IDs."""
 
+import zlib
 from typing import Any
 
 import numpy as np
 
 from monailabel.core.colors import normalize
+from monailabel.core.geometry import label_counts
 from monailabel.core.models import Project
 from monailabel.server.storage import Artifacts, Session, referenced_assets
 
@@ -71,19 +73,38 @@ def prune_labels(
 
     def references(rows: list[Row], needed: set[int] | None = None) -> set[int]:
         used: set[int] = set()
-        for kind, _, data in rows:
+        for kind, identifier, data in rows:
             # Chat transcripts contain historical copies of whole projects. They do
             # not make every old label a live dependency of an unrelated sample.
-            if kind in {"Conversation", "ToolExecution", "JobLog"}:
+            # New label settings describe a label; they are no use of it.
+            if kind in {"Conversation", "ToolExecution", "JobLog", "LabelWork", "LabelCourse"}:
                 continue
             if kind == "Job" and not referenced_assets(data):
                 continue
             used.update(label_references(data, names))
+            if (
+                kind == "ReadingPair"
+                and not data.get("cancelled")
+                and not data.get("annotation_id")
+            ):
+                # Both readers still owe a mask for every structure in an open pair.
+                used.update(v for v in data.get("labels", []) if isinstance(v, int))
             if needed is not None and needed <= used:
                 return used
-            for key in ("mask_key", "fixture_key"):
-                if data.get(key):
-                    used.update(int(v) for v in np.unique(artifacts.array(data[key])))
+            value = data.get("mask_key")
+            if isinstance(value, str) and value.endswith(".json"):
+                # A video range is reviewed against its track document, not a voxel mask.
+                used.update(label_references(artifacts.json(value), names))
+            elif value:
+                used.update(int(v) for v in np.unique(artifacts.array(value)))
+            if kind == "MaskDraft":
+                # A private draft keeps its voxels outside the record and is not yet a revision.
+                packed = session.connection.execute(
+                    "SELECT mask FROM draft_content WHERE id=?", (identifier,)
+                ).fetchone()
+                if packed:
+                    voxels = np.frombuffer(zlib.decompress(packed[0]), dtype=np.uint8)
+                    used.update(int(v) for v in np.flatnonzero(label_counts(voxels)))
             if data.get("tracks_key"):
                 used.update(label_references(artifacts.json(data["tracks_key"]), names))
         return used
@@ -104,6 +125,12 @@ def prune_labels(
     labels = [label for label in project.labels if label.id not in obsolete]
     if labels == project.labels:
         return
+    # A removed label's New label settings go with it. Label IDs are never reused.
+    session.connection.executemany(
+        "DELETE FROM records WHERE kind IN ('LabelWork','LabelCourse') AND project_id=? "
+        "AND json_extract(data,'$.label_id')=?",
+        [(project.id, label_id) for label_id in obsolete],
+    )
     session.update(
         project.model_copy(
             update={

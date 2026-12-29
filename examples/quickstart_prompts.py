@@ -43,8 +43,12 @@ def workspace_data(case, data):
     story = case["workflow"]
     if case["context"] == "workspace":
         return data
+    step = case["id"].removeprefix(story["id"] + "-")
+    # Labels are named where masks are made. Images came without masks, so the project
+    # has no label until its first batch names one.
+    named = [] if (story["id"], step) == ("spleen", "batch") else story["labels"]
     labels = [{"id": 0, "name": "Background"}] + [
-        {"id": i, "name": name} for i, name in enumerate(story["labels"], 1)
+        {"id": i, "name": name} for i, name in enumerate(named, 1)
     ]
     ids = [label["id"] for label in labels]
     data["project"].update(name=story["name"], labels=labels)
@@ -114,7 +118,6 @@ def workspace_data(case, data):
                 }
             ]
     data["learners"] = []
-    step = case["id"].removeprefix(story["id"] + "-")
     if step in {"train", "compare", "results", "predict"}:
         data["learners"] = [
             {"id": "learner", "name": story["learner"], "recipe": story["recipe"], "label_ids": ids}

@@ -20,21 +20,38 @@ from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.evaluation import EvaluationReservation
 from monailabel.core.models import Asset, DecisionRequest, Project, ReviewDecision, Split, User
 from monailabel.core.video import (
+    MAX_MASK_FRAMES,
+    MAX_MASK_RUNS,
+    MaskKeyframe,
     TrackAnnotation,
     TrackDocument,
     TrackSubmission,
     VideoAsset,
     VideoImport,
     VideoMetadata,
+    mask_array,
+    mask_keyframe,
 )
-from monailabel.server.evaluation_sets import reserved, training_history
+from monailabel.server.evaluation_sets import cohort_split, reserved, training_history
 from monailabel.server.labels import imported_labels
 from monailabel.server.model_splits import refresh_percentage_sets
-from monailabel.server.review_units.decisions import decide_source_units
+from monailabel.server.review_units.decisions import (
+    check_reviewer,
+    check_seen,
+    decide_source_units,
+)
 from monailabel.server.storage import Artifacts, Store
 from monailabel.server.video.models import VideoEditor
 
 MAX_VIDEO_BYTES = 2 * 1024**3
+MASK_ORDER = (
+    "Put the pixel masks of each label in one track, after the rectangle and polygon tracks "
+    "and in label order."
+)
+MASK_FORM = (
+    "Store each pixel mask cropped to its pixels, only where it changes from the keyframe "
+    "before it, and end a mask track with a copy of its last mask marked outside."
+)
 
 
 def probe_video(path: Path) -> VideoMetadata:
@@ -134,6 +151,11 @@ class Videos:
             images = session.list(Asset, project_id)
             videos = session.list(VideoAsset, project_id)
             existing: list[Asset | VideoAsset] = [*images, *videos]
+            # Later clips follow a procedure a percentage evaluation set already divided.
+            if asset.split == Split.POOL:
+                split = cohort_split(session, project_id, asset.group_id, existing)
+                if split:
+                    asset = asset.model_copy(update={"split": split})
             groups, _ = reserved(session, project_id)
             if asset.group_id in groups and asset.split != Split.VALIDATION:
                 raise Conflict("This procedure is reserved for evaluation only.")
@@ -172,9 +194,52 @@ class Videos:
     @staticmethod
     def validate(document: TrackDocument, asset: VideoAsset, project: Project) -> None:
         labels = {label.id for label in project.labels if label.id}
+        masked: list[int] = []
+        shown = runs = 0
         for track in document.tracks:
             if track.label_id not in labels:
                 raise DomainError("A track uses a label outside this project.")
+            keys = track.keyframes
+            if not isinstance(keys[0], MaskKeyframe):
+                if masked:
+                    raise DomainError(MASK_ORDER)
+                continue
+            masked.append(track.label_id)
+            for index, key in enumerate(keys):
+                assert isinstance(key, MaskKeyframe)
+                earlier = keys[index - 1] if index else None
+                runs += len(key.rle)
+                # CVAT returns a mask in one form only, and a revision must come back
+                # from CVAT exactly as it was stored.
+                if key.outside:
+                    exact = (
+                        earlier is not None
+                        and not earlier.outside
+                        and key == earlier.model_copy(update={"frame": key.frame, "outside": True})
+                    )
+                else:
+                    stop = keys[index + 1].frame if index + 1 < len(keys) else asset.frames
+                    shown += max(0, stop - key.frame)
+                    exact = key == mask_keyframe(
+                        mask_array(key),
+                        key.frame,
+                        left=key.left,
+                        top=key.top,
+                        occluded=key.occluded,
+                    ) and (
+                        earlier is None or key != earlier.model_copy(update={"frame": key.frame})
+                    )
+                if not exact:
+                    raise DomainError(MASK_FORM)
+        if masked != sorted(set(masked)):
+            raise DomainError(MASK_ORDER)
+        if shown > MAX_MASK_FRAMES or runs > MAX_MASK_RUNS:
+            raise DomainError(
+                f"These tracks hold pixel masks on {shown} frames in {runs} runs of pixels. "
+                f"One revision keeps at most {MAX_MASK_FRAMES} mask frames and "
+                f"{MAX_MASK_RUNS} runs: remove masks, or use polygons for objects without holes."
+            )
+        for track in document.tracks:
             for key in track.keyframes:
                 if (
                     key.frame >= asset.frames
@@ -182,6 +247,8 @@ class Videos:
                     or key.box[3] > asset.height
                 ):
                     raise DomainError("Track geometry or frame is outside this video.")
+            if any(loss.stop > asset.frames for loss in track.losses):
+                raise DomainError("A tracking loss extends beyond this video.")
 
     def submit(
         self,
@@ -199,6 +266,14 @@ class Videos:
                     "This video has a newer submitted revision. Your viewer draft is preserved."
                 )
             self.validate(request.document, asset, session.get(Project, asset.project_id))
+            if decision:
+                # The revision under review is the one being replaced, if there is one.
+                reviewed = (
+                    session.get(TrackAnnotation, asset.annotation_id)
+                    if asset.annotation_id
+                    else None
+                )
+                check_reviewer(session, asset.project_id, reviewed, user.id)
             previous = (
                 TrackDocument.model_validate_json(
                     self.artifacts.read(
@@ -255,13 +330,21 @@ class Videos:
             asset = session.get(VideoAsset, asset_id)
             if asset.revision != revision or not asset.annotation_id:
                 raise Conflict("Review the current submitted video revision.")
+            check_reviewer(
+                session,
+                asset.project_id,
+                session.get(TrackAnnotation, asset.annotation_id),
+                user.id,
+            )
+            check_seen(session, asset.project_id, asset.annotation_id, request, user.id)
             decision = ReviewDecision(
                 project_id=asset.project_id,
                 asset_id=asset.id,
                 annotation_id=asset.annotation_id,
                 revision=revision,
                 reviewer_id=user.id,
-                **request.model_dump(),
+                verdict=request.verdict,
+                comment=request.comment,
             )
             session.insert(decision)
             decide_source_units(session, asset.project_id, asset.id, request, user.id)

@@ -43,8 +43,11 @@ from monailabel.core.models import (
     new_id,
 )
 from monailabel.core.ports import TrainingProgress, TrainingVolume, Volume, VolumeTrainer
+from monailabel.core.text import counted
 from monailabel.core.video import VideoAsset
 from monailabel.core.work import TrainingReadiness
+from monailabel.providers.sam import MODELS as SAM_MODELS
+from monailabel.providers.sam import PROMPT_PROTOCOL, VOLUME_TRAINING_ONLY, volume_scoring_only
 from monailabel.server.comparisons import Comparisons
 from monailabel.server.data import Datasets
 from monailabel.server.deletion import Deletion
@@ -55,8 +58,13 @@ from monailabel.server.models.anatomy import ANATOMY_MODELS
 from monailabel.server.models.anatomy import mapping as anatomy_mapping
 from monailabel.server.readiness import describe_run
 from monailabel.server.scoring import ValidationScorer
+from monailabel.server.selection import remote_model
+from monailabel.server.slides import VOLUME_RECIPE
 from monailabel.server.storage import Artifacts, Session, Store
 from monailabel.server.training_reports import TrainingReports
+
+# Records saved by earlier builds name a device and still load; a request cannot.
+NO_DEVICE_SETTING = "Models run on the GPU. Remove the device setting."
 
 
 class Learning:
@@ -75,7 +83,8 @@ class Learning:
         self.scorer, self.reports = scorer, reports
         self.recipes = models.recipes
 
-    def create(self, project_id: str, request: LearnerCreate) -> Learner:
+    def draft(self, project_id: str, request: LearnerCreate) -> Learner:
+        """The training setup that a request would create, checked and not saved."""
         project = self.store.get(Project, project_id)
         ids = request.label_ids
         parent = (
@@ -101,8 +110,14 @@ class Learning:
             raise DomainError("Choose at least one foreground target for this training setup.")
         if request.recipe in ANATOMY_MODELS - {"vista3d"} and parent is None:
             raise DomainError("Select TotalSegmentator base weights for fine-tuning.")
+        if request.recipe in SAM_MODELS and parent is None:
+            raise DomainError(
+                f"Select the {SAM_MODELS[request.recipe].name} base model to fine-tune."
+            )
+        if "device" in request.config:
+            raise DomainError(NO_DEVICE_SETTING)
         settings = dict(request.config)
-        if request.recipe == "nnunet-v2" and parent:
+        if request.recipe in ("nnunet-v2", *SAM_MODELS) and parent:
             settings = parent.config | settings
         if request.recipe == "monai-unet":
             if request.initial_model_id:
@@ -110,7 +125,11 @@ class Learning:
                 settings = parent.config | settings
             else:
                 layouts = {
-                    (len(a.spatial_shape), self.artifacts.array(a.image_key).shape[-1])
+                    # A whole slide is read as RGB regions; it has no array to inspect.
+                    (
+                        len(a.spatial_shape),
+                        3 if a.slide else self.artifacts.array(a.image_key).shape[-1],
+                    )
                     for a in self.store.list(Asset, project_id)
                 }
                 if self.store.list(VideoAsset, project_id):
@@ -137,18 +156,26 @@ class Learning:
             parent = self.models.get(project_id, request.initial_model_id)
             if parent.provider != request.recipe:
                 raise DomainError("Initial model must use the requested training recipe.")
-            if not inherited and parent.label_ids != [0] + [i for i in ids if i]:
+            # A promptable base has no targets of its own; its versions record theirs.
+            prompted_base = parent.provider in SAM_MODELS and parent.read_only
+            if not (inherited or prompted_base) and parent.label_ids != [0] + [i for i in ids if i]:
                 raise DomainError("Initial project model must use the same target mapping.")
-        learner = Learner(
+        name = request.name.strip()
+        if not name:
+            raise DomainError("Give this model a name to use in chat.")
+        return Learner(
             project_id=project_id,
             protocol_version=project.protocol_version,
-            name=request.name.strip(),
+            name=name,
             recipe=request.recipe,
             label_ids=[0] + [i for i in ids if i],
             config=config,
             initial_model_id=request.initial_model_id,
             inherit_targets=inherited,
         )
+
+    def create(self, project_id: str, request: LearnerCreate) -> Learner:
+        learner = self.draft(project_id, request)
         with self.store.transaction() as session:
             for old in session.list(Learner, project_id):
                 if old.archived:
@@ -177,10 +204,20 @@ class Learning:
                     raise DomainError(
                         "Another training setup has this name. Choose a different name."
                     )
-            if not learner.name:
-                raise DomainError("Give this model a name to use in chat.")
+            self._check_model_name(session, project_id, learner.id, learner.name)
             session.insert(learner)
         return learner
+
+    @staticmethod
+    def _check_model_name(session: Session, project_id: str, learner_id: str, name: str) -> None:
+        # Trained versions take the setup's name, so it must not match another model's.
+        if any(
+            model.learner_id != learner_id
+            and not model.archived
+            and model.name.strip().casefold() == name.casefold()
+            for model in session.list(ModelRecord, project_id)
+        ):
+            raise DomainError("Another model has this name. Choose a different name.")
 
     def update(self, project_id: str, identifier: str, request: LearnerUpdate) -> Learner:
         with self.store.transaction() as session:
@@ -200,6 +237,7 @@ class Learning:
                 for old in session.list(Learner, project_id)
             ):
                 raise DomainError("Another training setup has this name. Choose a different name.")
+            self._check_model_name(session, project_id, identifier, name)
             updated = learner.model_copy(
                 update={
                     "name": name,
@@ -284,7 +322,6 @@ class Learning:
             "patch_size",
             "learning_rate",
             "weight_decay",
-            "device",
             "seed",
             "spacing",
             "intensity_window",
@@ -352,6 +389,8 @@ class Learning:
             request.parent_model_id
             and (request.mode == TrainingMode.CONTINUE or len(label_ids) < 2)
             and request.label_ids is None
+            # A promptable base has no targets to adopt; the mode check explains the refusal.
+            and learner.recipe not in SAM_MODELS
         ):
             label_ids = self.models.get(project_id, request.parent_model_id).label_ids
         config = self.run_config(learner, project, label_ids, request.config)
@@ -413,8 +452,7 @@ class Learning:
             or not set(label_ids) <= {label.id for label in reference.labels}
         ):
             raise DomainError(
-                "The evaluation version must belong to this project and cover the training "
-                "structures."
+                "The evaluation version must belong to this project and cover the training labels."
             )
         snapshot = (
             self.store.get(Snapshot, request.snapshot_id)
@@ -480,6 +518,14 @@ class Learning:
         *,
         authorized_by: str | None = None,
     ) -> Job:
+        # Check an in-memory preview first: a rejected start must not save a split,
+        # snapshot or evaluation version.
+        run, preview, _ = self._prepare_run(
+            project_id, learner_id, request, authorized_by=authorized_by, preview=True
+        )
+        _, samples, _, _ = self._training_inputs(self.store.get(Project, project_id), run, preview)
+        with self.store.transaction() as session:
+            self._check_start(session, project_id, run, samples)
         training, _, evaluation_set_id = self._prepare_run(
             project_id, learner_id, request, authorized_by=authorized_by
         )
@@ -501,6 +547,8 @@ class Learning:
         self, project: Project, request: TrainRequest, snapshot: Snapshot
     ) -> tuple[dict[str, JsonValue], list[Sample], list[int], ModelRecord | None]:
         project_id = project.id
+        if "device" in request.config:
+            raise DomainError(NO_DEVICE_SETTING)
         config = self.recipes.validate(request.recipe, request.config)
         if (
             snapshot.project_id != project.id
@@ -543,7 +591,9 @@ class Learning:
         parent = None
         if request.parent_model_id:
             parent = self.models.get(project.id, request.parent_model_id)
-            pretrained_base = parent.provider in ANATOMY_MODELS and parent.read_only
+            pretrained_base = parent.read_only and (
+                parent.provider in ANATOMY_MODELS or parent.provider in SAM_MODELS
+            )
             inherited_targets = (
                 parent.provider in ANATOMY_MODELS
                 and parent.inherit_targets
@@ -564,12 +614,46 @@ class Learning:
                     raise DomainError("Previously trained labels changed; retrain from scratch.")
             if request.recipe == "pixel-gaussian":
                 samples = [s for s in samples if s.asset_id not in parent.training_assets]
+        if request.recipe in SAM_MODELS and (
+            parent is None or request.mode == TrainingMode.SCRATCH
+        ):
+            raise DomainError(
+                f"{SAM_MODELS[request.recipe].name} is fine-tuned from its base model or from "
+                "one of this model's versions. Choose which one to start from."
+            )
+        if request.recipe in SAM_MODELS and SAM_MODELS[request.recipe].volume:
+            # Known from the records alone, so no run is queued that cannot work.
+            if self.scorer.planar(project_id, samples):
+                raise DomainError(VOLUME_TRAINING_ONLY)
+            held_out = [s for s in snapshot.samples if s.split == Split.VALIDATION]
+            if snapshot.evaluation_requested and self.scorer.planar(project_id, held_out):
+                raise DomainError(volume_scoring_only(request.name))
+        if request.recipe in ("nnunet-v2", *ANATOMY_MODELS) and any(s.slide for s in samples):
+            # Known from the records alone, so no run is queued that cannot work.
+            raise DomainError(VOLUME_RECIPE)
         if not samples:
             raise DomainError(
                 "No new eligible training samples. Pool and validation data are excluded."
             )
 
         return config, samples, label_ids, parent
+
+    @staticmethod
+    def _check_start(
+        session: Session, project_id: str, request: TrainRequest, samples: list[Sample]
+    ) -> None:
+        if request.learner_id:
+            current_learner = session.get(Learner, request.learner_id)
+            if current_learner.archived:
+                raise Conflict("This model was deleted before training could start.")
+            if any(
+                job.kind == "train"
+                and job.status in {"queued", "running"}
+                and job.request.get("learner_id") == request.learner_id
+                for job in session.list(Job, project_id)
+            ):
+                raise Conflict("This model is already training. Wait for its current run.")
+        check_training(session, project_id, samples, request.learner_id)
 
     def train(self, project_id: str, request: TrainRequest, key: str | None = None) -> Job:
         project = self.store.get(Project, project_id)
@@ -579,21 +663,31 @@ class Learning:
         def work(context: JobContext) -> Outcome:
             context.log(
                 f"{request.name} · {request.recipe} · {request.mode.value} · "
-                f"{len(samples)} training samples from "
-                f"{len({s.asset_id for s in samples})} source files."
+                f"{counted(len(samples), 'training sample')} from "
+                f"{counted(len({s.asset_id for s in samples}), 'source file')}."
             )
             filters = snapshot.sample_filter
             if filters.source_ids or filters.asset_ids or filters.limit:
                 context.log(
                     "Training filters · "
-                    + (f"{len(filters.source_ids)} sources · " if filters.source_ids else "")
-                    + (f"{len(filters.asset_ids)} selected images · " if filters.asset_ids else "")
-                    + (f"limit {filters.limit} images · " if filters.limit else "")
-                    + f"{len(samples)} eligible training samples; evaluation unchanged."
+                    + (
+                        f"{counted(len(filters.source_ids), 'source')} · "
+                        if filters.source_ids
+                        else ""
+                    )
+                    + (
+                        f"{counted(len(filters.asset_ids), 'selected image')} · "
+                        if filters.asset_ids
+                        else ""
+                    )
+                    + (f"limit {counted(filters.limit, 'image')} · " if filters.limit else "")
+                    + f"{counted(len(samples), 'eligible training sample')}; evaluation unchanged."
                 )
             if config:
+                epochs, steps = config.get("epochs"), config.get("steps_per_epoch")
                 context.log(
-                    f"{config.get('epochs')} epochs × {config.get('steps_per_epoch')} steps · "
+                    f"{epochs} {'epoch' if epochs == 1 else 'epochs'} × "
+                    f"{steps} {'step' if steps == 1 else 'steps'} · "
                     + (
                         "automatic batch and patch sizes · "
                         if request.recipe == "nnunet-v2"
@@ -604,7 +698,11 @@ class Learning:
             progress = TrainingProgress(lambda value: context.progress(0.8 * value), context.log)
             context.log("Preparing training data and model weights.")
             state = self.artifacts.json(parent.state_key) if parent and parent.state_key else None
-            if parent and parent.provider in ANATOMY_MODELS and parent.read_only:
+            if (
+                parent
+                and parent.read_only
+                and (parent.provider in ANATOMY_MODELS or parent.provider in SAM_MODELS)
+            ):
                 state = {"format": f"{parent.provider}-base-v1"}
             trainer = self.recipes.trainer(request.recipe, config)
             if isinstance(trainer, VolumeTrainer):
@@ -675,18 +773,7 @@ class Learning:
             )
 
         def guard(session: Session) -> None:
-            if request.learner_id:
-                current_learner = session.get(Learner, request.learner_id)
-                if current_learner.archived:
-                    raise Conflict("This model was deleted before training could start.")
-                if any(
-                    job.kind == "train"
-                    and job.status in {"queued", "running"}
-                    and job.request.get("learner_id") == request.learner_id
-                    for job in session.list(Job, project.id)
-                ):
-                    raise Conflict("This model is already training. Wait for its current run.")
-            check_training(session, project.id, samples, request.learner_id)
+            self._check_start(session, project.id, request, samples)
             if snapshot.model_split_id:
                 current = session.get(ModelSplit, snapshot.model_split_id)
                 if current.version != snapshot.model_split_version:
@@ -699,13 +786,15 @@ class Learning:
             work,
             key,
             guard=guard,
+            # The account that authorized the snapshot it trains on.
+            user_id=snapshot.authorized_by,
         )
 
     def evaluation_readiness(
         self, project_id: str, request: EvaluateRequest, authorized_by: str
     ) -> EvaluationReadiness:
         try:
-            _, candidate, _, labels, reference, validation = self._prepare_evaluation(
+            _, candidate, baseline, labels, reference, validation = self._prepare_evaluation(
                 project_id, request, authorized_by, preview=True
             )
         except DomainError as error:
@@ -722,6 +811,7 @@ class Learning:
             else "project",
             label_ids=labels,
             sample_count=len(validation),
+            remote_models=[m.name for m in (candidate, baseline) if remote_model(m)],
         )
 
     def _prepare_evaluation(
@@ -732,6 +822,13 @@ class Learning:
         project = self.store.get(Project, project_id)
         candidate = self.models.get(project_id, request.candidate_id)
         baseline = self.models.get(project_id, request.baseline_id)
+        # Prompted models are scored with prompts derived from the reference, automatic
+        # models without any; the two are never measured against each other.
+        self.scorer.prompt_protocol(candidate, baseline)
+        for model in (candidate, baseline):
+            # Trainable recipes report a missing checkpoint when they run.
+            if model.provider not in self.recipes.catalog and not self.models.configured(model):
+                raise DomainError(f"{model.name} needs configuration before it can run.")
         shared = self.models.supported_labels(project, candidate) & self.models.supported_labels(
             project, baseline
         )
@@ -740,7 +837,7 @@ class Learning:
         targets = set(candidate.label_ids) - {0} or set(baseline.label_ids) - {0} or shared
         label_ids = request.label_ids or sorted(targets & shared)
         if not label_ids or len(set(label_ids)) != len(label_ids) or not set(label_ids) <= shared:
-            raise DomainError("Choose models with shared foreground structures to evaluate.")
+            raise DomainError("Choose models with shared foreground labels to evaluate.")
         candidate = self.models.for_labels(candidate, label_ids)
         baseline = self.models.for_labels(baseline, label_ids)
         set_id = request.evaluation_set_id
@@ -783,16 +880,38 @@ class Learning:
         *,
         authorized_by: str | None = None,
     ) -> Job:
+        # Check in memory first: a rejected request must not save a snapshot or version.
+        _, *compared, _, _, held_out = self._prepare_evaluation(
+            project_id, request, authorized_by, preview=True
+        )
+        outside = [model.name for model in compared if remote_model(model)]
+        if outside and not request.allow_remote:
+            raise DomainError(
+                f"This comparison would send {len(held_out):,} held-out "
+                f"{'case' if len(held_out) == 1 else 'cases'} to {' and '.join(outside)}, "
+                "outside this server. Confirm remote processing to go on.",
+                code="remote_confirmation_required",
+                status=428,
+            )
         project, candidate, baseline, label_ids, snapshot, validation = self._prepare_evaluation(
             project_id, request, authorized_by, preview=False
         )
+        protocol, window = self.scorer.prompt_protocol(candidate, baseline)
 
         def work(context: JobContext) -> Outcome:
             names = ", ".join(label.name for label in project.labels if label.id in label_ids)
             context.log(
-                f"Comparing {candidate.name} with {baseline.name} on {len(validation)} "
-                f"held-out cases. Structures: {names}."
+                f"Comparing {candidate.name} with {baseline.name} on "
+                f"{counted(len(validation), 'held-out case')}. Labels: {names}."
             )
+            if protocol:
+                context.log(self.scorer.describe(protocol, window))
+            if outside:
+                context.log(
+                    f"{' and '.join(outside)} {'runs' if len(outside) == 1 else 'run'} outside "
+                    "this server: the held-out images are sent there, as approved."
+                )
+            self.scorer.check_references(validation, label_ids, context.check_cancelled)
             scores = []
             comparisons = Comparisons(validation, self.artifacts)
             for index, model in enumerate((candidate, baseline)):
@@ -818,6 +937,7 @@ class Learning:
                     context.check_cancelled,
                     comparisons=comparisons,
                     baseline=index == 1,
+                    prompt_window=window,
                 )
                 scores.append(score)
                 context.log(f"{model.name}: mean Dice {score.mean_dice:.4f}.")
@@ -829,7 +949,8 @@ class Learning:
             candidate_score, baseline_score = scores
             context.log(
                 f"Mean Dice was {candidate_score.mean_dice:.4f} for the candidate "
-                f"and {baseline_score.mean_dice:.4f} for the baseline."
+                f"and {baseline_score.mean_dice:.4f} for the baseline"
+                + (f" under {protocol} prompts." if protocol else ".")
             )
             eligible = [
                 label
@@ -855,10 +976,19 @@ class Learning:
                 min_improvement=request.min_improvement,
                 validation_assets=[s.asset_id for s in validation],
                 cases=comparisons.results(),
+                prompt_protocol=protocol,
+                prompt_window=window,
             )
             return Outcome({"evaluation_id": evaluation.id}, [evaluation])
 
-        return self.jobs.submit("evaluate", project.id, request.model_dump(mode="json"), work, key)
+        return self.jobs.submit(
+            "evaluate",
+            project.id,
+            request.model_dump(mode="json"),
+            work,
+            key,
+            user_id=authorized_by,
+        )
 
     def promote(self, project_id: str, request: PromoteRequest) -> Promotion:
         with self.store.transaction() as session:
@@ -869,6 +999,15 @@ class Learning:
             candidate = session.get(ModelRecord, evaluation.candidate_id)
             if candidate.archived:
                 raise DomainError("Deleted models cannot be promoted.")
+            prompted = self.models.requires_spatial(candidate)
+            if prompted != self.models.requires_spatial(
+                session.get(ModelRecord, evaluation.baseline_id)
+            ) or evaluation.prompt_protocol != (PROMPT_PROTOCOL if prompted else None):
+                # Scores from different protocols say nothing about which model is better.
+                raise DomainError(
+                    "This evaluation did not score both models under the current prompt "
+                    "protocol. Evaluate the model against its baseline again before promoting."
+                )
             if project.version != request.base_version:
                 raise Conflict("Project defaults changed. Reload before promoting.")
             if len(set(request.label_ids)) != len(request.label_ids) or not set(
@@ -881,25 +1020,48 @@ class Learning:
                 project.defaults.get(label) != evaluation.baseline_id for label in request.label_ids
             ):
                 raise Conflict("Evaluate against the currently selected baseline before promotion.")
-            promotion = Promotion(
-                project_id=project_id,
+            return self.record_promotion(
+                session,
+                project,
+                evaluation.candidate_id,
+                request.label_ids,
                 evaluation_id=evaluation.id,
-                model_id=evaluation.candidate_id,
-                label_ids=request.label_ids,
-                previous_defaults=project.defaults,
-                project_version=project.version + 1,
             )
-            session.insert(promotion)
-            session.update(
-                project.model_copy(
-                    update={
-                        "defaults": project.defaults
-                        | {label: evaluation.candidate_id for label in request.label_ids},
-                        "version": promotion.project_version,
-                    }
-                )
+
+    @staticmethod
+    def record_promotion(
+        session: Session,
+        project: Project,
+        model_id: str,
+        label_ids: list[int],
+        *,
+        evaluation_id: str | None = None,
+        comparison_id: str | None = None,
+    ) -> Promotion:
+        """Make a model the labels' default and keep what a rollback restores.
+
+        The caller has decided that the model may take over, against this project version,
+        and names the evaluation or the New label comparison that it decided on.
+        """
+        promotion = Promotion(
+            project_id=project.id,
+            evaluation_id=evaluation_id,
+            comparison_id=comparison_id,
+            model_id=model_id,
+            label_ids=label_ids,
+            previous_defaults=project.defaults,
+            project_version=project.version + 1,
+        )
+        session.insert(promotion)
+        session.update(
+            project.model_copy(
+                update={
+                    "defaults": project.defaults | dict.fromkeys(label_ids, model_id),
+                    "version": promotion.project_version,
+                }
             )
-            return promotion
+        )
+        return promotion
 
     def rollback(self, promotion_id: str) -> Project:
         with self.store.transaction() as session:

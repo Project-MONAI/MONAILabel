@@ -13,6 +13,7 @@
 
 from monailabel.core.models import Label, ModelRecord
 from monailabel.providers.vista3d import mapping as vista_mapping
+from monailabel.providers.vista3d import names as vista_names
 from monailabel.providers.vista3d import targets as vista_targets
 from monailabel.totalsegmentator.catalog import MODELS as TOTAL_MODELS
 from monailabel.totalsegmentator.catalog import mapping as total_mapping
@@ -28,6 +29,12 @@ def inherited(model: ModelRecord) -> bool:
 
 def targets(provider: str) -> dict[str, int]:
     return vista_targets() if provider == "vista3d" else total_targets(provider)
+
+
+def names(provider: str) -> list[str]:
+    """What a pretrained model segments, as a person reads it: "Vertebrae L5", "Kidney left"."""
+    spelled = vista_names() if provider == "vista3d" else targets(provider)
+    return [(shown := name.replace("_", " "))[:1].upper() + shown[1:] for name in spelled]
 
 
 def supports(provider: str, name: str) -> bool:

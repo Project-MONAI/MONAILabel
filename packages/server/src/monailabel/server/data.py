@@ -49,6 +49,7 @@ MAX_VOXELS = 64 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16 * 1024 * 1024
 MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_NIFTI_BYTES = 256 * 1024 * 1024
+IMAGE_FORMATS = ("PNG", "JPEG", "TIFF")
 
 
 def decode_image(name: str, content: bytes) -> tuple[Image, list[list[float]] | None]:
@@ -56,7 +57,8 @@ def decode_image(name: str, content: bytes) -> tuple[Image, list[list[float]] | 
         if len(content) > MAX_FILE_BYTES:
             raise DomainError("Image file exceeds 128 MiB.", status=413)
         if name.lower().endswith((".nii", ".nii.gz")):
-            if name.lower().endswith(".gz"):
+            # Trust the bytes, not the name: a compressed volume is often saved as .nii.
+            if content.startswith(b"\x1f\x8b"):
                 with gzip.GzipFile(fileobj=io.BytesIO(content)) as stream:
                     content = stream.read(MAX_NIFTI_BYTES + 1)
                 if len(content) > MAX_NIFTI_BYTES:
@@ -78,17 +80,31 @@ def decode_image(name: str, content: bytes) -> tuple[Image, list[list[float]] | 
             if not np.isfinite(result).all():
                 raise DomainError("Image contains NaN or infinite values.")
             return result, cast(list[list[float]], affine.tolist())
-        with PILImage.open(io.BytesIO(content)) as image:
+        # Only the documented formats: other Pillow decoders (EPS runs Ghostscript) stay closed.
+        with PILImage.open(io.BytesIO(content), formats=IMAGE_FORMATS) as image:
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise DomainError("Image exceeds the local service pixel limit.")
-            result = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+            if image.mode == "F" or image.mode.startswith("I"):
+                # 16-bit, 32-bit and float pixels would clip to white as 8-bit RGB. Their
+                # range is acquisition-specific, so show the values this image uses.
+                values = np.asarray(image, dtype=np.float32)
+                if not np.isfinite(values).all():
+                    raise DomainError("Image contains NaN or infinite values.")
+                low, span = values.min(), values.max() - values.min()
+                values = (values - low) / span if span > 0 else np.zeros_like(values)
+                result = np.repeat(values[..., None], 3, axis=2)
+            else:
+                result = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
         return result, None
     except PILImage.DecompressionBombError as exc:
         raise DomainError("Image exceeds the local service pixel limit.", status=413) from exc
     except DomainError:
         raise
-    except (ValueError, OSError, EOFError, nib.filebasedimages.ImageFileError) as exc:
-        raise DomainError("Could not read this image. Import PNG/JPEG or scalar NIfTI-1.") from exc
+    except Exception as exc:
+        # Parsers raise many types on damaged or unsupported bytes; none is a server fault.
+        raise DomainError(
+            "Could not read this image. Import PNG/JPEG/TIFF or scalar NIfTI-1."
+        ) from exc
 
 
 def nifti_bytes(array: np.ndarray, affine: list[list[float]], source: bytes | None = None) -> bytes:
@@ -115,6 +131,14 @@ def validate_mask(mask: object, asset: Asset, project: Project) -> Mask:
     return values.astype(np.uint8)
 
 
+class Unscanned(Exception):
+    """A snapshot attempt met masks that were not yet restricted to its labels."""
+
+    def __init__(self, keys: list[str], required: frozenset[int]):
+        super().__init__()
+        self.keys, self.required = keys, required
+
+
 class Datasets:
     def __init__(self, store: Store, artifacts: Artifacts):
         self.store, self.artifacts = store, artifacts
@@ -134,9 +158,7 @@ class Datasets:
             if request.structure_guide is not None:
                 ids = {label.id for label in project.labels if label.id}
                 if request.structure_guide.keys() - ids:
-                    raise DomainError(
-                        "Choose current foreground structures for annotation guidance."
-                    )
+                    raise DomainError("Choose current foreground labels for annotation guidance.")
                 guide = {k: v.strip() for k, v in request.structure_guide.items() if v.strip()}
             updated = project.model_copy(
                 update={
@@ -180,6 +202,11 @@ class Datasets:
             source_key=self.artifacts.put(content),
             source_labels=sorted({normalize(name) for name in source_labels or []}),
         )
+        return self.register(project_id, request, asset)
+
+    def register(self, project_id: str, request: ImageMetadata, asset: Asset) -> Asset:
+        """Record a stored image under the project's grouping, split and evaluation rules."""
+        image_key = asset.image_key
         with self.store.transaction() as session:
             existing = session.list(Asset, project_id)
             if request.group_id is None:
@@ -269,9 +296,54 @@ class Datasets:
         preview: bool = False,
         validation_only: bool = False,
     ) -> Snapshot:
+        # Reading whole masks under the write lock stalls every other request. Masks are
+        # immutable, so scan the ones an attempt asks for here and repeat the attempt.
+        restricted: dict[tuple[str, frozenset[int]], str] = {}
+        while True:
+            try:
+                return self._snapshot(
+                    project_id,
+                    label_ids,
+                    restricted,
+                    request=request,
+                    authorized_by=authorized_by,
+                    learner_id=learner_id,
+                    validation_percentage=validation_percentage,
+                    external_validation=external_validation,
+                    parent_model_id=parent_model_id,
+                    preview=preview,
+                    validation_only=validation_only,
+                )
+            except Unscanned as pending:
+                for key in pending.keys:
+                    mask = self.artifacts.array(key)
+                    if set(np.unique(mask)) <= pending.required:
+                        restricted[key, pending.required] = key
+                        continue
+                    kept = np.where(np.isin(mask, list(pending.required)), mask, 0)
+                    restricted[key, pending.required] = self.artifacts.put_array(
+                        kept.astype(np.uint8)
+                    )
+
+    def _snapshot(
+        self,
+        project_id: str,
+        label_ids: list[int] | None,
+        restricted: dict[tuple[str, frozenset[int]], str],
+        *,
+        request: SnapshotRequest | None,
+        authorized_by: str | None,
+        learner_id: str | None,
+        validation_percentage: int,
+        external_validation: bool,
+        parent_model_id: str | None,
+        preview: bool,
+        validation_only: bool,
+    ) -> Snapshot:
         request = request or SnapshotRequest(label_ids=label_ids)
         if request.allow_unreviewed_training and not authorized_by:
             raise DomainError("A project manager must authorize unreviewed training labels.")
+        unscanned: list[str] = []
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
             required = (
@@ -310,7 +382,9 @@ class Datasets:
                 if validation_only and asset.split != Split.VALIDATION:
                     continue
                 split = assignments.get(asset.id) if assignments is not None else asset.split
-                if split is None or split == Split.POOL or not asset.annotation_id:
+                # A whole slide has accepted regions and never a submission of its own.
+                slide = isinstance(asset, Asset) and asset.slide is not None
+                if split is None or split == Split.POOL or not (asset.annotation_id or slide):
                     continue
                 if (
                     learner_id
@@ -324,7 +398,7 @@ class Datasets:
                     if units:
                         samples.extend(units)
                         continue
-                if not isinstance(asset, Asset):
+                if not isinstance(asset, Asset) or not asset.annotation_id:
                     continue
                 annotation = session.get(Annotation, asset.annotation_id)
                 if annotation.regions:
@@ -352,12 +426,11 @@ class Datasets:
                     ):
                         continue
                 mask_key = annotation.mask_key
-                if (
-                    not preview
-                    and not set(np.unique(mask := self.artifacts.array(mask_key))) <= required
-                ):
-                    filtered = np.where(np.isin(mask, list(required)), mask, 0).astype(np.uint8)
-                    mask_key = self.artifacts.put_array(filtered)
+                if not preview:
+                    if (mask_key, frozenset(required)) not in restricted:
+                        unscanned.append(mask_key)
+                        continue
+                    mask_key = restricted[mask_key, frozenset(required)]
                 samples.append(
                     Sample(
                         asset_id=asset.id,
@@ -374,11 +447,13 @@ class Datasets:
                         annotation_id=annotation.id,
                     )
                 )
+            if unscanned:
+                raise Unscanned(unscanned, frozenset(required))
             if validation_only:
                 if not samples:
                     if any(case.split == Split.VALIDATION for case in sources):
                         raise DomainError(
-                            "Held-out cases need accepted labels for the selected structures."
+                            "Held-out cases need accepted masks of the selected labels."
                         )
                     raise DomainError(
                         "No held-out cases are available. Import evaluation images and labels "

@@ -24,13 +24,29 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
     ? openLink(tokens, index, options, env, renderer)
     : renderer.renderToken(tokens, index, options);
 };
+// The workspace content policy blocks inline styles, so a column's alignment
+// is a class instead of the style attribute markdown-it writes.
+for (const rule of ["th_open", "td_open"])
+  markdown.renderer.rules[rule] = (tokens, index, options, env, renderer) => {
+    const token = tokens[index];
+    const align = token
+      .attrGet("style")
+      ?.match(/^text-align:(left|center|right)$/)?.[1];
+    if (align) {
+      token.attrs = token.attrs.filter(([name]) => name !== "style");
+      token.attrJoin("class", `align-${align}`);
+    }
+    return renderer.renderToken(tokens, index, options);
+  };
 
 export const renderMarkdown = (text) => markdown.render(String(text ?? ""));
 
-export function chatContent(text, user = false) {
+// Plain text is for people's own messages and for lines the workspace composes,
+// which can contain file, model and case names.
+export function chatContent(text, plain = false) {
   const node = document.createElement("div");
   node.className = "chat-content";
-  if (user) {
+  if (plain) {
     node.classList.add("chat-plain");
     node.textContent = text;
     return node;

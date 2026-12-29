@@ -23,6 +23,10 @@ from monailabel.core.ports import Mask
 
 Binary = NDArray[np.bool_]
 
+# A slice out of line with the slice before it and the slice after it.
+DROPPED = "Area at most half of both neighboring slices"
+JUMPED = "Area at least twice both neighboring slices"
+
 
 def planes(mask: Mask, edit: MaskOperation) -> Mask:
     stack = np.moveaxis(mask, edit.axis, 0) if mask.ndim == 3 else mask[None, ...]
@@ -39,6 +43,11 @@ def inspect(mask: Mask, edit: MaskOperation) -> list[Finding]:
         return [Finding(index=edit.first, text="Empty in selected scope")]
     findings = []
     previous = 0
+
+    def size(n: int) -> int:
+        """The label's area on a slice of the scope, and nothing outside the scope."""
+        return int(areas[n]) if 0 <= n < len(areas) else 0
+
     for n in range(int(occupied[0]), int(occupied[-1]) + 1):
         index = n + edit.first
         plane = stack[n] == edit.label_id
@@ -54,8 +63,17 @@ def inspect(mask: Mask, edit: MaskOperation) -> list[Finding]:
             if previous:
                 flag("Gap between annotated slices", stack[n - 1] == edit.label_id)
         else:
-            if previous and max(previous, area) >= 2 * min(previous, area):
-                flag("Area changed by at least 2×")
+            # A label narrows to nothing at both ends, so its area there halves or doubles
+            # from one slice to the next on any good mask. A slice is compared with both
+            # neighbors instead: a taper rises or falls and is never out of line with both.
+            before, after = size(n - 1), size(n + 1)
+            if before and after:
+                if 2 * area <= min(before, after):
+                    flag(DROPPED)
+                # A slice between the first and last slices of a short label is larger than
+                # both for the same reason, so a neighbor that is an end does not count.
+                elif area >= 2 * max(before, after) and size(n - 2) and size(n + 2):
+                    flag(JUMPED)
             if area >= plane.size * 0.9:
                 flag("Covers at least 90% of slice")
             regions, count = ndimage.label(plane)
@@ -124,7 +142,7 @@ def transform(mask: Mask, edit: MaskOperation, affine: list[list[float]] | None)
                     raise DomainError("Pick an object on the image.")
                 n = point.pop(edit.axis) - edit.first if mask.ndim == 3 else 0
                 if not 0 <= n < len(binary) or not binary[n, point[0], point[1]]:
-                    raise DomainError("Pick the target structure within the selected range.")
+                    raise DomainError("Pick the target label within the selected range.")
                 key = tuple([n, *point] if target.ndim == 3 else point)
                 target[labels == labels[key]] = False
     elif op == "fill":

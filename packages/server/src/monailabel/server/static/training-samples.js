@@ -13,7 +13,7 @@ limitations under the License.
 
 import { reviewItems } from "./review-items.js";
 import { paginationButton } from "./icons.js";
-import { escapeHTML as esc } from "./ui.js";
+import { counted, escapeHTML as esc } from "./ui.js";
 
 export function trainingSamples() {
   return `<details data-sample-filters><summary>Filter samples</summary><p class="muted" data-sample-filter-summary>All reviewed and accepted samples.</p><label>Annotation status<select name="training_labels"><option value="reviewed">Reviewed and accepted</option><option value="predictions">Include unreviewed predictions (experimental)</option></select></label><div id="training-note" hidden><p class="muted">Predictions may contain mistakes. Evaluation still requires accepted annotations.</p><label>Training note (optional)<input name="training_note" maxlength="1000"></label></div><label>Samples<select name="training_scope"><option value="all">All matching samples</option><option value="selected">Selected samples</option></select></label><div data-training-selection hidden><label>Find samples<input type="search" data-training-search placeholder="Search sample names"></label><div class="training-sample-picker" data-training-images></div></div><label>Sample limit<input name="training_limit" type="number" min="1" max="10000" step="1" placeholder="All matching samples"></label><small>Filters apply to training only. Evaluation samples stay separate; limits keep related samples together.</small><div hidden data-training-values></div></details>`;
@@ -24,8 +24,9 @@ export function bindTrainingSamples(form, { state, learner, latestDecision }) {
   const record = state.modelSplits.find((s) => s.learner_id === learner.id);
   const selected = new Set(state.selectedFiles);
   const imageList = host.querySelector("[data-training-images]");
+  // A whole slide has no annotation of its own, only those of its regions.
   const annotated = [...state.assets, ...(state.videos || [])].filter(
-    (a) => a.annotation_id,
+    (a) => a.annotation_id || (a.slide && state.unitsByAsset.has(a.id)),
   );
   const accepted = new Set(
     reviewItems(state)
@@ -88,9 +89,11 @@ export function bindTrainingSamples(form, { state, learner, latestDecision }) {
     const summary = [
       predictions ? "Includes unreviewed predictions" : "Reviewed and accepted",
     ];
-    if (picking) summary.push(`${chosen.length} selected samples`);
+    if (picking) summary.push(counted(chosen.length, "selected sample"));
     if (form.elements.training_limit.value)
-      summary.push(`up to ${form.elements.training_limit.value} samples`);
+      summary.push(
+        `up to ${counted(Number(form.elements.training_limit.value), "sample")}`,
+      );
     host.querySelector("[data-sample-filter-summary]").textContent =
       summary.join(" · ");
   };

@@ -19,12 +19,20 @@ from starlette.datastructures import UploadFile
 from starlette.types import Message
 
 from monailabel.core.errors import DomainError
+from monailabel.core.geometry import region_pixels, region_slice
 from monailabel.core.models import Annotation, Asset, ReviewDecision, ReviewRequest
-from monailabel.core.review_units import FrameScope, ReviewUnit, UnitAnnotation, UnitDecision
+from monailabel.core.review_units import (
+    FrameScope,
+    RegionScope,
+    ReviewUnit,
+    UnitAnnotation,
+    UnitDecision,
+)
 from monailabel.core.video import TrackDocument
 from monailabel.server.access import Principal, Service, authorize
 from monailabel.server.review_units import ReviewUnits
 from monailabel.server.review_units.video import TrackTimeline, timeline
+from monailabel.server.uploads import recheck
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
@@ -74,6 +82,28 @@ def preview(
     return Response(content, media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
 
+@router.get("/review-units/{unit_id}/region-mask")
+def region_mask(
+    unit_id: str, service: Service, base_revision: int = Query(ge=1, le=2**31)
+) -> Response:
+    """Class IDs of a region's own pixels, row by row from its top left corner."""
+    from monailabel.server.review_units.preview import current_reference
+
+    unit = service.store.get(ReviewUnit, unit_id)
+    ref = current_reference(service.store, unit, base_revision)
+    if not isinstance(ref.scope, RegionScope):
+        raise DomainError("Only image regions have a label map.")
+    mask = service.artifacts.array(ref.mask_key)
+    if service.store.get(Asset, unit.asset_id).slide is None:
+        # The stored label map of an ordinary image has the size of the image.
+        mask = mask[region_slice(ref.scope.region)]
+    return Response(
+        np.where(region_pixels(ref.scope.region), mask, 0).astype(np.uint8).tobytes(),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @router.get("/review-units/{unit_id}/annotations")
 def annotations(unit_id: str, service: Service) -> list[UnitAnnotation]:
     record = service.store.get(ReviewUnit, unit_id)
@@ -120,6 +150,7 @@ async def submit_regions(
         if len(content) != expected:
             raise DomainError("The mask must match the full source image geometry.")
         mask = np.frombuffer(content, dtype=np.uint8).reshape(asset.spatial_shape)
+        await run_in_threadpool(recheck, request, service, user, asset.project_id, "annotate")
         return await run_in_threadpool(
             service.annotations.review,
             asset_id,

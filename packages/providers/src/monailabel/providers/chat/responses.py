@@ -58,6 +58,8 @@ def response_payload(
     }
     if config.model_name.rsplit("/", 1)[-1].startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
         result["reasoning"] = {"effort": "medium" if config.thinking else "low"}
+        # Without server-side storage, replayed reasoning items need their encrypted content.
+        result["include"] = ["reasoning.encrypted_content"]
     elif config.temperature is not None:
         result["temperature"] = config.temperature
     return result
@@ -77,7 +79,7 @@ def parse_response(result: dict[str, Any]) -> ChatMessage:
                 ToolCall(
                     id=item["call_id"],
                     name=item["name"],
-                    arguments=json.loads(item["arguments"]),
+                    arguments=json.loads(item["arguments"] or "{}"),
                 )
             )
         elif item["type"] == "message":

@@ -17,35 +17,121 @@ import subprocess
 import zipfile
 
 import numpy as np
+from PIL import Image as PILImage
+from pydantic import ValidationError
 
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import Job, ModelRecord, Project
 from monailabel.core.ports import ToolDetector, VideoTracker, VideoTrackingResult
 from monailabel.core.video import (
+    MASK_NEEDED,
+    MAX_MASK_RUNS,
+    TRACKING_PATIENCE,
+    LossReason,
+    MaskKeyframe,
     PolygonKeyframe,
+    TrackingLoss,
     TrackKeyframe,
     VideoAsset,
     VideoDetectionProvenance,
     VideoFindTrackingRequest,
     VideoInteractiveRequest,
     VideoKeyframe,
+    VideoMetadata,
     VideoTrackingProposal,
     VideoTrackingRequest,
+    mask_array,
+    mask_keyframe,
+    mask_pixels,
 )
-from monailabel.providers.sam import MODELS
+from monailabel.providers.sam import MODELS, propagation_refusal
 from monailabel.providers.tool_detection import RemoteToolDetector
-from monailabel.providers.video_geometry import box_from_mask, mask_png, polygon_from_mask
+from monailabel.providers.video_geometry import (
+    box_from_mask,
+    mask_png,
+    outline_loss,
+    polygon_from_mask,
+)
 from monailabel.providers.vision import VISION_PROVIDERS
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.models import Models
 from monailabel.server.storage import Artifacts, Store
 from monailabel.server.video.models import VideoEditor
 
+LOSS_REASONS: dict[LossReason, str] = {
+    "absent": "it is hidden or has left the view",
+    "collapsed": "its mask shrank to almost nothing",
+    "expanded": "its mask jumped onto a much larger region",
+}
+
+
+SHAPES: dict[str, type[VideoKeyframe]] = {
+    "box": TrackKeyframe,
+    "polygon": PolygonKeyframe,
+    "mask": MaskKeyframe,
+}
+
+
+def as_masks(
+    keyframes: list[VideoKeyframe], masks: dict[int, bytes], always: bool
+) -> tuple[list[VideoKeyframe], int] | None:
+    """The result as pixel masks, and on how many frames a polygon would not show it.
+
+    Nothing when the result can stay as it is: a polygon result is turned into masks only
+    when one of its frames needs one, and a result without stored masks cannot be.
+    """
+    converted: list[VideoKeyframe] = []
+    needing = 0
+    try:
+        for key in keyframes:
+            if key.outside:
+                # An outside keyframe repeats the mask it ends, as a polygon's does.
+                converted.append(
+                    converted[-1].model_copy(update={"frame": key.frame, "outside": True})
+                )
+                continue
+            if isinstance(key, MaskKeyframe):
+                converted.append(key)
+                continue
+            with PILImage.open(io.BytesIO(masks[key.frame])) as image:
+                pixels = np.asarray(image.convert("L")) > 0
+            needing += outline_loss(pixels.astype(np.uint8)) > MASK_NEEDED
+            converted.append(mask_keyframe(pixels, key.frame, occluded=key.occluded))
+    except (KeyError, IndexError, OSError):
+        # No stored mask for a frame, or one that is not an image: nothing to turn into masks.
+        # A request for masks is then refused where the result's shape is checked.
+        return None
+    except (ValueError, ValidationError) as exc:
+        if not always:
+            return None
+        raise DomainError(
+            "A tracked mask is too detailed to keep as a pixel mask. "
+            "Track a shorter range or correct the starting mask."
+        ) from exc
+    if not always and not needing:
+        return None
+    if sum(len(key.rle) for key in converted if isinstance(key, MaskKeyframe)) > MAX_MASK_RUNS // 2:
+        raise DomainError("Mask proposal exceeds the geometry limit. Use a shorter frame range.")
+    return converted, needing
+
+
+def range_refusal(model: ModelRecord) -> str | None:
+    """Why this model cannot track a range of frames, when it is a fine-tuned version.
+
+    Tracking runs the base model; a request naming a fine-tuned version is refused
+    instead of being answered by other weights. The editor page shows the same sentence
+    in place of the control.
+    """
+    if model.state_key and model.provider in MODELS:
+        return propagation_refusal(model.provider, model.name)
+    return None
+
 
 class VideoTracking:
     def __init__(self, store: Store, artifacts: Artifacts, jobs: Jobs, models: Models):
         self.store, self.artifacts, self.jobs = store, artifacts, jobs
         self.models = models
+        # A replacement for the built-in SAM 2.1 tracker, which runs when there is none.
         self.provider: VideoTracker | None = None
         self.detector: ToolDetector = RemoteToolDetector(models.credentials)
 
@@ -96,6 +182,11 @@ class VideoTracking:
                     "error",
                     "-fflags",
                     "+genpts",
+                    # Match probe_video: a crafted container must not open other inputs.
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-format_whitelist",
+                    "mov,matroska,webm,avi",
                     "-i",
                     str(self.artifacts.path(asset.source_key)),
                     "-map",
@@ -127,6 +218,8 @@ class VideoTracking:
         model = self.models.get(asset.project_id, request.model_id)
         spec = model.interaction
         scope = "frame" if request.frame_count == 1 else "range"
+        if scope == "range" and (refusal := range_refusal(model)):
+            raise DomainError(refusal)
         if spec is None or scope not in spec.video_scopes:
             raise DomainError("Choose an interactive model supporting this video scope.")
         spatial = request.spatial_prompt
@@ -166,22 +259,30 @@ class VideoTracking:
             binary = (mask == request.label_id).astype(np.uint8)
             if not binary.any():
                 raise DomainError("No object was segmented. Adjust the points or box and retry.")
-            seed, complex_shape = polygon_from_mask(binary, request.frame)
-            warnings = (
-                [
-                    "The mask has holes or disconnected regions; its editable polygon shows "
-                    "the largest outer outline. Original masks are retained."
-                ]
-                if complex_shape
-                else []
-            )
+            seed: VideoKeyframe
+            warnings = []
+            if request.output == "mask":
+                try:
+                    seed = mask_keyframe(binary.astype(bool), request.frame)
+                except (ValueError, ValidationError) as exc:
+                    raise DomainError(
+                        "The segmented mask is too detailed to keep as a pixel mask. "
+                        "Adjust the points or box and retry."
+                    ) from exc
+            else:
+                seed, complex_shape = polygon_from_mask(binary, request.frame)
+                if complex_shape:
+                    warnings = [
+                        "The mask has holes or disconnected regions; its editable polygon shows "
+                        "the largest outer outline. Original masks are retained."
+                    ]
             tracking = VideoTrackingRequest(
                 editor_id=request.editor_id,
                 base_revision=request.base_revision,
                 client_id=request.client_id,
                 label_id=request.label_id,
                 seed=seed,
-                output="polygon",
+                output=request.output,
                 frame_count=request.frame_count,
                 spatial_prompt=spatial,
                 draft_signature=request.draft_signature,
@@ -236,6 +337,9 @@ class VideoTracking:
             seed_mask = None
             seed_warnings: list[str] = []
             if request.output == "box" and model.provider in VISION_PROVIDERS:
+                # Counted before it leaves, like every image sent to a hosted model.
+                if self.models.hosted.ready(model, named=True):
+                    self.models.hosted.sending(model, "locate", 1, [label.id])
                 detection = self.detector.locate(image_float, label, request.prompt, model)
                 box = detection.box
                 reason = (
@@ -280,7 +384,7 @@ class VideoTracking:
             tracking = VideoTrackingRequest(
                 editor_id=request.editor_id,
                 base_revision=request.base_revision,
-                client_id=None,
+                client_id=request.client_id,
                 label_id=request.label_id,
                 seed=seed,
                 output=request.output,
@@ -314,48 +418,147 @@ class VideoTracking:
         seed_mask: bytes | None = None,
         seed_warnings: list[str] | None = None,
     ) -> Outcome:
-        annotation_only = request.frame_count == 1 and (
-            (request.output == "polygon") == isinstance(request.seed, PolygonKeyframe)
+        annotation_only = request.frame_count == 1 and isinstance(
+            request.seed, SHAPES[request.output]
         )
+        if isinstance(request.seed, MaskKeyframe) and seed_mask is None:
+            seed_mask = mask_png(
+                mask_pixels(request.seed, asset.width, asset.height).astype(np.uint8)
+            )
         if annotation_only:
             context.progress(0.95, "Preparing the single-frame annotation proposal.")
             result = VideoTrackingResult(
                 [request.seed], {request.seed.frame: seed_mask} if seed_mask else {}, []
             )
         else:
-            context.progress(
-                0.01,
-                "Tracking the selected tool with SAM 2.1. The first run downloads model weights.",
-            )
-            if self.provider is None:
+            tracker = self.provider
+            status = "Tracking the selected tool with SAM 2.1."
+            if tracker is None:
+                # The built-in tracker fetches its weights once. A look at the disk says
+                # whether this is the run that does, and starts no download.
+                from monailabel.sam.weights import cached
+
+                if not cached("sam2"):
+                    status += " This run downloads the model weights first."
+            context.progress(0.01, status)
+            if tracker is None:
                 from monailabel.sam.video import SamVideoTracker
 
-                self.provider = SamVideoTracker()
-            result = self.provider.track(
+                tracker = SamVideoTracker()
+            result = tracker.track(
                 self.artifacts.path(asset.source_key),
                 asset.width,
                 asset.height,
                 request.seed,
                 request.frame_count,
                 context.progress,
-                request.output,
+                # A tracker draws outlines; its stored masks become the pixel masks below.
+                "polygon" if request.output == "mask" else request.output,
                 seed_mask,
             )
-        keyframes = result.keyframes
+        keyframes = list(result.keyframes)
+        masks = result.masks
         self.validate(asset.id, request)
-        if [k.frame for k in keyframes] != list(
-            range(request.seed.frame, request.seed.frame + request.frame_count)
-        ) or any(k.box[2] > asset.width or k.box[3] > asset.height for k in keyframes):
+        start, stop = request.seed.frame, request.seed.frame + request.frame_count
+        reason: LossReason | None = result.loss.reason if result.loss else None
+        if result.loss is None:
+            # A tracker without a signal of its own reports absence as outside keyframes;
+            # the same patience then decides whether the object came back or the track ends.
+            seen = missing = 0
+            for key in keyframes:
+                seen += 1
+                missing = missing + 1 if key.outside else 0
+                if missing >= TRACKING_PATIENCE:
+                    break
+            if missing:
+                keyframes, reason = keyframes[: seen - missing], "absent"
+        frames = [key.frame for key in keyframes]
+        if reason and not frames:
+            raise DomainError(
+                "The tracker did not find the tool on the starting frame. "
+                "Correct its box or polygon and track again. No track was changed."
+            )
+        count = len(frames)
+        valid = frames == list(range(start, start + count)) and (
+            count == request.frame_count
+            if reason is None
+            # A lost track ends inside the requested frames, on a frame with the target.
+            else count < request.frame_count
+            and not keyframes[-1].outside
+            and (result.loss is None or result.loss.frame == start + count)
+        )
+        if not valid or any(k.box[2] > asset.width or k.box[3] > asset.height for k in keyframes):
             raise DomainError("The tracker returned invalid source-frame geometry.")
+        loss = None
+        lost: list[str] = []
+        if reason:
+            metadata = VideoMetadata.model_validate_json(self.artifacts.read(asset.metadata_key))
+            loss = TrackingLoss(
+                frame=start + count,
+                reason=reason,
+                stop=stop,
+                time=metadata.timestamps[start + count],
+            )
+            masks = {frame: content for frame, content in masks.items() if frame < loss.frame}
+            # CVAT holds a shape until an outside keyframe: this one ends the track on the
+            # last frame with the target, so no later frame shows geometry nobody produced.
+            keyframes.append(
+                keyframes[-1].model_copy(update={"frame": loss.frame, "outside": True})
+            )
+            lost = [
+                f"Tracking lost the target at frame {loss.frame} ({loss.time:.2f} s): "
+                f"{LOSS_REASONS[reason]}. The track ends at frame {loss.frame - 1} and frames "
+                f"{loss.frame}–{stop - 1} were not tracked. Go to a later frame where the target "
+                "is visible, choose Continue here, correct its shape, and track again."
+            ]
+        notes = result.warnings or seed_warnings or []
+        output = request.output
+        if output != "box" and (turned := as_masks(keyframes, masks, output == "mask")):
+            keyframes, needing = turned
+            if isinstance(seed := request.seed, MaskKeyframe):
+                # The frame a person brushed keeps their pixels, as a seed outline is kept.
+                own = mask_keyframe(
+                    mask_array(seed),
+                    seed.frame,
+                    left=seed.left,
+                    top=seed.top,
+                    occluded=seed.occluded,
+                )
+                keyframes = [
+                    own if key.frame == seed.frame and not key.outside else key for key in keyframes
+                ]
+            # Masks keep every pixel: what a tracker says about its outlines does not apply.
+            notes = []
+            if output == "polygon":
+                notes = [
+                    ("1 frame has" if needing == 1 else f"{needing} frames have")
+                    + " holes or several parts that an outline cannot show, so the result is a "
+                    "pixel mask on every frame. Correct it with CVAT's brush and eraser."
+                    + (
+                        " The selected polygon track was not changed."
+                        if request.client_id is not None
+                        and isinstance(request.seed, PolygonKeyframe)
+                        else ""
+                    )
+                ]
+            output = "mask"
+            if lost:
+                # A mask has no track to continue: its label takes the next mask drawn.
+                lost = [
+                    lost[0].replace(
+                        "choose Continue here, correct its shape, and track again.",
+                        "draw its mask there with the brush, select it, and track again.",
+                    )
+                ]
         spec = MODELS["sam2"]
-        expected_type = PolygonKeyframe if request.output == "polygon" else TrackKeyframe
-        if any(not isinstance(key, expected_type) for key in keyframes):
+        if any(not isinstance(key, SHAPES[output]) for key in keyframes):
             raise DomainError("The tracker returned the wrong annotation shape.")
-        if not isinstance(request.seed, expected_type):
-            # Changing shape adds a new track, preserving the selected native object.
+        if not isinstance(request.seed, SHAPES[output]):
+            # Changing shape adds a new object, preserving the selected native one.
             request = request.model_copy(update={"client_id": None})
+        request = request.model_copy(update={"output": output})
         masks_key = None
-        if result.masks:
+        if masks:
             archive = io.BytesIO()
             with zipfile.ZipFile(archive, "w") as bundle:
                 bundle.writestr(
@@ -364,12 +567,12 @@ class VideoTracking:
                         {
                             "width": asset.width,
                             "height": asset.height,
-                            "frames": sorted(result.masks),
+                            "frames": sorted(masks),
                             "source_frame_numbers": True,
                         }
                     ),
                 )
-                for frame, content in result.masks.items():
+                for frame, content in masks.items():
                     bundle.writestr(f"{frame:06d}.png", content)
             masks_key = self.artifacts.put(archive.getvalue())
         proposal = VideoTrackingProposal(
@@ -382,6 +585,15 @@ class VideoTracking:
             model_checksum=None if annotation_only else spec.checksum,
             detection=detection,
             masks_key=masks_key,
-            warnings=(seed_warnings or []) + result.warnings,
+            # A tracker given the starting segmentation counts its frame among those it
+            # reports on, so the note about that frame alone is for a run without one.
+            warnings=lost + notes,
+            loss=loss,
         )
-        return Outcome(result={"video_proposal_id": proposal.id}, records=[proposal])
+        return Outcome(
+            result={
+                "video_proposal_id": proposal.id,
+                **({"tracking_loss": loss.model_dump(mode="json")} if loss else {}),
+            },
+            records=[proposal],
+        )

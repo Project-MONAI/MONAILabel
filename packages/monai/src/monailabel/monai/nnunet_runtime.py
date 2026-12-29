@@ -26,6 +26,7 @@ import nibabel as nib
 import numpy as np
 from pydantic import JsonValue
 
+from monailabel.core import gpu
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Label, ModelRecord, TrainingMode
 from monailabel.core.ports import (
@@ -205,6 +206,8 @@ class NNUNetTrainer:
         parent_state: dict[str, JsonValue] | None,
         progress: Progress,
     ) -> dict[str, JsonValue]:
+        # The worker runs on it: refuse before the training volumes are exported.
+        gpu.device()
         if (mode == TrainingMode.SCRATCH) != (parent_state is None):
             raise DomainError("Scratch starts without weights; continuation requires a checkpoint.")
         if parent_state and (
@@ -259,6 +262,7 @@ class NNUNetSegmenter:
     def predict_volume(
         self, volume: Volume, labels: list[Label], prompt: str, model: ModelRecord
     ) -> Prediction:
+        gpu.device()
         mapping = self.state.get("label_ids")
         if not isinstance(mapping, list) or mapping != model.label_ids:
             raise DomainError("nnU-Net checkpoint and model targets do not match.")

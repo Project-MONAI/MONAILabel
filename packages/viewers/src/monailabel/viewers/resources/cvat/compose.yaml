@@ -11,14 +11,28 @@
 
 name: monailabel-cvat
 
+# No service has a built-in password. MONAI Label generates these for each installation;
+# docs/video.md shows how to create them for a stack you run yourself.
+x-passwords:
+  - &database-password ${MONAILABEL_CVAT_POSTGRES_PASSWORD:?Set the CVAT service passwords described in docs/video.md}
+  - &queue-password ${MONAILABEL_CVAT_REDIS_PASSWORD:?Set the CVAT service passwords described in docs/video.md}
+  - &cache-password ${MONAILABEL_CVAT_KVROCKS_PASSWORD:?Set the CVAT service passwords described in docs/video.md}
+
 x-environment: &environment
   CVAT_POSTGRES_HOST: database
+  CVAT_POSTGRES_PASSWORD: *database-password
   CVAT_REDIS_INMEM_HOST: redis
   CVAT_REDIS_INMEM_PORT: 6379
-  CVAT_REDIS_INMEM_PASSWORD: ''
+  CVAT_REDIS_INMEM_PASSWORD: *queue-password
+  # Read by CVAT's job scheduler, whose own option would show the password to `ps`.
+  RQ_REDIS_PASSWORD: *queue-password
   CVAT_REDIS_ONDISK_HOST: cache
   CVAT_REDIS_ONDISK_PORT: 6666
+  CVAT_REDIS_ONDISK_PASSWORD: *cache-password
   CVAT_ANALYTICS: 0
+  # CVAT's health check fails at 90% disk use however much space is left, which stops
+  # the editor on a large disk. 0 turns that rule off; MONAI Label checks free space.
+  CVAT_HEALTH_DISK_USAGE_MAX: 0
   CVAT_BASE_URL: http://localhost:${MONAILABEL_CVAT_UI_PORT:-8093}
   ALLOWED_HOSTS: '*'
   SMOKESCREEN_OPTS: ''
@@ -43,17 +57,60 @@ services:
     environment:
       POSTGRES_USER: root
       POSTGRES_DB: cvat
-      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_PASSWORD: *database-password
+    # The image gives the password to a new database only. A database made by an earlier
+    # version of this file had none and trusted every address, so each start sets the
+    # password and ends that trust before the database listens. The statement goes in on
+    # standard input and its output is dropped: neither an argument nor a log holds it.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ -s "$$PGDATA/PG_VERSION" ]; then
+          printf '%s\n' "$$POSTGRES_PASSWORD" |
+            sed "s/'/''/g; s/.*/ALTER ROLE CURRENT_USER PASSWORD '&'/" |
+            su-exec postgres postgres --single -D "$$PGDATA" postgres >/dev/null 2>&1 || {
+              echo 'The database password could not be set, so the database stays stopped.' >&2
+              exit 1
+            }
+          su-exec postgres sed -i -E \
+            's/^(host[[:space:]]+all[[:space:]]+all[[:space:]]+all[[:space:]]+)trust[[:space:]]*$$/\1scram-sha-256/' \
+            "$$PGDATA/pg_hba.conf"
+        fi
+        exec docker-entrypoint.sh postgres
     volumes: [database:/var/lib/postgresql/data]
   redis:
     image: redis:7.2.11-alpine
     restart: unless-stopped
-    command: [redis-server, --appendonly, 'yes']
+    environment:
+      REDIS_PASSWORD: *queue-password
+    # Redis and Kvrocks read their password from a file written at start: an argument
+    # would show it in the process list of the host.
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        chown redis /tmp/redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf --appendonly yes
     volumes: [redis:/data]
   cache:
     image: apache/kvrocks:2.15.0
     restart: unless-stopped
     init: true
+    environment:
+      KVROCKS_PASSWORD: *cache-password
+    entrypoint:
+      - sh
+      - -c
+      - |
+        umask 077
+        cp /var/lib/kvrocks/kvrocks.conf /tmp/kvrocks.conf
+        printf '\nrequirepass %s\n' "$$KVROCKS_PASSWORD" >> /tmp/kvrocks.conf
+        exec kvrocks -c /tmp/kvrocks.conf --dir /var/lib/kvrocks \
+          --pidfile /var/run/kvrocks/kvrocks.pid --bind 0.0.0.0
     volumes: [cache:/var/lib/kvrocks]
   opa:
     image: openpolicyagent/opa:1.12.2
@@ -91,6 +148,23 @@ services:
   utilities:
     <<: *backend
     command: run worker notifications cleaning
+    configs:
+      - source: scheduler
+        target: /opt/cvat/supervisord/reusable/rqscheduler.conf
+
+configs:
+  # CVAT 2.86's file without its `--password` argument; see RQ_REDIS_PASSWORD above.
+  scheduler:
+    content: |
+      [program:rqscheduler]
+      command=/opt/cvat/wait_for_deps.sh
+          python3 /opt/cvat/rqscheduler.py
+              --host "%(ENV_CVAT_REDIS_INMEM_HOST)s"
+              --port "%(ENV_CVAT_REDIS_INMEM_PORT)s"
+              -i 30
+      environment=VECTOR_EVENT_HANDLER="SynchronousLogstashHandler"
+      numprocs=1
+      autorestart=true
 
 volumes:
   database:

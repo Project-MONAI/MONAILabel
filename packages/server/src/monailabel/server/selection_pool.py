@@ -114,6 +114,9 @@ def pool(
         for c in session.list(Correction, project_id)
         if options.strategy == "cost"
         and c.active_seconds > 0
+        # The time on a mask that began as no model's proposal, such as one drawn from
+        # nothing, is time at work. It does not say what correcting a model's mask takes.
+        and c.proposal_id
         and decisions.get(c.annotation_id) == "accepted"
         and (not options.label_ids or set(c.changes).intersection(options.label_ids))
     }
@@ -130,6 +133,10 @@ def pool(
             a = source.source
             if not isinstance(a, Asset) or options.kind and a.kind != options.kind:
                 continue
+            if a.slide:
+                # Ranking and batch annotation read whole images.
+                result.excluded["Whole slide"] += 1
+                continue
             if held:
                 result.excluded["Held out"] += 1
                 continue
@@ -141,7 +148,9 @@ def pool(
                 if not a.annotation_id or session.get(Annotation, a.annotation_id).regions:
                     result.excluded["No whole-image submission"] += 1
                     continue
-            elif a.split != Split.POOL or a.image_key in annotated:
+            # A percentage evaluation set marks its other cases as training; held-out
+            # cases were excluded above, so unlabelled training cases still need work.
+            elif a.image_key in annotated:
                 result.excluded["Submitted or outside pool"] += 1
                 continue
             elif a.image_key in active:

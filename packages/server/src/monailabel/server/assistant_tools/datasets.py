@@ -15,6 +15,7 @@ from pydantic import Field
 
 from monailabel.core.dataset_templates import DatasetTemplateImport
 from monailabel.core.models import AssistantReply
+from monailabel.core.text import counted
 
 from .base import ToolContext, ToolRegistry
 
@@ -106,8 +107,13 @@ def start_import(ctx: ToolContext, request: DatasetTemplateImport) -> AssistantR
     template = next(
         t for t in ctx.service.dataset_templates.catalog() if t.id == request.template_id
     )
-    count = "all" if request.limit is None else f"up to {request.limit}"
     content = "images with reference masks" if request.include_masks else "images only"
+
+    def amount(noun: str, plural: str) -> str:
+        if request.limit is None:
+            return f"all {plural}"
+        return f"up to {counted(request.limit, noun, plural)}"
+
     if template.kind == "video":
         message = (
             f"Started importing one video from {template.name} into {project.name}. "
@@ -118,7 +124,8 @@ def start_import(ctx: ToolContext, request: DatasetTemplateImport) -> AssistantR
     elif request.evaluation_percentage is not None:
         percentage = request.evaluation_percentage
         message = (
-            f"Started importing {count} cases from {template.name} into {project.name}: "
+            f"Started importing {amount('case', 'cases')} from {template.name} "
+            f"into {project.name}: "
             f"{100 - percentage:g}% {content} for annotation/training and "
             f"{percentage:g}% images with labels for evaluation. "
             "Evaluation rounds up to whole cases and stays excluded from training. "
@@ -128,7 +135,8 @@ def start_import(ctx: ToolContext, request: DatasetTemplateImport) -> AssistantR
         )
     else:
         message = (
-            f"Started importing {count} {content} from {template.name} into {project.name}. "
+            f"Started importing {amount(content.replace('images', 'image'), content)} "
+            f"from {template.name} into {project.name}. "
             "Progress and imported images will appear in Datasets."
             + (
                 " Published references are accepted on import, reserved for evaluation "

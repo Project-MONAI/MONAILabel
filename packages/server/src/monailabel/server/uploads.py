@@ -12,6 +12,7 @@
 """Bound binary request bodies while receiving them, including chunked uploads."""
 
 import math
+from collections.abc import Sequence
 from threading import BoundedSemaphore
 
 import numpy as np
@@ -26,6 +27,7 @@ from monailabel.server.drafts import draft_bytes
 from monailabel.server.network import read_limited
 from monailabel.server.reference_imports import decode_labels
 from monailabel.server.service import Services
+from monailabel.server.slides import require_bounded
 
 
 async def read_upload(request: Request) -> bytes:
@@ -36,6 +38,10 @@ async def read_upload(request: Request) -> bytes:
 
 
 _decoders = BoundedSemaphore(2)
+
+
+def size(shape: Sequence[int]) -> str:
+    return " × ".join(str(n) for n in shape)
 
 
 async def read_label_map(request: Request, asset: Asset) -> bytes:
@@ -51,7 +57,12 @@ async def read_label_map(request: Request, asset: Asset) -> bytes:
             else:
                 name = "mask.nii.gz" if content.startswith(b"\x1f\x8b") else "mask.nii"
             values, affine = decode_labels(name, content)
-            if values.shape != tuple(asset.spatial_shape) or values.max() > 255:
+            if values.shape != tuple(asset.spatial_shape):
+                raise DomainError(
+                    f"This label map is {size(values.shape)} and the image is "
+                    f"{size(asset.spatial_shape)}. Export it on the image's own grid."
+                )
+            if values.max() > 255:
                 raise DomainError("Use one 8-bit project label ID per source pixel or voxel.")
             if asset.kind == "volume3d" and (
                 affine is None
@@ -64,6 +75,14 @@ async def read_label_map(request: Request, asset: Asset) -> bytes:
             _decoders.release()
 
     return await run_in_threadpool(decode)
+
+
+def recheck(request: Request, service: Services, user: User, project_id: str, action: str) -> None:
+    """A slow upload can outlive the session or role that started it."""
+    current = principal(request, service)
+    if user.id != current.id:
+        raise Conflict("Reopen the image after changing accounts.")
+    service.auth.require(current, project_id, action)
 
 
 async def read_grid(
@@ -80,6 +99,8 @@ async def read_grid(
 ) -> tuple[Asset, bytes]:
     asset = await run_in_threadpool(service.store.get, Asset, asset_id)
     await run_in_threadpool(service.auth.require, user, asset.project_id, action)
+    # Before any byte is read: a slide's full grid would be gigabytes of request body.
+    require_bounded(asset)
     size = math.prod(asset.spatial_shape) * planes
     if draft_id is not None:
         if label_map:
@@ -101,10 +122,7 @@ async def read_grid(
         raise DomainError("The mask dimensions differ from the source.")
 
     def check() -> None:
-        current = principal(request, service)
-        if user.id != current.id:
-            raise Conflict("Reopen the image after changing accounts.")
-        service.auth.require(current, asset.project_id, action)
+        recheck(request, service, user, asset.project_id, action)
         if service.store.get(Asset, asset_id).revision != revision:
             raise Conflict("The source revision changed. Keep a copy and reload.")
 

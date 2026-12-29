@@ -27,9 +27,10 @@ from monailabel.core.models import (
     AssistantRequest,
     Contract,
     Credential,
-    DecisionRequest,
     Job,
     LabelColorsUpdate,
+    LabelCreate,
+    LabelUse,
     Membership,
     ModelRecord,
     Project,
@@ -37,10 +38,13 @@ from monailabel.core.models import (
     Role,
     User,
 )
+from monailabel.core.review_units import ReviewUnit
 from monailabel.server.access import Principal, Service, authorize, request_token
 from monailabel.server.auth import ANNOTATION_JOBS
 from monailabel.server.jobs import JobContext, Outcome
-from monailabel.server.labels import update_colors
+from monailabel.server.labels import add_label, label_use, update_colors
+from monailabel.server.review_units.decisions import ViewerDecision, own_submissions
+from monailabel.server.service import Services
 from monailabel.viewers.manager import ViewerManager
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
@@ -87,6 +91,17 @@ def desktop_backend_url(request: Request) -> str:
         address = ip_address("::1" if address.version == 6 else "127.0.0.1")
     host = f"[{address}]" if address.version == 6 else str(address)
     return f"{'https' if local_tls else 'http'}://{host}:{server[1]}"
+
+
+# A manager's, like every project change that `authorize` does not name.
+@router.post("/projects/{project_id}/labels", status_code=201)
+def create_label(project_id: str, body: LabelCreate, service: Service) -> Project:
+    return add_label(service.store, project_id, body)
+
+
+@router.get("/projects/{project_id}/label-use")
+def use_of_labels(project_id: str, service: Service) -> list[LabelUse]:
+    return label_use(service.store, project_id)
 
 
 @router.patch("/projects/{project_id}/label-colors")
@@ -164,15 +179,22 @@ def membership(project_id: str, body: MemberInput, service: Service) -> Membersh
 def remove_member(
     project_id: str, membership_id: str, user: Principal, service: Service
 ) -> Membership:
-    return service.auth.remove_member(project_id, membership_id, user)
+    member = service.auth.remove_member(project_id, membership_id, user)
+    service.desktops.end_for_user(member.user_id, project_id)
+    return member
 
 
 @router.get("/projects/{project_id}/permissions")
 def permissions(project_id: str, user: Principal, service: Service) -> dict[str, list[str]]:
     roles = service.auth.roles(user, project_id)
+    with service.store.reading() as session:
+        own = own_submissions(session, project_id, user.id)
     return {
         "roles": sorted(roles),
         "cancellable_annotation_jobs": sorted(ANNOTATION_JOBS) if Role.ANNOTATOR in roles else [],
+        # Current revisions this account may not review; empty unless the project asks
+        # for a different reviewer.
+        "own_submissions": own,
     }
 
 
@@ -183,7 +205,7 @@ def decisions(project_id: str, service: Service) -> list[ReviewDecision]:
 
 @router.post("/annotations/{annotation_id}/decision", status_code=201)
 def decide(
-    annotation_id: str, body: DecisionRequest, service: Service, user: Principal
+    annotation_id: str, body: ViewerDecision, service: Service, user: Principal
 ) -> ReviewDecision:
     return service.reviews.decide(annotation_id, body, user)
 
@@ -197,7 +219,7 @@ class ViewerFiles(Contract):
 @router.get("/assets/{asset_id}/viewer-files")
 def viewer_files(asset_id: str, request: Request, service: Service) -> ViewerFiles:
     """Resolve the current revision for a viewer sharing this server's filesystem."""
-    if not request.client or request.client.host not in {"127.0.0.1", "::1", "testclient"}:
+    if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
         raise DomainError("Local viewer files require a connection on this computer.", status=403)
     asset = service.store.get(Asset, asset_id)
     if asset.kind != "volume3d":
@@ -214,6 +236,15 @@ def viewer_files(asset_id: str, request: Request, service: Service) -> ViewerFil
     )
 
 
+def require_review_target(service: Services, user: User, asset: Asset) -> None:
+    """A viewer opens a sample for review only for a reviewer, once something is submitted."""
+    service.auth.require(user, asset.project_id, "review")
+    # A whole slide has no annotation of its own: its submitted regions are reviewed.
+    units = service.store.list(ReviewUnit, asset.project_id) if asset.slide else []
+    if not asset.annotation_id and not any(u.asset_id == asset.id for u in units):
+        raise DomainError("Submit an annotation before opening it for review.")
+
+
 @router.post("/assets/{asset_id}/viewer", status_code=202)
 def viewer(
     asset_id: str,
@@ -226,10 +257,10 @@ def viewer(
 ) -> Job:
     asset = service.store.get(Asset, asset_id)
     if mode == "review":
-        service.auth.require(user, asset.project_id, "review")
-        if not asset.annotation_id:
-            raise DomainError("Submit an annotation before opening it for review.")
+        require_review_target(service, user, asset)
     selected = name or ("slicer" if asset.kind == "volume3d" else "qupath")
+    # The job below runs later: it must not act for a session that has since signed out.
+    requester = request_token(request)
     if selected == "ohif":
         from monailabel.viewers.ohif import OhifManager
 
@@ -274,7 +305,12 @@ def viewer(
                 for model in service.store.list(ModelRecord)
                 if isinstance(name := model.config.get("token_env"), str)
             }
-            token = service.auth.issue(current)
+            service.auth.authenticate(requester)
+            token = service.auth.issue(
+                current,
+                origin=requester,
+                label=f"{'Slicer' if selected == 'slicer' else 'QuPath'} viewer",
+            )
             try:
                 result = manager.launch(
                     installation,
@@ -301,6 +337,7 @@ def viewer(
     url = desktop_backend_url(request)
 
     def work(context: JobContext) -> Outcome:
+        service.auth.authenticate(requester)
         desktop = service.desktops.open(
             asset,
             user,
@@ -309,6 +346,7 @@ def viewer(
             url,
             context,
             ca_certificate=getattr(request.app.state, "local_ca_certificate", None),
+            origin=requester or "",
         )
         return Outcome({"url": f"/desktop/{desktop.id}", "viewer": selected})
 

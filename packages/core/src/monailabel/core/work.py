@@ -15,6 +15,8 @@ from typing import Literal
 
 from pydantic import Field
 
+from monailabel.core.first_annotation import FirstAnnotation, FirstAnnotationPlan
+from monailabel.core.inspection import Finding
 from monailabel.core.models import Contract, Record, SelectionRequest
 
 Task = Literal["annotate", "review"]
@@ -49,10 +51,22 @@ class MaskCheck(Contract):
     flags: list[str]
 
 
+class SliceFindings(Contract):
+    """What a slice-by-slice check found for one label, as a generated mask keeps it."""
+
+    label_id: int
+    # The first few findings, and how many there are.
+    findings: list[Finding]
+    count: int
+
+
 class MaskQuality(Contract):
     annotation_id: str
     revision: int
+    # The whole image, one entry per covered label.
     structures: list[MaskCheck]
+    # The same revision slice by slice. A label without a finding has no entry.
+    slices: list[SliceFindings] = Field(default_factory=list)
 
 
 class CaseReadiness(Contract):
@@ -76,6 +90,11 @@ class AgentRequest(Contract):
     task: Literal["rank", "prepare", "compare"]
     options: SelectionRequest
     asset_ids: list[str] = Field(default_factory=list, max_length=100)
+    # Generate masks only: a first annotation of volumes with a hosted vision model.
+    first: FirstAnnotation | None = None
+    # Generate masks only: the labels to segment, by name. A name the project has no label
+    # for becomes one when the run is confirmed, if the chosen model segments it.
+    targets: list[str] = Field(default_factory=list, max_length=31)
 
 
 class AgentPlan(Contract):
@@ -88,6 +107,10 @@ class AgentPlan(Contract):
     targets: list[str]
     excluded: dict[str, int]
     timed_cases: int = 0
+    # The named labels that the project does not have yet. Confirming the run adds them.
+    added: list[str] = Field(default_factory=list)
+    # What a first annotation would send. Set only for a request that asks for one.
+    first: FirstAnnotationPlan | None = None
 
 
 class RunAgent(Contract):
@@ -98,10 +121,17 @@ class RunAgent(Contract):
 
 class AgentModel(Contract):
     model_id: str
+    # The labels of the project that the model segments. None yet for a pretrained model
+    # in a project whose labels are still to be named.
     label_ids: list[int]
     kinds: list[str]
     remote: bool
     entropy: bool
+    # What a pretrained model segments besides, by name: labels a run can name and add.
+    names: list[str] = Field(default_factory=list)
+    # The standard anatomy color of those names that have one. A name without one gets
+    # its color when a run adds it as a label.
+    colors: dict[str, str] = Field(default_factory=dict)
 
 
 class GeneratedMaskTarget(Contract):
@@ -122,6 +152,12 @@ class AgentOverview(Contract):
     excluded: dict[str, int]
     models: list[AgentModel]
     archives: int
+    # Models that can give advice on generated masks now.
+    checkers: list[str] = Field(default_factory=list)
+    # Hosted vision models that can locate a label on the slices of a volume now, and
+    # the local promptable models that turn their boxes into a mask, first choice first.
+    locators: list[str] = Field(default_factory=list)
+    segmenters: list[str] = Field(default_factory=list)
 
 
 class LearningAdvice(Contract):

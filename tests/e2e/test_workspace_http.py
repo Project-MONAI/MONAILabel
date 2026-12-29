@@ -307,12 +307,17 @@ def test_predefined_provider_switch_in_browser(tmp_path, monkeypatch, catalog_ht
                 expect(card).to_contain_text("Provider: OpenAI")
                 expect(card).to_contain_text("Selected for this project")
                 expect(card.get_by_role("heading")).to_have_text("GPT-6 Astra")
-                card.locator("summary").click()
-                expect(card.locator(".model-endpoint")).to_have_text(
+                # The model's window has its address, and hands over to the same form.
+                card.get_by_role("button", name="Details of GPT-6 Astra", exact=True).click()
+                window = page.locator("#dialog.model-window")
+                expect(window.locator(".model-endpoint")).to_have_text(
                     SERVICES["openai"].inference_url
                 )
-                card.locator("summary").click()
-                card.get_by_role("button", name="Change provider", exact=True).click()
+                expect(window.locator(".footer-note")).to_have_text(
+                    "This project uses the provider that was selected for it"
+                )
+                window.get_by_role("button", name="Change provider", exact=True).click()
+                expect(window).to_have_count(0)
                 page.get_by_label("Model service", exact=True).select_option("automatic")
                 with page.expect_response("**/provider") as restored:
                     page.locator("#dialog").get_by_role(

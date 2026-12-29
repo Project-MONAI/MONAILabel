@@ -38,18 +38,12 @@ pip install monailabel -U --pre
 monailabel
 ```
 
-Open [localhost:8000](http://localhost:8000). Create an administrator for an empty workspace or sign in to the existing one. Data is saved in `./workspace/`. See [assistant setup](coordinator.md#setup) for chat configuration.
+Open [localhost:8000](http://localhost:8000). Create an administrator for an empty workspace or sign in to the existing one. Data is saved in `./workspace/`. See [assistant setup](coordinator.md#setup) for chat configuration and [accounts and project roles](security.md#create-and-manage-accounts) to add people.
 
 Use the same install command to upgrade. `--pre` includes release candidates; for stable releases, use `pip install monailabel -U`. Dependencies are installed automatically on Linux x86_64 and ARM64. In a new terminal, activate your environment before running `monailabel`.
 
 ## From source
 
 Use the [source quickstart](../README.md#quickstart). See [build and release](releasing.md) for local wheels and installation checks.
-
-## Accounts and project roles
-
-Administrators use **Team & roles → Create user**, then **Assign roles** to grant manager, annotator or reviewer access to a project. A new account has no project access until roles are assigned.
-
-API equivalents: `POST /api/auth/users` and `PUT /api/projects/{project_id}/members`, with `user_id` and `roles` in the membership body.
 
 See [Docker setup](docker.md) and [third-party licenses](../THIRD_PARTY_NOTICES.md).

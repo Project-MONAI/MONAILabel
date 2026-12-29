@@ -17,9 +17,16 @@ import numpy as np
 from PIL import Image, ImageColor, ImageDraw
 
 from monailabel.core.errors import Conflict, DomainError
-from monailabel.core.models import Project, Sample, Split, VideoFrameSource
+from monailabel.core.models import Asset, Project, Sample, Split, VideoFrameSource
 from monailabel.core.review_units import FrameScope, ReviewUnit, UnitAnnotation
-from monailabel.core.video import PolygonKeyframe, TrackDocument, VideoAsset, VideoMetadata
+from monailabel.core.video import (
+    MaskKeyframe,
+    PolygonKeyframe,
+    TrackDocument,
+    VideoAsset,
+    VideoMetadata,
+    mask_array,
+)
 from monailabel.server.learning_data.arrays import SampleArrays
 from monailabel.server.storage import Artifacts, Store
 
@@ -42,6 +49,7 @@ def render(
     project = store.get(Project, unit.project_id)
     video_frame = None
     region = None
+    slide = False
     if isinstance(unit.scope, FrameScope):
         index = unit.scope.start if frame is None else frame
         if not unit.scope.start <= index < unit.scope.stop:
@@ -58,6 +66,7 @@ def render(
         if frame is not None:
             raise DomainError("This review item is an image region.")
         region = unit.scope.region
+        slide = store.get(Asset, unit.asset_id).slide is not None
     sample = Sample(
         asset_id=unit.asset_id,
         image_key=annotation.image_key,
@@ -67,6 +76,7 @@ def render(
         split=Split.POOL,
         image_region=region,
         video_frame=video_frame,
+        slide=slide,
     )
     with SampleArrays(
         artifacts,
@@ -96,6 +106,12 @@ def render(
                 )
                 if key is None or key.outside:
                     continue
+                track_color = colors[track.label_id]
+                if isinstance(key, MaskKeyframe):
+                    # The pixels as they are held; a mask is not interpolated.
+                    pixels = Image.fromarray(mask_array(key).astype(np.uint8) * 255)
+                    draw.bitmap((key.left, key.top), pixels, fill=(*track_color, 95))
+                    continue
                 following = next((k for k in track.keyframes if k.frame > video_frame.index), None)
                 points = key.points if isinstance(key, PolygonKeyframe) else key.box
                 if key.frame != video_frame.index and following and not following.outside:
@@ -111,7 +127,6 @@ def render(
                         )
                     fraction = (video_frame.index - key.frame) / (following.frame - key.frame)
                     points = [a + fraction * (b - a) for a, b in zip(points, end, strict=True)]
-                track_color = colors[track.label_id]
                 if isinstance(key, PolygonKeyframe):
                     draw.polygon(
                         list(zip(points[::2], points[1::2], strict=True)),

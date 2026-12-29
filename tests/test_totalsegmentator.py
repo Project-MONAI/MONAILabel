@@ -224,7 +224,7 @@ def test_catalog_does_not_import_frameworks_or_download_weights():
 @pytest.mark.parametrize(
     "provider,target", [("totalsegmentator-ct", "spleen"), ("totalsegmentator-mr", "prostate")]
 )
-def test_gpu_finetuning_continuation_and_source_geometry(tmp_path, provider, target):
+def test_gpu_finetuning_continuation_and_source_geometry(tmp_path, provider, target, device_rule):
     import io
 
     import torch

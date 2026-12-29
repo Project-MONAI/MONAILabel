@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { jobFinished, escapeHTML as esc } from "./ui.js";
+import { counted, jobFinished, escapeHTML as esc, labelTag } from "./ui.js";
 
 export function exportProgress(initial, { api, modal }) {
   modal(
@@ -31,7 +31,7 @@ export function exportProgress(initial, { api, modal }) {
     host.append(note);
     if (job.status === "succeeded") {
       const ready = document.createElement("p");
-      ready.textContent = `${job.result.asset_count} samples · ${job.result.annotation_count} saved annotation versions`;
+      ready.textContent = `${counted(job.result.asset_count, "sample")} · ${counted(job.result.annotation_count, "saved annotation version")}`;
       const link = document.createElement("a");
       link.className = "download-link";
       link.textContent = "Download ZIP";
@@ -82,7 +82,7 @@ export function exportDataset({ state, api, modal }) {
   const project = state.project.id;
   modal(
     "Export selected samples",
-    `<p>${ids.length} selected samples with original images and saved labels.</p>
+    `<p>${counted(ids.length, "selected sample")} with original images and saved labels.</p>
     <label>Annotation versions<select name="annotations"><option value="latest">Latest saved version</option><option value="all">All saved versions</option></select></label>
     <p class="muted">Includes a manifest with classes, geometry, grouping and review status. Unsaved viewer drafts are excluded.</p>`,
     async (form) => {
@@ -104,21 +104,21 @@ export async function reviewedExport({ state, api, modal }) {
   const report = await api(base + "/release");
   if (state.project?.id !== project) return;
   const count = report.asset_ids.length;
-  const entries = (items) =>
-    items.map(([label, n]) => `<p>${esc(label)} · <b>${n}</b></p>`).join("");
+  const lines = (items) =>
+    items.map(([label, n]) => `<p>${label} · <b>${n}</b></p>`).join("");
+  const entries = (items) => lines(items.map(([key, n]) => [esc(key), n]));
   const coverage = state.project.labels
     .filter((l) => l.id)
-    .map((l) => [l.name, report.structures[l.id] || 0]);
+    .map((l) => [labelTag(l), report.structures[l.id] || 0]);
   modal(
     "Reviewed dataset",
-    `<div class="agent-plan"><strong>${count} eligible samples · ${report.groups} groups · ${report.references} accepted references</strong>
+    `<div class="agent-plan"><strong>${counted(count, "eligible sample")} · ${counted(report.groups, "group")} · ${counted(report.references, "accepted reference")}</strong>
  <p>Protocol version ${report.protocol_version} · Release ${report.fingerprint.slice(0, 12)}</p>
- ${report.synthetic ? "<p>Synthetic practice project</p>" : ""}
- ${report.scoped_samples ? `<p>${report.scoped_samples} samples contain reviewed regions or frame ranges only.</p>` : ""}</div>
+ ${report.scoped_samples ? `<p>${counted(report.scoped_samples, "sample")} ${report.scoped_samples === 1 ? "contains" : "contain"} reviewed regions or frame ranges only.</p>` : ""}</div>
  ${Object.keys(report.excluded).length ? `<h3>Excluded samples</h3>${entries(Object.entries(report.excluded))}` : ""}
  ${
    count
-     ? `<details open><summary>Reviewed coverage by structure</summary>${entries(coverage)}<p class="muted">Coverage includes reviewed absences.</p></details>
+     ? `<details open><summary>Reviewed coverage by label</summary>${lines(coverage)}<p class="muted">Coverage includes reviewed absences.</p></details>
  <details><summary>Recorded annotation sources</summary>${entries(Object.entries(report.provenance))}</details>
  <p>The ZIP includes original images, accepted labels, a dataset card and a manifest with checksums. Check identifiers, consent and usage rights before sharing.</p>`
      : "<p>Review submitted work before preparing a release.</p>"

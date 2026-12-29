@@ -13,12 +13,13 @@ import json
 
 import numpy as np
 import pytest
+from volume_fixture import reference_mask, small_project
 
 
 def submitted(client, seeded):
     setup, assets = seeded
     asset = assets[0]
-    mask = np.asarray(client.get(f"/api/assets/{asset['id']}/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(asset["id"]), dtype=np.uint8)
     annotation = client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "mask": mask.tolist(), "covered_labels": [0, 1, 2]},
@@ -65,7 +66,7 @@ def test_good_without_changes_accepts_the_existing_revision(http, client, seeded
 def test_retired_coverage_does_not_reappear_or_force_a_revision(http, client):
     from monailabel.core.models import Annotation, Project
 
-    project_id = client.post("/api/demo")["project_id"]
+    project_id = small_project(client)["project_id"]
     service = http.app.state.services
     asset = client.get(f"/api/projects/{project_id}/assets")[0]
     path = f"/api/assets/{asset['id']}"
@@ -79,7 +80,7 @@ def test_retired_coverage_does_not_reappear_or_force_a_revision(http, client):
     with service.store.transaction() as session:
         project = session.get(Project, project_id)
         remaining = [label for label in project.labels if label.id in {0, spleen}]
-        session.update(project.model_copy(update={"labels": remaining, "is_demo": False}))
+        session.update(project.model_copy(update={"labels": remaining}))
 
     assert client.get(path + "/annotations")[0]["covered_labels"] == [0, spleen]
     result = complete(http, asset, mask, labels=[0, spleen])

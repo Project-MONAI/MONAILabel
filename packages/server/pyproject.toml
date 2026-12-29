@@ -15,7 +15,16 @@ version = "1.0.0rc1"
 description = "Annotation assistant service and local workspace"
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
-license-files = ["LICENSE", "src/monailabel/server/static/vendor/LICENSE-markdown-it.txt"]
+license-files = [
+    "LICENSE",
+    "src/monailabel/server/static/vendor/LICENSE-markdown-it.txt",
+    "src/monailabel/server/static/vendor/swagger-ui-5.36.0/LICENSE",
+    "src/monailabel/server/static/vendor/swagger-ui-5.36.0/NOTICE",
+    "src/monailabel/server/static/vendor/swagger-ui-5.36.0/swagger-ui-bundle.js.LICENSE.txt",
+    "src/monailabel/server/static/vendor/redoc-2.5.4/LICENSE",
+    "src/monailabel/server/static/vendor/redoc-2.5.4/redoc.standalone.js.LICENSE.txt",
+    "src/monailabel/server/static/vendor/redoc-2.5.4/d87bcbdbea8f8f5aa26f.worker.js.LICENSE.txt",
+]
 requires-python = ">=3.12"
 dependencies = [
     "monailabel-core==1.0.0rc1",
@@ -35,6 +44,7 @@ dependencies = [
     "monailabel-dicom==1.0.0rc1",
     "python-multipart>=0.0.20,<1",
     "pyyaml>=6,<7",
+    "imagecodecs>=2026.8.16",
 ]
 
 [project.scripts]

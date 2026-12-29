@@ -89,6 +89,12 @@ limitations under the License.
   font-weight: 600;
   background: #e8eeef;
 }
+.chat-content .align-center {
+  text-align: center;
+}
+.chat-content .align-right {
+  text-align: right;
+}
 @container (max-width: 440px) {
   .chat-wide-table,
   .chat-wide-table tbody,

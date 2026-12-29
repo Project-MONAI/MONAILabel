@@ -45,9 +45,9 @@ class Presets:
         self.manual_availability: dict[str, bool] = {}
 
     def ensure(self, project_id: str) -> None:
-        if not self.enabled and not self.store.get(Project, project_id).is_demo:
+        if not self.enabled:
             return
-        records = self.store.list(ModelRecord, project_id) if self.enabled else []
+        records = self.store.list(ModelRecord, project_id)
         latest = {m.preset: m for m in records if m.preset}
         # Resolve credentials and network metadata before entering a store transaction.
         for model in latest.values():
@@ -60,20 +60,9 @@ class Presets:
         with self.store.transaction() as session:
             project = session.get(Project, project_id)
             models = session.list(ModelRecord, project_id)
-            if project.is_demo:
-                # Old demos stored a rule as a foreground model. Retain its record
-                # for historical proposals and detach only its own defaults.
-                for model in models:
-                    if model.provider == "threshold" and not model.archived:
-                        self.retire(session, model, None)
-                project = session.get(Project, project_id)
-            if not self.enabled:
-                return
             base = next((m for m in models if m.preset == "vista3d"), None)
             initialize_defaults = (
-                (base is None or project.is_demo)
-                and project.annotation_model_id is None
-                and not project.defaults
+                base is None and project.annotation_model_id is None and not project.defaults
             )
             if base is None:
                 base = ModelRecord(
@@ -168,7 +157,17 @@ class Presets:
                     self.retire(session, previous, standard)
             project = session.get(Project, project_id)
             if project.annotation_model_id is None and initialize_defaults:
-                default = base if project.is_demo else standard or base
+                # A new project starts on whichever hosted preset the server's keys
+                # offer, in the presets' own order, and on the local VISTA3D without one.
+                connected = {
+                    m.preset: m
+                    for m in session.list(ModelRecord, project_id)
+                    if m.preset and not m.archived
+                }
+                default = next(
+                    (connected[spec.key] for spec in HOSTED_PRESETS if spec.key in connected),
+                    base,
+                )
                 session.update(
                     project.model_copy(
                         update={

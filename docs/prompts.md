@@ -1,6 +1,6 @@
 # Assistant prompts
 
-Send one prompt at a time. Follow the lines marked with `#` in the indicated viewer or workspace. Inspect each result before submission or acceptance. For saved reviews, check the proposed decision and affected revisions in **Reviews**, then confirm or close without applying changes. Hosted models can send data to a provider and incur charges. Check [model access](providers.md#hosted-presets) before using them.
+Send one prompt at a time. Follow the lines marked with `#` in the indicated viewer or workspace. Inspect each result before submission or acceptance. For saved reviews, [check the proposed decision](annotation.md#review-annotations) in **Reviews** before confirming. Hosted models can send data to a provider and incur charges. Check [model access](providers.md#hosted-presets) before using them. A prompt that names GPT Astra works the same with the name of whichever hosted vision model the project has, such as Claude Fable or Gemini.
 
 ## Radiology
 
@@ -58,7 +58,13 @@ Compare VISTA3D-Spleen with VISTA3D on the fixed evaluation set.
 # 6. Datasets → open an unannotated case in OHIF
 
 Segment the spleen in the whole volume using VISTA3D-Spleen.
+
+# 7. Workspace — open New label for the label
+
+Open New label for spleen.
 ```
+
+The last prompt opens [New label](agents.md#take-a-label-from-first-annotations-to-a-local-model) and says where the label stands and whether it goes on by itself. It starts nothing: a manager confirms Start there, and New label then takes each next step itself and waits only for the people who review. For a label that already goes on by itself the workspace opens the [Agents page](agents.md#the-agents-page) on that label in place of the dialog.
 
 ### nnU-Net v2 — CT lung tumors
 
@@ -174,4 +180,4 @@ Train Snare U-Net with approved samples.
 Segment the snare on this frame using Snare U-Net.
 ```
 
-The pathology and endoscopy examples train without an evaluation score. Independent evaluation needs separate slides or procedures. See [learning options](workflows.md#train-a-model). For labeled TNBC nuclei and Kvasir-Instrument samples, see [dataset templates](datasets.md).
+The pathology and endoscopy examples train without an evaluation score. Independent evaluation needs separate slides or procedures. See [learning options](workflows.md#train-a-model). For labeled TNBC nuclei and Kvasir-Instrument samples, see [sample datasets](datasets.md#sample-datasets).

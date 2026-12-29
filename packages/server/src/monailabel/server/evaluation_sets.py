@@ -13,6 +13,7 @@
 
 import hashlib
 import math
+from collections.abc import Sequence
 from typing import Protocol
 
 from monailabel.core.errors import Conflict, DomainError
@@ -40,6 +41,11 @@ from monailabel.core.models import (
 )
 from monailabel.core.video import VideoAsset
 from monailabel.server.storage import Session, Store
+
+SLIDE_REFERENCES = (
+    "An evaluation set needs references for whole images, and a slide has them for regions "
+    "only. Hold slides out with the model's own evaluation split instead."
+)
 
 
 class GroupedCase(Protocol):
@@ -78,6 +84,16 @@ def reserved(session: Session, project_id: str) -> tuple[set[str], set[str]]:
         v.group_id for v in session.list(VideoAsset, project_id) if v.split == Split.VALIDATION
     )
     return groups, {key for r in records for key in r.image_keys}
+
+
+def cohort_split(
+    session: Session, project_id: str, group_id: str, existing: Sequence[Asset | VideoAsset]
+) -> Split | None:
+    """The split a pool import inherits once a percentage set has divided its source group."""
+    cohort = {g for item in session.list(EvaluationSet, project_id) for g in item.cohort_groups}
+    if group_id not in cohort:
+        return None
+    return next((a.split for a in existing if a.group_id == group_id), None)
 
 
 def check_training(
@@ -151,7 +167,11 @@ class EvaluationSets:
         assets = session.list(Asset, project_id)
         if ids is not None and not set(ids) <= {a.id for a in assets}:
             raise DomainError("Choose samples from this project.")
-        return assets if ids is None else [a for a in assets if a.id in ids]
+        chosen = assets if ids is None else [a for a in assets if a.id in ids]
+        # Reserving is permanent, so a slide is refused here and not when a version is saved.
+        if ids is not None and (slide := next((a for a in chosen if a.slide), None)):
+            raise DomainError(f"{slide.name} is a whole slide. {SLIDE_REFERENCES}")
+        return [a for a in chosen if not a.slide]
 
     @staticmethod
     def balance(
@@ -271,7 +291,7 @@ class EvaluationSets:
                         project_id=asset.project_id, group_id=asset.group_id, image_keys=keys
                     )
                 )
-        if is_new and apply_policies:
+        if is_new and apply_policies and not asset.slide:
             for record in session.list(EvaluationSet, asset.project_id):
                 if record.auto_update and not record.archived:
                     session.update(cls.balance(session, record, [asset]))
@@ -286,11 +306,21 @@ class EvaluationSets:
                 percentage=request.percentage,
                 auto_update=request.auto_update,
             )
-            record = self.balance(
-                session,
-                record,
-                self.choose_assets(session, project_id, request.asset_ids),
-            )
+            chosen = self.choose_assets(session, project_id, request.asset_ids)
+            if request.asset_ids is not None:
+                # Refuse an explicit selection as extend does, rather than drop cases silently.
+                used_groups, used_images = training_history(session, project_id)
+                ids = set(request.asset_ids)
+                if any(
+                    a.group_id in used_groups or a.image_key in used_images
+                    for values in components(session.list(Asset, project_id)).values()
+                    if any(a.id in ids for a in values)
+                    for a in values
+                ):
+                    raise Conflict(
+                        "Some selected cases were used for training and cannot be evaluation-only."
+                    )
+            record = self.balance(session, record, chosen)
             session.insert(record)
             return record
 
@@ -399,7 +429,7 @@ class EvaluationSets:
                 or len(required) != len(request.label_ids)
                 or not required <= {label.id for label in project.labels}
             ):
-                raise DomainError("Choose project structures with background for evaluation.")
+                raise DomainError("Choose labels of the project with background for evaluation.")
             assets = [
                 a for a in session.list(Asset, project_id) if a.group_id in record.member_groups
             ]
@@ -410,6 +440,9 @@ class EvaluationSets:
             decisions = {d.annotation_id: d for d in session.list(ReviewDecision, project_id)}
             samples = []
             for asset in assets:
+                # A slide held out with its patient has no whole-image reference to score.
+                if asset.slide:
+                    continue
                 if not asset.annotation_id:
                     raise DomainError(
                         f"Review a complete reference annotation for {asset.name} first."
@@ -434,6 +467,10 @@ class EvaluationSets:
                         decision_id=decision.id,
                         affine=asset.affine,
                     )
+                )
+            if not samples:
+                raise DomainError(
+                    f"This evaluation set holds whole slides only. {SLIDE_REFERENCES}"
                 )
             samples.sort(key=lambda s: s.asset_id)
             labels = [label for label in project.labels if label.id in required]

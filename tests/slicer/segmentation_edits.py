@@ -56,7 +56,10 @@ def run():
         dock.segmentation.CreateDefaultDisplayNodes()
         dock.segmentation.SetReferenceImageGeometryParameterFromVolumeNode(dock.volume)
         dock.sync_labels(dock.segmentation)
-        dock.editor = slicer.qMRMLSegmentEditorWidget()
+        # The window owns the editor, as the panel's scroll area does. An editor that only
+        # Python owns is destroyed while the interpreter shuts down, and its destructor then
+        # calls the scripted effects, which makes Slicer crash on exit.
+        dock.editor = slicer.qMRMLSegmentEditorWidget(slicer.util.mainWindow())
         dock.editor.setMRMLScene(slicer.mrmlScene)
         editor_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentEditorNode")
         dock.editor.setMRMLSegmentEditorNode(editor_node)
@@ -92,9 +95,13 @@ def run():
             dock.editor.undo()
         print("SLICER_SCOPED_CLEAR_AND_NATIVE_UNDO_OK", flush=True)
         dock.restore_button = SimpleNamespace(setVisible=lambda value: None)
+        dock.replace_button = SimpleNamespace(setVisible=lambda value: None)
         dock.draft_status = SimpleNamespace(setText=lambda value: None)
         dock.executor = ThreadPoolExecutor(max_workers=1)
         dock.run = lambda work, done: done(work())
+        # A draft states what was measured on the sample and the proposal the mask began as.
+        dock.correction = namespace["correction_time"].Clock()
+        dock.proposal_id = None
         saved = {}
 
         def request(path, body=None, headers=None, raw=False):
@@ -110,20 +117,25 @@ def run():
                 saved["draft"] = {"id": "v1", "base_revision": 0}
                 return saved["draft"]
 
+        def settle(recovery):
+            # One tick starts a request on the worker. A later one applies its result.
+            recovery.tick()
+            while recovery.saving is not None:
+                recovery.saving.result(timeout=5)
+                recovery.tick()
+
         dock.request = request
         recovery = namespace["volume_drafts"].VolumeDraft(dock, original)
-        recovery.tick()
+        settle(recovery)
         dock.apply_mask(expected)
         recovery.tick()
         assert recovery.due
         recovery.due = 0
-        recovery.tick()
-        recovery.saving.result(timeout=5)
-        recovery.tick()
+        settle(recovery)
         assert saved["content"] == expected.tobytes()
         dock.apply_mask(original)
         recovery = namespace["volume_drafts"].VolumeDraft(dock, original)
-        recovery.tick()
+        settle(recovery)
         assert recovery.pending
         recovery.restore()
         np.testing.assert_array_equal(dock.current_mask(), expected)
@@ -131,9 +143,7 @@ def run():
         np.testing.assert_array_equal(dock.current_mask(), original)
         recovery.tick()
         recovery.due = 0
-        recovery.tick()
-        recovery.saving.result(timeout=5)
-        recovery.tick()
+        settle(recovery)
         dock.executor.shutdown()
         assert not saved
         print("SLICER_RECOVER_PRIVATE_DRAFT_AND_UNDO_OK", flush=True)

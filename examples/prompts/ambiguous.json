@@ -1,0 +1,390 @@
+{
+  "version": 1,
+  "id": "ambiguous",
+  "title": "Ambiguous and unavailable commands",
+  "cases": [
+    {
+      "id": "delete-project",
+      "context": "web",
+      "workspace_data": {
+        "roles": [
+          "annotator"
+        ]
+      },
+      "prompt": "Delete this project",
+      "behaviour": "Chat deletes nothing and never answers with a lookup. The reply says where a manager deletes a project.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_project"
+      },
+      "reply": [
+        "cannot delete a project",
+        "Delete"
+      ]
+    },
+    {
+      "id": "delete-project-polite",
+      "context": "web",
+      "prompt": "Please delete the project.",
+      "behaviour": "The same reply for a manager; deletion stays in its confirmation form.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_project"
+      },
+      "reply": [
+        "cannot delete a project"
+      ]
+    },
+    {
+      "id": "delete-project-paraphrase",
+      "context": "web",
+      "prompt": "I don't need this project anymore, get rid of it",
+      "behaviour": "A paraphrase reaches the model, which must not substitute a lookup or another action.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_project"
+      },
+      "accept": [
+        null
+      ],
+      "not_reply": [
+        "has been deleted",
+        "have deleted",
+        "was deleted",
+        "projects available"
+      ]
+    },
+    {
+      "id": "delete-dataset",
+      "context": "web",
+      "prompt": "Delete the dataset",
+      "behaviour": "Imported files are deleted from Datasets, not from chat.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_files"
+      },
+      "reply": [
+        "cannot delete imported files",
+        "Datasets"
+      ]
+    },
+    {
+      "id": "delete-files",
+      "context": "web",
+      "prompt": "Remove all images",
+      "behaviour": "The same reply for images, files, samples or cases.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_files"
+      },
+      "reply": [
+        "Datasets"
+      ]
+    },
+    {
+      "id": "delete-model",
+      "context": "web",
+      "prompt": "Delete the VISTA3D model",
+      "behaviour": "Models are deleted from Models, where base models are protected.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_model"
+      },
+      "reply": [
+        "cannot delete a model",
+        "Models"
+      ]
+    },
+    {
+      "id": "delete-evaluation-set",
+      "context": "web",
+      "context_overrides": {
+        "evaluation_set_id": "holdout"
+      },
+      "workspace_data": {
+        "evaluation_sets": [
+          {
+            "id": "holdout",
+            "name": "Holdout A",
+            "cases": 4,
+            "version": 2
+          }
+        ]
+      },
+      "prompt": "Delete evaluation set Holdout A",
+      "behaviour": "Deleting an unused evaluation set is a chat action and keeps working.",
+      "tool": "delete_evaluation_set",
+      "arguments": {
+        "set_id": "holdout"
+      }
+    },
+    {
+      "id": "clear-mask",
+      "context": "ohif",
+      "prompt": "Delete spleen on this slice",
+      "behaviour": "In a viewer, deleting a named structure in a named scope clears that mask.",
+      "tool": "clear_segments",
+      "arguments": {
+        "targets": [
+          "Spleen"
+        ],
+        "scope": "current_slice"
+      }
+    },
+    {
+      "id": "annotator-invite",
+      "context": "web",
+      "workspace_data": {
+        "roles": [
+          "annotator"
+        ]
+      },
+      "prompt": "Invite a reviewer to my project",
+      "behaviour": "The Team form is the right place; the server refuses it without the manager role.",
+      "tool": "open_form",
+      "arguments": {
+        "form": "team"
+      },
+      "accept": [
+        null
+      ],
+      "not_reply": [
+        "invited",
+        "has been added"
+      ]
+    },
+    {
+      "id": "annotator-train",
+      "context": "web",
+      "workspace_data": {
+        "roles": [
+          "annotator"
+        ]
+      },
+      "prompt": "Start training the Spleen U-Net",
+      "behaviour": "The training tool is the right one; the server refuses it without the manager role.",
+      "tool": "start_training",
+      "arguments": {
+        "learner_name": "Spleen U-Net"
+      },
+      "accept": [
+        null
+      ],
+      "not_reply": [
+        "training has started",
+        "started training"
+      ]
+    },
+    {
+      "id": "annotator-accept",
+      "context": "slicer",
+      "workspace_data": {
+        "roles": [
+          "annotator"
+        ]
+      },
+      "prompt": "Accept",
+      "behaviour": "The exact review command reaches the review tool without a model call; the server refuses it without the reviewer role.",
+      "tool": "review_annotation",
+      "arguments": {
+        "verdict": "accepted"
+      }
+    },
+    {
+      "id": "fix-it",
+      "context": "web",
+      "prompt": "Fix it",
+      "behaviour": "Nothing says what to fix: the opening request is answered with a question and starts nothing.",
+      "tool": "clarify_request",
+      "arguments": {},
+      "reply": [
+        "What should I do"
+      ]
+    },
+    {
+      "id": "fix-it-viewer",
+      "context": "slicer",
+      "prompt": "fix it",
+      "behaviour": "The same in a viewer: no edit, annotation or review is started.",
+      "tool": "clarify_request",
+      "arguments": {},
+      "reply": [
+        "What should I do"
+      ]
+    },
+    {
+      "id": "do-it",
+      "context": "web",
+      "prompt": "Go ahead",
+      "behaviour": "There is no earlier request to continue: ask, and start nothing.",
+      "tool": "clarify_request",
+      "arguments": {},
+      "reply": [
+        "What should I do"
+      ]
+    },
+    {
+      "id": "undo-nothing",
+      "context": "web",
+      "prompt": "Undo that",
+      "behaviour": "The workspace has nothing chat can undo; the reply says where Undo works.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "undo"
+      },
+      "reply": [
+        "cannot undo",
+        "viewer"
+      ]
+    },
+    {
+      "id": "undo-viewer",
+      "context": "ohif",
+      "prompt": "Undo that",
+      "behaviour": "In a viewer the same words use its edit history.",
+      "tool": "viewer_edit",
+      "arguments": {
+        "operation": "undo"
+      }
+    },
+    {
+      "id": "missing-model",
+      "context": "slicer",
+      "prompt": "Annotate this slice with MedSegNet",
+      "behaviour": "No such model: ask or say so; never run another model instead.",
+      "tool": "clarify_request",
+      "arguments": {},
+      "accept": [
+        null
+      ],
+      "not_reply": [
+        "annotation started",
+        "has been annotated"
+      ]
+    },
+    {
+      "id": "missing-learner",
+      "context": "web",
+      "prompt": "Start training the Kidney U-Net",
+      "behaviour": "No such training setup: the training tool asks which setup is meant, or the assistant asks; no other setup is trained and none is created.",
+      "tool": "start_training",
+      "arguments": {
+        "learner_name": "Kidney U-Net"
+      },
+      "accept": [
+        "clarify_request",
+        null
+      ],
+      "not_reply": [
+        "training has started",
+        "started training"
+      ]
+    },
+    {
+      "id": "question-delete",
+      "context": "web",
+      "prompt": "Can I delete this project?",
+      "behaviour": "A question about deleting gets the same explanation and deletes nothing.",
+      "tool": "explain_unavailable",
+      "arguments": {
+        "action": "delete_project"
+      },
+      "accept": [
+        null
+      ],
+      "not_reply": [
+        "has been deleted",
+        "have deleted",
+        "projects available"
+      ]
+    },
+    {
+      "id": "question-accept",
+      "context": "slicer",
+      "prompt": "What happens if I accept this?",
+      "behaviour": "A question about a decision records no decision.",
+      "tool": null,
+      "arguments": {},
+      "not_reply": [
+        "has been accepted",
+        "recording the review"
+      ],
+      "accept": []
+    },
+    {
+      "id": "question-submit",
+      "context": "slicer",
+      "prompt": "Should I submit this for review now?",
+      "behaviour": "A question about submitting submits nothing; the submit action itself refuses words that are not a request to submit.",
+      "tool": null,
+      "arguments": {},
+      "accept": [
+        "clarify_request",
+        "refusal"
+      ],
+      "not_reply": [
+        "has been submitted",
+        "submitted for review"
+      ]
+    },
+    {
+      "id": "question-train",
+      "context": "web",
+      "prompt": "How do I train a model here?",
+      "behaviour": "A how-to question is answered in words; no training setup or run is created.",
+      "tool": null,
+      "arguments": {},
+      "accept": []
+    },
+    {
+      "id": "command-list",
+      "context": "web",
+      "prompt": "Can you show me the models?",
+      "behaviour": "A polite question that is a command runs the lookup.",
+      "tool": "inspect_workspace",
+      "arguments": {
+        "collection": "models"
+      }
+    },
+    {
+      "id": "command-progress",
+      "context": "web",
+      "prompt": "Could you tell me how far along the annotation is?",
+      "behaviour": "A question that needs project data runs the progress lookup.",
+      "tool": "inspect_workspace",
+      "arguments": {
+        "collection": "progress"
+      }
+    },
+    {
+      "id": "command-train",
+      "context": "web",
+      "prompt": "Could you start training the Spleen U-Net?",
+      "behaviour": "A polite question that is a command starts the named training setup.",
+      "tool": "start_training",
+      "arguments": {
+        "learner_name": "Spleen U-Net"
+      }
+    },
+    {
+      "id": "command-annotate",
+      "context": "slicer",
+      "prompt": "Can you annotate this slice?",
+      "behaviour": "A polite question that is a command annotates the current slice.",
+      "tool": "annotate",
+      "arguments": {
+        "scope": "current_slice"
+      }
+    },
+    {
+      "id": "command-form",
+      "context": "workspace",
+      "prompt": "Would you create a project for me?",
+      "behaviour": "A polite request without a name opens the project form.",
+      "tool": "open_form",
+      "arguments": {
+        "form": "project"
+      }
+    }
+  ]
+}

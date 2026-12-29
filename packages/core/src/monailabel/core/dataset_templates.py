@@ -33,6 +33,8 @@ class DatasetTemplate(Contract):
     download_bytes: int = 0
     has_masks: bool = False
     targets: list[str] = Field(default_factory=list)
+    # The standard anatomy color of those targets that have one.
+    target_colors: dict[str, str] = Field(default_factory=dict)
     channels: list[str] = Field(default_factory=list)
     sections: list[str] = Field(default_factory=lambda: ["training"])
     importable: bool = True

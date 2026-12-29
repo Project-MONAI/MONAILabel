@@ -30,8 +30,8 @@ from monailabel.core.models import (
     StartTraining,
     TrainingMode,
     TrainingSampleFilter,
-    TrainRequest,
 )
+from monailabel.providers.sam import MODELS as SAM_MODELS
 from monailabel.server.labels import resolve_labels
 from monailabel.server.models.anatomy import ANATOMY_MODELS
 from monailabel.totalsegmentator.catalog import MODELS as TOTAL_MODELS
@@ -41,7 +41,13 @@ from .base import Empty, ToolContext, ToolRegistry, require
 
 class LearnerArgs(Contract):
     recipe: Literal[
-        "monai-unet", "nnunet-v2", "vista3d", "totalsegmentator-ct", "totalsegmentator-mr"
+        "monai-unet",
+        "nnunet-v2",
+        "vista3d",
+        "totalsegmentator-ct",
+        "totalsegmentator-mr",
+        "sam2",
+        "medsam2",
     ]
     modality: Literal["CT", "MRI"] | None = Field(
         default=None,
@@ -58,7 +64,7 @@ class LearnerArgs(Contract):
     parent_model_id: str | None = None
     initialization: Literal["scratch", "fine_tune"] | None = Field(
         default=None,
-        description="Omit for the recipe default: fine_tune for VISTA3D/TotalSegmentator, "
+        description="Omit for the recipe default: fine_tune for VISTA3D/TotalSegmentator/SAM, "
         "scratch for U-Net and nnU-Net v2.",
     )
     start_now: bool = False
@@ -277,10 +283,15 @@ def create_learner(ctx: ToolContext, args: LearnerArgs) -> AssistantReply:
             )
         args = args.model_copy(update={"targets": [foreground[0].name]})
     parent = args.parent_model_id
-    initialization = args.initialization or (
-        "fine_tune" if args.recipe in ANATOMY_MODELS else "scratch"
-    )
-    if initialization == "fine_tune" and not parent and args.recipe in ANATOMY_MODELS:
+    # These recipes start from a read-only base that every project is given.
+    pretrained = args.recipe in ANATOMY_MODELS or args.recipe in SAM_MODELS
+    initialization = args.initialization or ("fine_tune" if pretrained else "scratch")
+    if args.recipe in SAM_MODELS and initialization == "scratch":
+        raise DomainError(
+            f"{SAM_MODELS[args.recipe].name} cannot be trained from scratch. "
+            "Fine-tune it from its base model."
+        )
+    if initialization == "fine_tune" and not parent and pretrained:
         service.presets.ensure(project.id)
         parent = next(
             (
@@ -310,6 +321,8 @@ def create_learner(ctx: ToolContext, args: LearnerArgs) -> AssistantReply:
                     if args.recipe == "monai-unet"
                     else "nnU-Net v2"
                     if args.recipe == "nnunet-v2"
+                    else SAM_MODELS[args.recipe].name
+                    if args.recipe in SAM_MODELS
                     else TOTAL_MODELS.get(args.recipe, ("VISTA3D", ""))[0]
                 )
                 + (" · " + ", ".join(names) if names else " project model")
@@ -335,6 +348,9 @@ def create_learner(ctx: ToolContext, args: LearnerArgs) -> AssistantReply:
             + (
                 "Weights will initialize from scratch. "
                 if not parent
+                else "Fine-tuning keeps its initial model unchanged; each version answers "
+                "box and point prompts on one image or slice. "
+                if args.recipe in SAM_MODELS
                 else "Fine-tuning will copy its initial model. "
             )
             + (
@@ -453,52 +469,45 @@ def train(ctx: ToolContext, args: TrainArgs) -> AssistantReply:
         ]
         if len(learners) == 1:
             learner_id = learners[0].id
-    if not learner_id and ctx.project.is_demo:
-        job = ctx.service.learning.train(
-            ctx.project.id,
-            TrainRequest(snapshot_id=require(ctx.context.snapshot_id, "a dataset snapshot")),
-        )
-    else:
-        learner = ctx.service.store.get(Learner, require(learner_id, "a trainable project model"))
-        if learner.project_id != ctx.project_id:
-            raise DomainError("Learner belongs to another project.")
-        mode = (
-            (TrainingMode.FINE_TUNE if learner.initial_model_id else TrainingMode.SCRATCH)
-            if args.mode == "auto"
-            else TrainingMode(args.mode)
-        )
-        label_ids = None
-        if args.targets is not None:
-            labels = {label.name.casefold(): label.id for label in ctx.project.labels if label.id}
-            missing = [name for name in args.targets if name.casefold() not in labels]
-            if missing:
-                raise DomainError("Annotate these targets before training: " + ", ".join(missing))
-            label_ids = [0] + [labels[name.casefold()] for name in args.targets]
-        job = ctx.service.learning.start(
-            ctx.project.id,
-            learner.id,
-            StartTraining(
-                sample_filter=args.sample_filter,
-                mode=mode,
-                label_ids=label_ids,
-                config=args.config,
-                evaluation_set_id=set_id,
-                evaluation_version_id=args.evaluation_version_id,
-                validation_percentage=args.validation_percentage
-                if not (set_id or args.evaluation_version_id)
-                else None,
-                parent_model_id=(parent_id or learner.initial_model_id)
-                if mode != TrainingMode.SCRATCH
-                else None,
-            ),
-            authorized_by=ctx.user.id,
-        )
+    learner = ctx.service.store.get(Learner, require(learner_id, "a trainable project model"))
+    if learner.project_id != ctx.project_id:
+        raise DomainError("Learner belongs to another project.")
+    mode = (
+        (TrainingMode.FINE_TUNE if learner.initial_model_id else TrainingMode.SCRATCH)
+        if args.mode == "auto"
+        else TrainingMode(args.mode)
+    )
+    label_ids = None
+    if args.targets is not None:
+        labels = {label.name.casefold(): label.id for label in ctx.project.labels if label.id}
+        missing = [name for name in args.targets if name.casefold() not in labels]
+        if missing:
+            raise DomainError("Annotate these targets before training: " + ", ".join(missing))
+        label_ids = [0] + [labels[name.casefold()] for name in args.targets]
+    job = ctx.service.learning.start(
+        ctx.project.id,
+        learner.id,
+        StartTraining(
+            sample_filter=args.sample_filter,
+            mode=mode,
+            label_ids=label_ids,
+            config=args.config,
+            evaluation_set_id=set_id,
+            evaluation_version_id=args.evaluation_version_id,
+            validation_percentage=args.validation_percentage
+            if not (set_id or args.evaluation_version_id)
+            else None,
+            parent_model_id=(parent_id or learner.initial_model_id)
+            if mode != TrainingMode.SCRATCH
+            else None,
+        ),
+        authorized_by=ctx.user.id,
+    )
     return AssistantReply(
         assistant="learning",
-        message=(f"Training {learner.name}" if learner_id else "Training")
-        + " on an immutable snapshot of accepted cases.",
+        message=f"Training {learner.name} on an immutable snapshot of accepted cases.",
         job_id=job.id,
-        data={"learner_id": learner_id} if learner_id else {},
+        data={"learner_id": learner.id},
     )
 
 
@@ -517,29 +526,37 @@ def evaluate(ctx: ToolContext, args: EvaluateArgs) -> AssistantReply:
     version_id = args.evaluation_version_id or (
         ctx.context.evaluation_version_id if not args.snapshot_id and not set_id else None
     )
-    job = ctx.service.learning.evaluate(
-        ctx.project.id,
-        EvaluateRequest(
-            evaluation_set_id=set_id if not version_id else None,
-            snapshot_id=(args.snapshot_id or ctx.context.snapshot_id)
-            if not version_id and not set_id
-            else None,
-            evaluation_version_id=version_id,
-            candidate_id=require(
-                ctx.model_id(args.candidate_id, args.candidate_name)
-                if args.candidate_name
-                else args.candidate_id or ctx.context.model_id,
-                "the candidate model",
-            ),
-            baseline_id=require(
-                ctx.model_id(args.baseline_id, args.baseline_name)
-                if args.baseline_name
-                else args.baseline_id or ctx.context.baseline_id,
-                "the baseline model",
-            ),
+    request = EvaluateRequest(
+        evaluation_set_id=set_id if not version_id else None,
+        snapshot_id=(args.snapshot_id or ctx.context.snapshot_id)
+        if not version_id and not set_id
+        else None,
+        evaluation_version_id=version_id,
+        candidate_id=require(
+            ctx.model_id(args.candidate_id, args.candidate_name)
+            if args.candidate_name
+            else args.candidate_id or ctx.context.model_id,
+            "the candidate model",
         ),
-        authorized_by=ctx.user.id,
+        baseline_id=require(
+            ctx.model_id(args.baseline_id, args.baseline_name)
+            if args.baseline_name
+            else args.baseline_id or ctx.context.baseline_id,
+            "the baseline model",
+        ),
     )
+    # Held-out images leave the workspace only after the approval the Models page asks for.
+    check = ctx.service.learning.evaluation_readiness(ctx.project.id, request, ctx.user.id)
+    if check.remote_models and not check.blocker:
+        names = " and ".join(check.remote_models)
+        cases = f"{check.sample_count:,} held-out case{'' if check.sample_count == 1 else 's'}"
+        return AssistantReply(
+            assistant="learning",
+            message=f"{names} {'runs' if len(check.remote_models) == 1 else 'run'} outside this "
+            f"workspace, and this comparison would send {cases} there. Choose Compare on the "
+            "Models page to approve it. No images have been sent.",
+        )
+    job = ctx.service.learning.evaluate(ctx.project.id, request, authorized_by=ctx.user.id)
     return AssistantReply(
         assistant="learning", message="Started held-out evaluation.", job_id=job.id
     )

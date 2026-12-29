@@ -39,27 +39,43 @@ from monailabel.core.models import (
 from monailabel.core.video import VideoAsset
 from monailabel.server.assistant_tools import catalog
 from monailabel.server.assistant_tools.base import ToolContext
-from monailabel.server.assistant_tools.workspace import direct_command, model_summary
+from monailabel.server.assistant_tools.workspace import (
+    COMPLETE,
+    SPLIT_GUIDANCE,
+    direct_command,
+    form_for_split,
+    model_summary,
+    tool_output,
+)
 from monailabel.server.batch_annotation import candidates
 from monailabel.server.instructions import (
+    ANSWER_TOOLS,
+    EXPLANATION,
+    LISTING,
     WORKFLOW_TOOL_REMINDER,
     SkillSession,
     coordinator_instructions,
 )
 from monailabel.server.review_units.queue import saved_reviews
+from monailabel.server.slides import regions as slide_regions
 from monailabel.server.video.models import VideoEditor
 
 if TYPE_CHECKING:
     from monailabel.core.models import User
     from monailabel.server.service import Services
 
+# Tool output one turn may add to the coordinator's context, in characters. A 16k-token
+# local model must still fit its instructions, history, skills and tool schemas.
+TURN_LIMIT = 12000
+
 
 class Assistants:
     def __init__(self, services: "Services", provider: ChatProvider):
         self.services = services
         self.provider = provider
-        # Lock stripes bound memory. The service has one owner process.
-        self.locks = [threading.Lock() for _ in range(64)]
+        # Conversations with a prompt in progress. The service has one owner process.
+        self.busy: set[str] = set()
+        self.guard = threading.Lock()
 
     def run(
         self, project_id: str | None, request: AssistantRequest, token: str | None
@@ -68,16 +84,18 @@ class Assistants:
         if project_id:
             self.services.auth.require(user, project_id)
         identifier = request.conversation_id or request.request_id
-        lock = self.locks[int(identifier[:8], 16) % len(self.locks)]
-        if not lock.acquire(blocking=False):
-            raise Conflict(
-                "This conversation is processing a prompt. Wait for its reply "
-                "before sending another."
-            )
+        with self.guard:
+            if identifier in self.busy:
+                raise Conflict(
+                    "This conversation is processing a prompt. Wait for its reply "
+                    "before sending another."
+                )
+            self.busy.add(identifier)
         try:
             return self._run(identifier, project_id, request, user, token)
         finally:
-            lock.release()
+            with self.guard:
+                self.busy.discard(identifier)
 
     def _run(
         self,
@@ -145,14 +163,18 @@ class Assistants:
             if asset.project_id != project_id:
                 raise DomainError("Selected asset belongs to another project.")
             if context.base_revision is None:
-                context = context.model_copy(update={"base_revision": asset.revision})
+                based = slide_regions.revision(store, asset, context.image_region)
+                context = context.model_copy(update={"base_revision": based})
         if context.video:
             source_kind = "video"
             video = store.get(VideoAsset, context.video.video_id)
             editor = store.get(VideoEditor, context.video.editor_id)
             if video.project_id != project_id or editor.asset_id != video.id:
                 raise DomainError("Selected video editor belongs to another project.")
-        ctx = ToolContext(self.services, project_id, user, context, request.message)
+        creates = self.services.auth.can_create_projects(user)
+        ctx = ToolContext(
+            self.services, project_id, user, context, request.message, creates_projects=creates
+        )
         registry = catalog(ctx)
         skill_session = SkillSession(
             registry.definitions(),
@@ -160,6 +182,7 @@ class Assistants:
             project=bool(project_id),
             in_workspace=not (context.viewer_actions or context.video),
             source_kind=source_kind,
+            explanation=bool(EXPLANATION.match(request.message)),
             inspect=lambda collection: registry.execute(
                 ToolCall(
                     id="skill-context",
@@ -210,11 +233,19 @@ class Assistants:
             + current
         )
         used: list[str] = []
+        fed = 0
+        complete = False
         reply: AssistantReply | None = None
         repair_tool: str | None = None
         routing_error: DomainError | None = None
         repairs = 0
-        native_command = direct_command(request.message, context, project=bool(project_id))
+        native_command = direct_command(
+            request.message,
+            context,
+            project=bool(project_id),
+            first=not conversation.turns,
+            creates=creates,
+        )
         for step in range(8):
             if step == 0 and request.continue_tool:
                 if (
@@ -236,14 +267,20 @@ class Assistants:
             elif step == 0 and native_command:
                 response = ChatMessage(role="assistant", tool_calls=[native_command])
             else:
-                response = self.provider.complete(
-                    messages,
-                    skill_session.definitions(),
-                    # Force discovery only. Some constrained decoders impose property
-                    # order and lose optional action arguments emitted out of that order.
-                    # Typed validation and the repair loop still guard actual actions.
-                    require_tool=not skill_session.active,
-                )
+                try:
+                    response = self.provider.complete(
+                        messages,
+                        skill_session.definitions(),
+                        # Force discovery only. Some constrained decoders impose property
+                        # order and lose optional action arguments emitted out of that order.
+                        # Typed validation and the repair loop still guard actual actions.
+                        require_tool=not skill_session.active,
+                    )
+                except DomainError as error:
+                    # A full context ends planning; a finished lookup still answers.
+                    if error.code != "coordinator_context_limit" or reply is None:
+                        raise
+                    break
                 # A sign-out or membership change may have happened while the
                 # coordinator was working. Recheck before acting on its reply.
                 current_user = self.services.auth.authenticate(token)
@@ -262,7 +299,20 @@ class Assistants:
             if not response.tool_calls:
                 if routing_error:
                     raise routing_error
-                if reply and used and used[-1] in {"inspect_workspace", "list_videos"}:
+                if (
+                    reply
+                    and used
+                    and used[-1] in {"inspect_workspace", "list_videos"}
+                    # An explanation, where every skill was loaded to answer, is the
+                    # coordinator's own text; its lookup only gave it context.
+                    and (
+                        complete
+                        or LISTING.match(request.message)
+                        or skill_session.needs_action
+                        or not skill_session.active
+                        or not response.content.strip()
+                    )
+                ):
                     # A read tool can fulfill a listing request. Retain its factual reply,
                     # rather than asking for a mutation or trusting an unexecuted action claim.
                     break
@@ -345,6 +395,45 @@ class Assistants:
                 current.append(output)
                 messages.append(output)
                 continue
+            if skill_session.explanation and call.name not in ANSWER_TOOLS:
+                # “How do I…” asks for words. A model that acts instead changes work unasked.
+                if repairs >= 2:
+                    raise DomainError(
+                        "That was a question, so nothing was started. To run the action, "
+                        "ask for it directly.",
+                        code="coordinator_invalid_response",
+                        status=502,
+                    )
+                repairs += 1
+                output = ChatMessage(
+                    role="tool",
+                    tool_call_id=call.id,
+                    content=json.dumps(
+                        {
+                            "error": "The user asked a question. No operation was started.",
+                            "guidance": "Answer in plain words how the user can do this. "
+                            "Do not call an action tool.",
+                        }
+                    ),
+                )
+                current.append(output)
+                messages.append(output)
+                continue
+            if repairs < 2 and form_for_split(request.message, call):
+                repairs += 1
+                output = ChatMessage(
+                    role="tool",
+                    tool_call_id=call.id,
+                    content=json.dumps(
+                        {
+                            "error": "A form cannot import a percentage. Nothing was opened.",
+                            "guidance": SPLIT_GUIDANCE,
+                        }
+                    ),
+                )
+                current.append(output)
+                messages.append(output)
+                continue
             if receipt is None:
                 receipt = ToolExecution(
                     id=receipt_id,
@@ -402,11 +491,20 @@ class Assistants:
                 )
             used.append(call.name)
             output = ChatMessage(
-                role="tool", tool_call_id=call.id, content=result.model_dump_json()
+                role="tool",
+                tool_call_id=call.id,
+                # A collection its skill attached this turn is not given to the model twice.
+                content=json.dumps({"message": "Already attached above as workspace_data."})
+                if call.name == "inspect_workspace"
+                and call.arguments.get("collection") in skill_session.attached
+                and {k for k, v in call.arguments.items() if v} == {"collection"}
+                else tool_output(result, max(1500, TURN_LIMIT - fed)),
             )
+            fed += len(output.content)
             current.append(output)
             messages.append(output)
             if call.name in {"inspect_workspace", "list_videos"}:
+                complete = call.arguments.get("collection") in COMPLETE
                 # A corrected lookup can resume planning. A failed write still requires
                 # the original action, even when a lookup also needed a repair.
                 if repair_tool == call.name:
@@ -470,7 +568,9 @@ class Assistants:
                 }
                 result["dataset"] = {
                     "total_images": len(assets),
-                    "images_available_for_batch_annotation": len(candidates(session, project.id)),
+                    "images_available_for_batch_annotation": len(
+                        candidates(session, project.id, user_id=ctx.user.id)
+                    ),
                 }
             result["roles"] = [
                 str(role) for role in sorted(self.services.auth.roles(ctx.user, project.id))

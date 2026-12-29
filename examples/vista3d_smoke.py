@@ -52,7 +52,11 @@ def main() -> None:
         checksum = hashlib.file_digest(stream, "sha256").hexdigest()
     with (
         tempfile.TemporaryDirectory(prefix="monailabel-vista-smoke-") as directory,
-        TestClient(create_app(Path(directory), chat_provider=NoChat())) as http,
+        TestClient(
+            create_app(Path(directory), chat_provider=NoChat()),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
+        ) as http,
     ):
         client = Client(http=http)
         client.post(

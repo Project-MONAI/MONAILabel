@@ -108,6 +108,23 @@ if (matches.length === 4) {
     "Pinned ONNX browser bundle changed; review its filename fallback.",
   );
 }
+// OHIF leaves its segment list empty for modality OT ("Segmentation not
+// supported"), and a NIfTI viewing copy is written as OT. The copy is an
+// ordinary volume with an editable mask, so its segments are listed too.
+const segmentList = path.join(
+  source,
+  "extensions/cornerstone/src/hooks/useViewportSegmentations.ts",
+);
+const segmentCode = fs.readFileSync(segmentList, "utf8");
+const excluded = "const excludedModalities = ['SM', 'OT', 'DOC', 'ECG'];";
+const listed = "const excludedModalities = ['SM', 'DOC', 'ECG'];";
+if (segmentCode.includes(excluded)) {
+  fs.writeFileSync(segmentList, segmentCode.replace(excluded, listed));
+} else if (!segmentCode.includes(listed)) {
+  throw new Error(
+    "Pinned OHIF segment list changed; review its excluded modalities.",
+  );
+}
 const configPath = path.join(source, "platform/app/pluginConfig.json");
 const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
 for (const [folder, category, name] of [
@@ -152,15 +169,22 @@ const entry = path.join(dist, "index.html");
 if (!fs.existsSync(entry))
   throw new Error("OHIF build did not produce its entry page.");
 // Externalize the upstream inline bootstraps so the server can retain its strict script policy.
+// One of them carries a type attribute; a script that names a file is left as it is.
 const html = fs
   .readFileSync(entry, "utf8")
-  .replace(/<script>(.*?)<\/script>/gs, (_, script) => {
-    const name =
-      "bootstrap-" +
-      createHash("sha256").update(script).digest("hex").slice(0, 16) +
-      ".js";
-    fs.writeFileSync(path.join(dist, name), script);
-    return `<script src="${recipe.public_url}${name}"></script>`;
-  });
+  .replace(
+    /<script(\s[^>]*)?>(.*?)<\/script>/gs,
+    (tag, attributes = "", script) => {
+      if (/\ssrc\s*=/.test(attributes) || !script.trim()) return tag;
+      const name =
+        "bootstrap-" +
+        createHash("sha256").update(script).digest("hex").slice(0, 16) +
+        ".js";
+      fs.writeFileSync(path.join(dist, name), script);
+      return `<script${attributes} src="${recipe.public_url}${name}"></script>`;
+    },
+  );
+if (/<script(?![^>]*\ssrc\s*=)[^>]*>(?!\s*<\/script>)/.test(html))
+  throw new Error("The OHIF entry page still holds an inline script.");
 fs.writeFileSync(entry, html);
 console.log("OHIF build ready:", dist);

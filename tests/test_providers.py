@@ -243,7 +243,8 @@ def test_chat_polygon_adapter_uses_exact_model_and_environment_key(
         ),
     )
     assert result.mask.shape == (3, 5)
-    assert result.mask[0, 4] == 1 and result.mask[2, 4] == 0
+    # x=4 is the polygon's right edge, so the pixel beyond it stays empty.
+    assert result.mask[0, 2] == 1 and result.mask[0, 4] == 0 and result.mask[2, 4] == 0
 
 
 @pytest.mark.parametrize("provider_model", ["gemini-3.8-flash", "gcp/google/gemini-3.8-flash"])

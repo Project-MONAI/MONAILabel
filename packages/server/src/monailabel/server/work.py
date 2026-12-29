@@ -11,6 +11,7 @@
 
 """Case ownership coordinates work without granting access or changing reviews."""
 
+from collections.abc import Callable
 from threading import BoundedSemaphore
 
 from fastapi import APIRouter, Depends
@@ -20,6 +21,7 @@ from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.geometry import label_counts
 from monailabel.core.models import (
     Annotation,
+    Asset,
     Job,
     Membership,
     Project,
@@ -27,12 +29,26 @@ from monailabel.core.models import (
     SelectionRequest,
     User,
 )
-from monailabel.core.work import AssignCases, Assignment, MaskCheck, MaskQuality
+from monailabel.core.work import AssignCases, Assignment, MaskCheck, MaskQuality, SliceFindings
 from monailabel.server.access import Principal, Service, authorize
 from monailabel.server.learning_data.cases import cases
+from monailabel.server.mask_corrections import shape_flags
+from monailabel.server.review_units.decisions import sole_submitters
 from monailabel.server.selection_pool import pool
+from monailabel.server.storage import Session
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
+
+
+def _own_cases(session: Session, project_id: str) -> Callable[[str, str], bool]:
+    """Whether a member would be reviewing a case in which every submission is their own.
+
+    Where the project requires a different reviewer, such a review is not assigned or
+    offered, and an assignment that became one is treated as absent until it is replaced.
+    """
+    blocked = sole_submitters(session, project_id)
+    accounts = {m.id: m.user_id for m in session.list(Membership, project_id)} if blocked else {}
+    return lambda membership_id, asset_id: accounts.get(membership_id) in blocked.get(asset_id, ())
 
 
 @router.get("/projects/{project_id}/assignments")
@@ -42,8 +58,12 @@ def assignments(project_id: str, user: Principal, service: Service) -> list[Assi
         members = {
             m.id for m in session.list(Membership, project_id) if manager or m.user_id == user.id
         }
+        own = _own_cases(session, project_id)
         return [
-            item for item in session.list(Assignment, project_id) if item.membership_id in members
+            item
+            for item in session.list(Assignment, project_id)
+            if item.membership_id in members
+            and not (item.task == "review" and own(item.membership_id, item.asset_id))
         ]
 
 
@@ -85,6 +105,21 @@ def assign_cases(project_id: str, body: AssignCases, service: Service) -> list[A
             }
             if not ids <= {a.id for a in allowed.assets if revisions.get(a.id) == a.revision}:
                 raise Conflict("Ranked work changed. Refresh and rank the remaining cases.")
+        own = _own_cases(session, project_id) if body.task == "review" else None
+        skipped = {
+            asset_id
+            for asset_id in ids
+            if own and body.membership_id is not None and own(body.membership_id, asset_id)
+        }
+        if skipped and skipped == ids:
+            # The rest of a selection is still assigned; with nothing left, say why.
+            raise DomainError(
+                "This project requires a different reviewer: "
+                f"{session.get(User, member.user_id).username} submitted every selected case. "
+                "Choose another reviewer, or ask a manager to turn off "
+                "“Require a different reviewer” in the project settings.",
+                code="different_reviewer_required",
+            )
         previous = {
             item.asset_id: item
             for item in session.list(Assignment, project_id)
@@ -93,8 +128,12 @@ def assign_cases(project_id: str, body: AssignCases, service: Service) -> list[A
         result = []
         for target in body.targets:
             old = previous.get(target.asset_id)
-            if target.previous_id != (old.id if old else None):
+            # An assignment that is not listed cannot be named by the page replacing it.
+            unlisted = bool(old and own and own(old.membership_id, old.asset_id))
+            if target.previous_id != (old.id if old and not unlisted else None):
                 raise Conflict("An assignment changed. Refresh My Work and try again.")
+            if target.asset_id in skipped:
+                continue
             if old:
                 session.connection.execute(
                     "DELETE FROM records WHERE kind='Assignment' AND id=?", (old.id,)
@@ -181,4 +220,14 @@ def _inspect_mask(annotation_id: str, service: Service) -> MaskQuality:
                 flags=flags,
             )
         )
-    return MaskQuality(annotation_id=annotation.id, revision=annotation.revision, structures=checks)
+    # What My Work showed for this mask when it was generated: the same function, so the
+    # same count for an unchanged mask, and the same cap on the findings of one label.
+    slices = shape_flags(
+        mask, service.store.get(Asset, annotation.asset_id), [check.label_id for check in checks]
+    )
+    return MaskQuality(
+        annotation_id=annotation.id,
+        revision=annotation.revision,
+        structures=checks,
+        slices=[SliceFindings.model_validate(item) for item in slices],
+    )

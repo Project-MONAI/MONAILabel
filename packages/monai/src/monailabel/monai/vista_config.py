@@ -11,15 +11,15 @@
 
 """Settings for automatic VISTA3D CT inference and separate project fine-tuning."""
 
-from typing import Literal, Self
+from typing import Self
 
 from pydantic import Field, model_validator
 
+from monailabel.core.gpu import without_device
 from monailabel.core.models import Contract
 
 
 class VistaConfig(Contract):
-    device: Literal["cuda", "cpu"] = "cuda"
     patch_size: int = Field(default=128, ge=32, le=192, multiple_of=16)
     spacing: float = Field(default=1.5, ge=0.5, le=4)
     epochs: int = Field(default=5, ge=1, le=100)
@@ -29,6 +29,11 @@ class VistaConfig(Contract):
     weight_decay: float = Field(default=0.00001, ge=0, le=1)
     seed: int = Field(default=0, ge=0)
     label_mapping: dict[int, int] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def stored(cls, settings: object) -> object:
+        return without_device(settings)
 
     @model_validator(mode="after")
     def valid_mapping(self) -> Self:

@@ -14,6 +14,7 @@ limitations under the License.
 import { escapeHTML as esc, button } from "./ui.js";
 import { showDatasets, upload } from "./dataset-import.js";
 import { reserveViewerTab, closePendingViewer } from "./viewer-launch.js";
+import { followStartup } from "./cvat-startup.js";
 
 export function videoButtons(state, asset) {
   if (!state.roles.some((role) => ["annotator", "manager"].includes(role)))
@@ -21,6 +22,21 @@ export function videoButtons(state, asset) {
   if (!state.videoCapabilities?.cvat)
     return '<span class="muted">CVAT unavailable</span>';
   return button("CVAT", "video-open", asset.id);
+}
+
+// Where a tracker lost its target: those tracks end early and can be continued in CVAT.
+export function trackingLosses(state, document) {
+  const names = new Map(state.project.labels.map((l) => [l.id, l.name]));
+  const lost = document.tracks.flatMap((track, index) =>
+    (track.losses || []).map(
+      (loss) =>
+        `${names.get(track.label_id) ?? "Track"} #${index + 1} at frame ${loss.frame}` +
+        (loss.time == null ? "" : ` (${loss.time.toFixed(2)} s)`),
+    ),
+  );
+  return lost.length
+    ? `<p data-tracking-losses>Tracking lost its target: ${esc(lost.join("; "))}. Each track ends on the frame before, and the frames it could not follow are not used for training. To continue a track, open CVAT, go to a later frame and choose Continue here.</p>`
+    : "";
 }
 
 export async function videoAction(name, id, ui) {
@@ -65,6 +81,7 @@ export async function videoAction(name, id, ui) {
                 ? "Reading video frames…"
                 : `Uploading ${Math.round(fraction * 100)}%`;
           },
+          state.user?.id,
         );
         const reserved = saved.split === "validation";
         showDatasets(state, reserved ? "validation" : "shared", "last");
@@ -92,6 +109,8 @@ export async function videoAction(name, id, ui) {
           : "Preparing CVAT. The editor will open automatically when ready; sign in to CVAT if prompted.",
       );
       safely(() => watch(job.id, projectId, viewerTab));
+      // The tab that waits for the editor lists the steps as they run.
+      followStartup(() => api(`/jobs/${job.id}`), viewerTab);
     } catch (error) {
       closePendingViewer(viewerTab);
       throw error;
@@ -134,7 +153,7 @@ export async function videoAction(name, id, ui) {
     const tracks = await api(`/videos/${id}/tracks`);
     return modal(
       "Submitted track data",
-      `<p>${esc(asset.name)} · revision ${tracks.base_revision}</p><pre>${esc(JSON.stringify(tracks.document, null, 2))}</pre>`,
+      `<p>${esc(asset.name)} · revision ${tracks.base_revision}</p>${trackingLosses(state, tracks.document)}<pre>${esc(JSON.stringify(tracks.document, null, 2))}</pre>`,
       async () => {},
       "Close",
     );

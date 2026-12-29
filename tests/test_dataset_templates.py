@@ -178,6 +178,9 @@ def test_lung_template_trains_and_compares_vista_on_fixed_references(
     decisions = client.get(prefix + "/decisions")
     assert {d["asset_id"] for d in decisions} == set(result["evaluation_asset_ids"])
     assert all(d["verdict"] == "accepted" for d in decisions)
+    # The result says which masks arrived accepted, so that the rest count as pending.
+    assert len(result["annotation_ids"]) == 5
+    assert set(result["evaluation_annotation_ids"]) == {d["annotation_id"] for d in decisions}
     for asset_id in result["annotation_asset_ids"]:
         asset = client.get("/api/assets/" + asset_id)
         client.post(
@@ -465,6 +468,9 @@ def test_chat_preserves_requested_masks_and_split(
         )
     ]
     reply = client.post(prefix + "/assistant", {"message": "Import the selected sample"})
+    # A limit of one is one image.
+    content = "image with reference masks" if include_masks else "image only"
+    assert f"Started importing up to 1 {content} from " in reply["message"]
     result = client.wait(reply["job_id"])
     assert len(result["annotation_ids"]) == int(include_masks)
     assert client.get(prefix + "/assets")[0]["split"] == split
@@ -648,6 +654,7 @@ def test_chat_combined_import_completes_both_portions_and_preserves_existing_eva
     assert len(result["asset_ids"]) == 41
     assert len(result["annotation_asset_ids"]) == 32
     assert len(result["evaluation_asset_ids"]) == len(result["annotation_ids"]) == 9
+    assert result["evaluation_annotation_ids"] == result["annotation_ids"]
     assert set(result["annotation_asset_ids"]).isdisjoint(result["evaluation_asset_ids"])
     assert set(existing["asset_ids"]) <= set(result["evaluation_asset_ids"])
     assets = client.get(prefix + "/assets")
@@ -668,6 +675,49 @@ def test_chat_combined_import_completes_both_portions_and_preserves_existing_eva
     assert again == result
     assert client.get(prefix + "/assets") == assets
     assert client.get(prefix + "/decisions") == decisions
+
+
+def test_chat_import_that_states_a_percentage_is_never_answered_with_the_upload_form(
+    client, http, template_fixture
+):
+    import json
+
+    from monailabel.server.assistant_tools.workspace import SPLIT_GUIDANCE
+
+    prefix, _, entries, write, mask = template_fixture
+    for index in range(3, 8):
+        entries[f"Task09_Spleen/imagesTr/spleen_{index}.nii.gz"] = nifti(
+            np.full(mask.shape, index, dtype=np.int16)
+        )
+        entries[f"Task09_Spleen/labelsTr/spleen_{index}.nii.gz"] = nifti(mask)
+    write(entries)
+    planner = http.app.state.services.assistants.provider
+    words = "Import Decathlon Spleen: 80% images only, 20% with evaluation labels."
+    # A model that opens the upload form is sent back to the import the words name.
+    planner.queue = [
+        chat_tool("open_form", form="dataset"),
+        chat_tool("inspect_workspace", collection="dataset_templates"),
+        chat_tool("import_dataset_split", template_id="Task09_Spleen", evaluation_percentage=20),
+    ]
+    reply = client.post(prefix + "/assistant", {"message": words})
+    assert reply["tools"] == ["inspect_workspace", "import_dataset_split"]
+    assert "form" not in reply["data"]
+    refused = json.loads(planner.calls[1][0][-1].content)
+    assert refused == {
+        "error": "A form cannot import a percentage. Nothing was opened.",
+        "guidance": SPLIT_GUIDANCE,
+    }
+    result = client.wait(reply["job_id"])
+    assert len(result["annotation_asset_ids"]) == 5 and len(result["evaluation_asset_ids"]) == 2
+    # A model that insists gets its form after two refusals: nothing fails and nothing imports.
+    planner.queue = [chat_tool("open_form", form="dataset-template")] * 3
+    opened = client.post(prefix + "/assistant", {"message": "import 50 percent for evaluation"})
+    assert opened["tools"] == ["open_form"] and opened["data"]["form"] == "dataset-template"
+    # Without a percentage the same forms open at once, as they did.
+    for said, form in [("Import files", "dataset"), ("Import a sample", "dataset-template")]:
+        planner.queue = [chat_tool("open_form", form=form)]
+        plain = client.post(prefix + "/assistant", {"message": said})
+        assert plain["tools"] == ["open_form"] and plain["data"]["form"] == form
 
 
 def test_combined_import_honors_total_limit_offset_and_annotation_label_choice(
@@ -693,6 +743,38 @@ def test_combined_import_honors_total_limit_offset_and_annotation_label_choice(
     assert {a["name"] for a in client.get(prefix + "/assets")} == {
         f"spleen_{i}.nii.gz" for i in range(3, 8)
     }
+
+
+def test_a_combined_import_counts_one_case_and_one_image_as_one(
+    client, http, template_fixture, monkeypatch
+):
+    from monailabel.server.jobs import JobContext
+
+    prefix, _, _, _, _ = template_fixture
+    said = []
+    progress = JobContext.progress
+
+    def record(self, value, message=None):
+        said.append(message)
+        progress(self, value, message)
+
+    monkeypatch.setattr(JobContext, "progress", record)
+    result = imported(client, prefix, evaluation_percentage=50, limit=2)
+    assert not result["failed"] and len(result["evaluation_asset_ids"]) == 1
+    assert "Importing 1 case for annotation/training and 1 image with labels for evaluation" in said
+    # A total of one is one case. The job then finds no second group to hold out.
+    http.app.state.services.assistants.provider.queue = [
+        chat_tool(
+            "import_dataset_template",
+            template_id="Task09_Spleen",
+            evaluation_percentage=20,
+            limit=1,
+        )
+    ]
+    reply = client.post(prefix + "/assistant", {"message": "Import one case, 20% for evaluation"})
+    assert "Started importing up to 1 case from " in reply["message"]
+    with pytest.raises(RuntimeError, match="at least two independent source groups"):
+        client.wait(reply["job_id"])
 
 
 @pytest.mark.parametrize("verdict", ["pending", "changes_requested"])

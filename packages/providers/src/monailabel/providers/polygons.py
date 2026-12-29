@@ -15,8 +15,6 @@ import json
 from typing import Any
 
 import numpy as np
-from PIL import Image as PILImage
-from PIL import ImageDraw
 from pydantic import Field, ValidationError
 
 from monailabel.core.models import Contract, Label
@@ -71,6 +69,23 @@ def image_prompt(image: Image, labels: list[Label], prompt: str) -> str:
     )
 
 
+def filled(vertices: list[tuple[float, float]], shape: tuple[int, ...]) -> np.ndarray:
+    """Pixels whose centres lie inside a continuous-coordinate polygon (even-odd rule)."""
+    height, width = shape[0], shape[1]
+    rows = np.arange(height)
+    centres = rows + 0.5
+    crossings = np.zeros((height, width + 1), dtype=np.uint8)
+    for (x1, y1), (x2, y2) in zip(vertices, vertices[1:] + vertices[:1], strict=True):
+        if y1 == y2:
+            continue
+        hit = (y1 > centres) != (y2 > centres)
+        x = x1 + (centres[hit] - y1) * (x2 - x1) / (y2 - y1)
+        # Column c is left of the crossing when its centre c + 0.5 is.
+        crossings[rows[hit], np.clip(np.ceil(x - 0.5), 0, width).astype(int)] ^= 1
+    # A pixel is inside when an odd number of edges cross its row to the right.
+    return np.bitwise_xor.accumulate(crossings[:, ::-1], axis=1)[:, ::-1][:, 1:].astype(bool)
+
+
 def mask_from_polygons(payload: object, shape: tuple[int, ...], label_ids: list[int]) -> Mask:
     try:
         parsed = Polygons.model_validate(payload)
@@ -90,16 +105,13 @@ def mask_from_polygons(payload: object, shape: tuple[int, ...], label_ids: list[
         vertices = []
         for point in polygon.points:
             # Polygon vertices describe continuous boundaries, not array indices.
-            # Pillow rasterizes into the fixed-size canvas, clipping boundary vertices.
             if not (0 <= point.x <= shape[1] and 0 <= point.y <= shape[0]):
                 raise PolygonOutputError(
                     f"Polygon {index} has coordinates outside the {shape[1]} × {shape[0]} "
                     f"input image; expected x from 0 to {shape[1]} and y from 0 to {shape[0]}."
                 )
             vertices.append((point.x, point.y))
-        canvas = PILImage.new("L", (shape[1], shape[0]), 0)
-        ImageDraw.Draw(canvas).polygon(vertices, fill=1)
-        selected = np.asarray(canvas) > 0
+        selected = filled(vertices, shape)
         if np.any(selected & (mask != 0) & (mask != label)):
             raise PolygonOutputError(
                 f"Polygon {index} overlaps a different class. This adapter uses exclusive labels."

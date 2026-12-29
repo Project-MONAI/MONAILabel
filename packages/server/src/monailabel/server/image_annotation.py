@@ -20,6 +20,12 @@ from monailabel.core.tiling import ImageTile
 from monailabel.server.jobs import JobContext
 from monailabel.server.models import Models
 
+# What a model is told about one tile, of an image or of an area of a whole slide.
+TILE_PROMPT = (
+    "\nThis is one native-resolution image tile. Segment only visible targets; "
+    "return coordinates relative to this tile. Do not outline the tile border. "
+)
+
 
 def annotate_tiles(
     image: Image,
@@ -46,10 +52,7 @@ def annotate_tiles(
             model = models.for_labels(models.get(project.id, identifier), selected_labels)
             detail = f"Tile {index + 1} of {len(tiles)} · {model.name}"
             context.progress(completed / steps, detail)
-            prompt = request.prompt + (
-                "\nThis is one native-resolution image tile. Segment only visible targets; "
-                "return coordinates relative to this tile. Do not outline the tile border. "
-            )
+            prompt = request.prompt + TILE_PROMPT
             try:
                 result = models.predict(project, model, supplied, prompt)[owned]
             except DomainError as exc:

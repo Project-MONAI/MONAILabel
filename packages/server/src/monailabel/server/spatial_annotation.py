@@ -17,6 +17,9 @@ from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.geometry import region_pixels
 from monailabel.core.models import AnnotateRequest, Asset, ModelRecord, SpatialPrompt
 from monailabel.core.ports import Image, Mask, Progress, PromptedSegmenter
+from monailabel.core.strokes import ONE_SLICE, OUTSIDE, stroke_pixels, stroke_slice
+from monailabel.providers.sam import MODELS as SAM_MODELS
+from monailabel.providers.sam import propagation_refusal
 from monailabel.providers.spatial import MODELS
 
 
@@ -35,6 +38,8 @@ def validate(
         )
     if spec.volume_only and asset.kind != "volume3d":
         raise DomainError(f"{model.name} requires a medical volume; use SAM 2.1 for 2D images.")
+    if request.all_slices and model.state_key and model.provider in SAM_MODELS:
+        raise DomainError(propagation_refusal(model.provider, model.name))
     if request.all_slices and "full" not in spec.output_scopes:
         raise DomainError(f"{model.name} accepts only a selected slice.")
     if asset.kind == "volume3d" and (
@@ -60,15 +65,52 @@ def validate(
         kind = "positive_point" if point.positive else "negative_point"
         if kind not in spec.inputs:
             raise DomainError(f"{model.name} does not accept {kind.replace('_', ' ')} inputs.")
-    coordinates = [point.coordinates for point in spatial.points] + (spatial.box or [])
+    # A stroke the model cannot read is refused, never left out of the prediction.
+    for stroke in spatial.scribbles:
+        kind = "positive_scribble" if stroke.positive else "negative_scribble"
+        if kind not in spec.inputs:
+            raise DomainError(f"{model.name} does not accept {kind.replace('_', ' ')} inputs.")
+    if spatial.lassos and "lasso" not in spec.inputs:
+        raise DomainError(f"{model.name} does not accept lasso inputs.")
+    if not all(lasso.positive for lasso in spatial.lassos):
+        raise DomainError(
+            "A lasso marks a region to include. Use an exclude scribble to remove one."
+        )
+    strokes = [*spatial.scribbles, *spatial.lassos]
+    if strokes and crop:
+        # Hints of a selected region are moved into its coordinates; strokes are not.
+        raise DomainError("Scribbles and lassos apply to a whole image or volume.")
+    coordinates = (
+        [point.coordinates for point in spatial.points]
+        + (spatial.box or [])
+        + [vertex for stroke in strokes for vertex in stroke.coordinates]
+    )
     if any(
         len(point) != len(asset.spatial_shape)
         or any(v > size - 1 for v, size in zip(point, asset.spatial_shape, strict=True))
         for point in coordinates
     ):
-        raise DomainError("Move or clear hints outside the source image before running inference.")
+        raise DomainError(OUTSIDE)
     plane = request.slice
     volume_prompts = spec.prompt_scope == "volume" and request.all_slices
+    if asset.kind == "volume3d":
+        if any(stroke_slice(stroke) is None for stroke in strokes):
+            raise DomainError(ONE_SLICE)
+        if (
+            plane
+            and not volume_prompts
+            and any(
+                abs(vertex[plane.axis] - plane.index) > 0.5
+                for stroke in strokes
+                for vertex in stroke.coordinates
+            )
+        ):
+            raise DomainError("Draw scribbles and lassos on the selected source slice.")
+    for lasso in spatial.lassos:
+        # Refuses an outline that encloses nothing before any job is queued.
+        stroke_pixels(
+            lasso, tuple(asset.spatial_shape), filled=True, preferred=plane.axis if plane else None
+        )
     axes = [axis for axis in range(len(asset.spatial_shape)) if plane is None or axis != plane.axis]
     if volume_prompts and spatial.box:
         axes = [

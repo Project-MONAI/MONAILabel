@@ -13,6 +13,7 @@ limitations under the License.
 
 // Guided model setup. Inference connections and trainable recipes have separate forms.
 import { importHostedModel } from "./model-import.js";
+import { labelDot } from "./ui.js";
 
 export function setupModel(ui, path = "") {
   const {
@@ -26,11 +27,11 @@ export function setupModel(ui, path = "") {
   } = ui;
   const prefix = `/projects/${state.project.id}`;
   const labels = () =>
-    `<fieldset><legend>Structures this model supports</legend><div class="checkboxes">${state.project.labels
+    `<fieldset><legend>Labels this model supports</legend><div class="checkboxes">${state.project.labels
       .filter((l) => l.id)
       .map(
         (l) =>
-          `<label><input type="checkbox" name="labels" value="${l.id}" checked>${esc(l.name)}</label>`,
+          `<label><input type="checkbox" name="labels" value="${l.id}" checked>${labelDot(l.color)}${esc(l.name)}</label>`,
       )
       .join(
         "",
@@ -38,7 +39,7 @@ export function setupModel(ui, path = "") {
   const labelIds = (f, promptable = false) => {
     const ids = f.getAll("labels").map(Number);
     if (!ids.length && !promptable)
-      throw new Error("Select at least one structure.");
+      throw new Error("Select at least one label.");
     return [0, ...ids];
   };
   const credentials = () =>
@@ -124,7 +125,7 @@ export function setupModel(ui, path = "") {
       `<p class="muted">What would you like to do?</p><div class="setup-paths">
       <button type="button" data-action="model" data-id="hosted"><strong>Use a hosted vision model</strong><span>Choose from compatible models available through your API key.</span></button>
       ${state.user.is_admin ? '<button type="button" data-action="model" data-id="endpoint"><strong>Use an existing segmentation model</strong><span>Connect a deployed U-Net, Hugging Face segmentation endpoint, or another mask service.</span></button>' : '<p class="muted">Ask a workspace administrator to connect a custom service.</p>'}
-      <button type="button" data-action="model" data-id="learner"><strong>Train a project model</strong><span>Train U-Net or nnU-Net v2 using your reviewed annotations.</span></button>
+      <button type="button" data-action="model" data-id="learner"><strong>Train a project model</strong><span>Train U-Net or nnU-Net v2, or fine-tune SAM 2.1 or MedSAM2, using your reviewed annotations.</span></button>
       </div>`,
       async () => false,
     );
@@ -200,7 +201,7 @@ export function setupModel(ui, path = "") {
             if (value) {
               if (value in mapping)
                 throw new Error(
-                  "Each service label name must map to one structure.",
+                  "Each label name of the service must map to one label of the project.",
                 );
               mapping[value] = label.id;
             }
@@ -218,7 +219,7 @@ export function setupModel(ui, path = "") {
     form.elements.provider.addEventListener("change", () => {
       form.querySelector("#endpoint-mapping").innerHTML =
         form.elements.provider.value === "huggingface"
-          ? "<fieldset><legend>Match service labels to project structures</legend>" +
+          ? "<fieldset><legend>Match the service’s labels to the project’s labels</legend>" +
             state.project.labels
               .map((l) =>
                 field(
@@ -281,7 +282,7 @@ export function setupModel(ui, path = "") {
           name,
           recipe: f.get("recipe"),
           initial_model_id:
-            ["vista3d", "totalsegmentator-ct", "totalsegmentator-mr"].includes(f.get("recipe"))
+            ["vista3d", "totalsegmentator-ct", "totalsegmentator-mr", "sam2", "medsam2"].includes(f.get("recipe"))
               ? state.models.find(
                   (model) => model.preset === f.get("recipe") && model.read_only,
                 )?.id || null

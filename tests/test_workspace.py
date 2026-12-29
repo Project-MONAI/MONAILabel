@@ -119,8 +119,7 @@ def test_project_default_is_revision_checked_and_unsupported_organs_do_not_fall_
     assert http.put(path + "/annotation-model", json=body).status_code == 403
 
 
-def test_training_catalog_limits_demo_recipe_to_demo_projects(client, seeded):
-    demo, _ = seeded
+def test_training_catalog_lists_the_recipes_for_project_models(client):
     project = client.post("/api/projects", {"name": "Annotation project"})
     recipes = client.get(f"/api/projects/{project['id']}/recipes")
     assert {recipe["id"] for recipe in recipes} == {
@@ -129,7 +128,6 @@ def test_training_catalog_limits_demo_recipe_to_demo_projects(client, seeded):
         "vista3d",
         "totalsegmentator-ct",
         "totalsegmentator-mr",
+        "sam2",
+        "medsam2",
     }
-    assert all(not recipe["demo_only"] for recipe in recipes)
-    demo_recipes = client.get(f"/api/projects/{demo['project_id']}/recipes")
-    assert next(recipe for recipe in demo_recipes if recipe["id"] == "pixel-gaussian")["demo_only"]

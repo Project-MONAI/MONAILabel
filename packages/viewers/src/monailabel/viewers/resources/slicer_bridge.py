@@ -37,8 +37,14 @@ import slicer
 import vtk
 
 sys.path.insert(0, str(Path(__file__).parent))
+import correction_time  # noqa: E402
 import geometry  # noqa: E402
+import next_sample  # noqa: E402
+import panel_shortcuts  # noqa: E402
+import review_aids  # noqa: E402
+import review_answers  # noqa: E402
 import spatial_hints  # noqa: E402
+import stroke_hints  # noqa: E402
 import volume_drafts  # noqa: E402
 import volume_files  # noqa: E402
 
@@ -46,12 +52,65 @@ import volume_files  # noqa: E402
 geometry = importlib.reload(geometry)
 volume_files = importlib.reload(volume_files)
 volume_drafts = importlib.reload(volume_drafts)
+stroke_hints = importlib.reload(stroke_hints)
 spatial_hints = importlib.reload(spatial_hints)
+panel_shortcuts = importlib.reload(panel_shortcuts)
+next_sample = importlib.reload(next_sample)
+review_answers = importlib.reload(review_answers)
+review_aids = importlib.reload(review_aids)
+correction_time = importlib.reload(correction_time)
 merge_proposal, roi_geometry, source_slice = (
     geometry.merge_proposal,
     geometry.roi_geometry,
     geometry.source_slice,
 )
+# What the conversation says to a review decision that reaches an annotation session.
+NOT_REVIEWING = (
+    "Review decisions are recorded in review mode. Open this sample from Reviews to decide "
+    "on it. Nothing was recorded here."
+)
+
+
+def color_icon(color):
+    """A label's color as the icon of its entry in a menu: an empty square for no color."""
+    square = qt.QPixmap(12, 12)
+    if color:
+        square.fill(qt.QColor(color))
+    else:
+        # A name that is no label yet and has no standard color: the outline of a square,
+        # as the web page draws it, which also keeps the names in one column.
+        square.fill(qt.QColor(0, 0, 0, 0))
+        painter = qt.QPainter(square)
+        painter.setPen(qt.QColor(NO_COLOR))
+        painter.drawRect(0, 0, 11, 11)
+        painter.end()
+    icon = qt.QIcon(square)
+    # The row under the pointer keeps the color: Qt would tint its icon with the highlight.
+    for mode in (qt.QIcon.Selected, qt.QIcon.Active):
+        icon.addPixmap(square, mode)
+    return icon
+
+
+NO_COLOR = "#9aa9b9"
+
+
+def version_day(number, model):
+    """A version in the Version menu: its number and the day it was trained."""
+    day = str(model.get("created_at") or "")[:10]
+    try:
+        year, month, date = (int(part) for part in day.split("-"))
+        return f"v{number} · {date} {MONTHS[month - 1]} {year}"
+    except (ValueError, IndexError):
+        return f"v{number}"
+
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def rebind(signal, handler):
+    """Leave one handler on a signal. Without an argument, disconnect() removes them all."""
+    signal.disconnect()
+    signal.connect(handler)
 
 
 class AnnotationDock:
@@ -59,13 +118,20 @@ class AnnotationDock:
     shared_filesystem = False
     loading = False
     recovery = None
+    asset = None
+    # The latest review decision of the open sample. False: it has not been read.
+    decision = False
+    # The sample the server knows this viewer shows. None: the one that is open.
+    session_asset = None
+    # Set while the open sample waits for its draft before the next one is opened.
+    leaving = None
 
     def __init__(self, settings):
         self.url = settings["url"].rstrip("/")
         self.project_id = settings["project_id"]
         self.token = settings.get("token")
         self.tls_context = ssl.create_default_context(cadata=settings.get("ca_certificate"))
-        self.initial_asset = settings.get("asset_id")
+        self.initial_asset = self.session_asset = settings.get("asset_id")
         self.review_mode = settings.get("mode") == "review"
         self.shared_filesystem = settings.get("shared_filesystem", False)
         self.can_annotate = False
@@ -92,8 +158,7 @@ class AnnotationDock:
         self.build_ui()
         self.timer = qt.QTimer()
         self.timer.setInterval(200)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start()
+        self.connect_signals()
         self.refresh()
 
     def build_ui(self):
@@ -115,7 +180,6 @@ class AnnotationDock:
         self.guide.setReadOnly(True)
         self.guide.setMaximumHeight(170)
         self.guide.hide()
-        self.guide_button.toggled.connect(self.guide.setVisible)
         self.layout.addWidget(self.guide_button)
         self.layout.addWidget(self.guide)
 
@@ -124,7 +188,6 @@ class AnnotationDock:
         self.edit_button.setCheckable(True)
         toolbar.addWidget(self.edit_button)
         self.pop_button = qt.QPushButton("Pop out")
-        self.pop_button.clicked.connect(self.toggle_floating)
         toolbar.addWidget(self.pop_button)
         self.layout.addLayout(toolbar)
 
@@ -137,17 +200,13 @@ class AnnotationDock:
         self.assets = qt.QComboBox()
         sample_layout.addWidget(self.assets)
         self.load_button = qt.QPushButton("Open selected NIfTI")
-        self.load_button.clicked.connect(self.open_selected)
         sample_layout.addWidget(self.load_button)
         self.refresh_button = qt.QPushButton("Refresh datasets and models")
-        self.refresh_button.clicked.connect(self.refresh)
         sample_layout.addWidget(self.refresh_button)
         self.reload_button = qt.QPushButton("Reload current sample · discard local edits")
-        self.reload_button.clicked.connect(self.open_selected)
         sample_layout.addWidget(self.reload_button)
         self.layout.addWidget(self.sample_panel)
         self.sample_panel.hide()
-        self.sample_options.toggled.connect(self.sample_panel.setVisible)
         self.sample_name = qt.QLabel("No sample open")
         self.sample_name.setWordWrap(True)
         self.layout.addWidget(self.sample_name)
@@ -171,9 +230,9 @@ class AnnotationDock:
             action = self.view_menu.addAction(qt.QIcon(square), name + " view")
             action.setData(name)
             action.setCheckable(True)
-            action.triggered.connect(lambda checked=False, v=name: self.select_slice_view(v))
         self.select_slice_view("Red")
         self.layout.addLayout(selectors)
+        self.add_version_control()
         self.hint_panel = qt.QWidget()
         self.hint_panel.setAccessibleName("Interaction toolbar")
         self.hint_panel.setStyleSheet(
@@ -193,7 +252,6 @@ class AnnotationDock:
         self.hint_target.setAccessibleName("Target label")
         self.hint_target.lineEdit().setPlaceholderText("Choose or type a target label")
         self.hint_target.setToolTip("Choose an existing label or type a new label to annotate")
-        self.hint_target.editTextChanged.connect(self.set_interaction_target)
         hint_layout.addWidget(self.hint_target)
         hints = qt.QHBoxLayout()
         hint_layout.addLayout(hints)
@@ -221,8 +279,8 @@ class AnnotationDock:
                 if positive
                 else "Negative point: click tissue to exclude"
             )
-            button.clicked.connect(lambda checked=False, k=kind, p=positive: self.place_hint(k, p))
             hints.addWidget(button)
+        stroke_hints.add_controls(self)
         separator = qt.QFrame()
         separator.setFrameShape(qt.QFrame.VLine)
         separator.setFixedHeight(22)
@@ -243,15 +301,12 @@ class AnnotationDock:
         self.hint_scope_menu = qt.QMenu(self.update_hints)
         self.update_hints.setMenu(self.hint_scope_menu)
         self.update_hints.setToolTip("Update the selected target on this slice or the whole volume")
-        self.update_hints.clicked.connect(self.update_interaction)
         hints.addWidget(self.update_hints)
         hints.addStretch(1)
         self.layout.addWidget(self.hint_panel)
         self.hint_panel.hide()
-        self.models.currentIndexChanged.connect(self.select_interaction_model)
         self.hint_escape = qt.QShortcut(qt.QKeySequence("Escape"), self.dock)
         self.hint_escape.setContext(qt.Qt.WidgetWithChildrenShortcut)
-        self.hint_escape.activated.connect(lambda: spatial_hints.cancel_placement(self))
 
         self.conversation = qt.QSplitter(qt.Qt.Vertical)
         self.conversation.setChildrenCollapsible(False)
@@ -269,18 +324,15 @@ class AnnotationDock:
         self.layout.addWidget(self.conversation, 1)
         self.shortcut = qt.QShortcut(qt.QKeySequence("Ctrl+Return"), self.prompt)
         self.shortcut.setContext(qt.Qt.WidgetShortcut)
-        self.shortcut.activated.connect(self.send)
         shortcuts = qt.QLabel("Ctrl+Enter to send · Enter for a new line")
         shortcuts.setWordWrap(True)
         shortcuts.setToolTip("Drag the divider above the input to resize the conversation.")
         self.layout.addWidget(shortcuts)
         actions = qt.QHBoxLayout()
         self.send_button = qt.QPushButton("Send prompt")
-        self.send_button.clicked.connect(self.send)
         actions.addWidget(self.send_button)
         self.cancel_button = qt.QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self.cancel)
         actions.addWidget(self.cancel_button)
         self.status = qt.QLabel()
         self.status.setToolTip("Current operation")
@@ -300,12 +352,9 @@ class AnnotationDock:
         self.editor_dock.setWidget(scroll)
         main.addDockWidget(qt.Qt.LeftDockWidgetArea, self.editor_dock)
         self.editor_dock.hide()
-        self.edit_button.toggled.connect(self.editor_dock.setVisible)
-        self.editor_dock.visibilityChanged.connect(self.edit_button.setChecked)
         self.add_draft_controls()
         self.save_button = qt.QPushButton("Submit for review")
         self.save_button.setToolTip("Submit the complete annotation for review")
-        self.save_button.clicked.connect(self.save)
         self.layout.addWidget(self.save_button)
         self.review_comment = qt.QLineEdit()
         self.review_comment.setPlaceholderText("Review comment (optional)")
@@ -318,19 +367,97 @@ class AnnotationDock:
         self.bad_button.setToolTip("Return the annotation without submitting local edits")
         self.good_button.setObjectName("monailabel-review-good")
         self.bad_button.setObjectName("monailabel-review-bad")
-        self.good_button.clicked.connect(lambda: self.review_decision("accepted"))
-        self.bad_button.clicked.connect(lambda: self.review_decision("changes_requested"))
         review_row.addWidget(self.good_button)
         review_row.addWidget(self.bad_button)
         self.layout.addLayout(review_row)
+        panel_shortcuts.add_controls(self)
+        next_sample.add_controls(self)
+        review_aids.add_controls(self)
+        correction_time.watch(self, qt, slicer)
 
         self.dock.setWidget(container)
         main.addDockWidget(qt.Qt.RightDockWidgetArea, self.dock)
         main.resizeDocks([self.dock], [440], qt.Qt.Horizontal)
-        self.dock.topLevelChanged.connect(
-            lambda floating: self.pop_button.setText("Dock panel" if floating else "Pop out")
-        )
         self.show_welcome()
+
+    def connect_signals(self):
+        """Give every signal of the panel one handler, from this release of the bridge.
+
+        This also runs when the bridge is updated in place. A handler connected by the
+        release that built the panel would otherwise stay on its control until Slicer
+        restarts, without the checks added since.
+        """
+
+        def bind(name, signal, handler):
+            control = getattr(self, name, None)
+            # A panel built by an earlier release may lack a control.
+            if control is not None:
+                rebind(getattr(control, signal), handler)
+
+        bind("timer", "timeout", self.tick)
+        bind("guide_button", "toggled", lambda shown: self.guide.setVisible(shown))
+        bind("pop_button", "clicked", self.toggle_floating)
+        bind("load_button", "clicked", self.open_selected)
+        bind("refresh_button", "clicked", self.refresh)
+        bind("reload_button", "clicked", self.open_selected)
+        bind("sample_options", "toggled", lambda shown: self.sample_panel.setVisible(shown))
+        bind("hint_target", "editTextChanged", self.set_interaction_target)
+        bind("update_hints", "clicked", self.update_interaction)
+        bind("models", "currentIndexChanged", self.select_interaction_model)
+        bind("model_versions", "currentIndexChanged", self.select_version)
+        bind("hint_escape", "activated", lambda: spatial_hints.cancel_placement(self))
+        bind("shortcut", "activated", self.send)
+        bind("send_button", "clicked", self.send)
+        bind("cancel_button", "clicked", self.cancel)
+        bind("edit_button", "toggled", lambda shown: self.editor_dock.setVisible(shown))
+        bind("editor_dock", "visibilityChanged", lambda shown: self.edit_button.setChecked(shown))
+        bind("restore_button", "clicked", lambda: self.recovery.restore())
+        bind("replace_button", "clicked", self.replace_draft)
+        # A click passes its checked state, which is not the wish to move on.
+        bind("save_button", "clicked", lambda: self.save())
+        bind("good_button", "clicked", lambda: self.review_decision("accepted"))
+        bind("bad_button", "clicked", lambda: self.review_decision("changes_requested"))
+        bind("save_next_button", "clicked", lambda: self.save(and_next=True))
+        bind(
+            "good_next_button",
+            "clicked",
+            lambda: self.review_decision("accepted", and_next=True),
+        )
+        bind(
+            "bad_next_button",
+            "clicked",
+            lambda: self.review_decision("changes_requested", and_next=True),
+        )
+        bind("next_button", "clicked", lambda: next_sample.start(self))
+        bind(
+            "dock",
+            "topLevelChanged",
+            lambda floating: self.pop_button.setText("Dock panel" if floating else "Pop out"),
+        )
+        for action in self.view_menu.actions():
+            view = action.data()
+            rebind(action.triggered, lambda checked=False, v=view: self.select_slice_view(v))
+        for key, button in self.hint_buttons.items():
+            kind, positive = spatial_hints.tool(key)
+            rebind(
+                button.clicked,
+                lambda checked=False, k=kind, p=positive: self.place_hint(k, p),
+            )
+        self.connect_scope_actions()
+        for name, shortcut in panel_shortcuts.install(self).items():
+            rebind(shortcut.activated, lambda n=name: panel_shortcuts.activate(self, n))
+        bind("mask_button", "clicked", lambda: panel_shortcuts.toggle_mask(self))
+        for name, signal, action in review_aids.SIGNALS:
+            bind(name, signal, lambda value=None, a=action: getattr(review_aids, a)(self, value))
+        # Starting a running timer restarts it.
+        self.timer.start()
+
+    def connect_scope_actions(self):
+        for action in self.hint_scope_menu.actions():
+            scope = action.data()
+            rebind(
+                action.triggered, lambda checked=False, v=scope: self.set_hint_scope(v, run=True)
+            )
 
     def show_welcome(self):
         """Give an empty conversation a starting point without replacing chat history."""
@@ -359,10 +486,11 @@ class AnnotationDock:
                 "<p><b>Try a prompt</b></p>"
                 "<ul><li>Annotate spleen on this slice</li>"
                 "<li>Annotate liver on all slices</li>"
-                "<li>Create a bounding box for spleen on this slice using GPT Astra</li></ul>"
+                "<li>Create a bounding box for spleen on this slice using "
+                "<i>the name of a hosted vision model</i></li></ul>"
                 "<p>Segmentation uses the selected model. To locate anatomy without coordinates, "
-                "name a "
-                "vision model such as GPT Astra or Claude.</p>"
+                "name a hosted vision model that this project has, such as GPT Astra, "
+                "Claude Fable or Gemini.</p>"
                 "<p>Inspect and correct the result, then submit the complete "
                 "annotation for review.</p>"
             )
@@ -388,14 +516,55 @@ class AnnotationDock:
         self.dock.show()
         self.prompt.setFocus()
 
+    def add_version_control(self):
+        """Give the panel the Version menu of a trained model, in the row below Model."""
+        if hasattr(self, "model_versions"):
+            return
+        self.version_label = qt.QLabel("Version")
+        self.model_versions = qt.QComboBox()
+        self.model_versions.setAccessibleName("Model version")
+        self.model_versions.setToolTip("The version of this trained model that annotates")
+        self.version_label.hide()
+        self.model_versions.hide()
+        # A panel built by an earlier release has the Model row and no Version row.
+        for index in range(self.layout.count()):
+            form = self.layout.itemAt(index).layout()
+            if form and form.indexOf(self.models) >= 0:
+                form.addRow(self.version_label, self.model_versions)
+                break
+
     def add_draft_controls(self):
-        self.draft_status = qt.QLabel("")
-        self.draft_status.setWordWrap(True)
-        self.layout.addWidget(self.draft_status)
-        self.restore_button = qt.QPushButton("Restore draft")
-        self.restore_button.hide()
-        self.restore_button.clicked.connect(lambda: self.recovery.restore())
-        self.layout.addWidget(self.restore_button)
+        if not hasattr(self, "restore_button"):
+            self.draft_status = qt.QLabel("")
+            self.draft_status.setWordWrap(True)
+            self.layout.addWidget(self.draft_status)
+            self.restore_button = qt.QPushButton("Restore draft")
+            self.restore_button.hide()
+            self.layout.addWidget(self.restore_button)
+        # Messages can quote a segment name or a server reply. Never render them as markup.
+        self.draft_status.setTextFormat(qt.Qt.PlainText)
+        if not hasattr(self, "replace_button"):
+            self.replace_button = qt.QPushButton("Replace with current mask")
+            self.replace_button.setToolTip("Delete the earlier draft and save this viewer's mask")
+            self.replace_button.hide()
+            self.layout.addWidget(self.replace_button)
+
+    def confirm(self, text, title):
+        """Ask without the dock timer starting other work behind the dialog."""
+        self.timer.stop()
+        try:
+            return slicer.util.confirmOkCancelDisplay(text, windowTitle=title)
+        finally:
+            self.timer.start()
+
+    def replace_draft(self):
+        # Deleting an earlier draft is always the user's own decision.
+        if self.recovery and self.confirm(
+            "Replace the earlier draft with the mask in this viewer? "
+            "The earlier draft will be deleted.",
+            "Replace draft",
+        ):
+            self.recovery.replace()
 
     def request(self, path, body=None, raw=False, headers=None):
         binary = isinstance(body, bytes)
@@ -422,7 +591,10 @@ class AnnotationDock:
                     "Restart MONAI Label and reopen the viewer to enable Update. "
                     "Your draft is preserved."
                 )
-            raise RuntimeError(str(detail)) from error
+            failure = RuntimeError(str(detail))
+            # Draft recovery tells conflicts and expired sessions from network failures.
+            failure.status = error.code
+            raise failure from error
         return result if raw else json.loads(result)
 
     def request_mask(self, path, shape):
@@ -465,14 +637,23 @@ class AnnotationDock:
         for button in self.hint_buttons.values():
             button.setEnabled(hint_ready)
         self.restore_button.setEnabled(not busy)
+        self.replace_button.setEnabled(not busy)
         self.save_button.setEnabled(not busy and self.can_annotate)
         self.save_button.setVisible(self.can_annotate and not self.review_mode)
-        reviewable = self.can_review and bool(self.asset and self.asset.get("annotation_id"))
+        # Annotation mode shows nothing of review, whatever the roles of the account.
+        reviewable = (
+            self.review_mode
+            and self.can_review
+            and bool(self.asset and self.asset.get("annotation_id"))
+        )
         for widget in (self.good_button, self.bad_button, self.review_comment):
             widget.setEnabled(not busy and reviewable)
             widget.setVisible(reviewable)
         self.cancel_button.setVisible(bool(self.job_id))
         self.cancel_button.setEnabled(bool(self.job_id) and not self.cancel_requested)
+        panel_shortcuts.refresh(self)
+        next_sample.refresh(self, busy, reviewable)
+        review_aids.refresh_controls(self, busy)
 
     def tick(self):
         if getattr(self, "hint_placement", None):
@@ -510,6 +691,9 @@ class AnnotationDock:
                 self.recovery.tick()
             except Exception as error:
                 self.draft_status.setText(f"Draft not synced. {error}")
+        next_sample.tick(self)
+        review_aids.tick(self)
+        correction_time.tick(self)
 
     def refresh(self):
         if self.future or self.job_id:
@@ -552,33 +736,19 @@ class AnnotationDock:
             if asset["kind"] == "volume3d":
                 self.assets.addItem(f"{asset['name']} · {asset['split']}", asset["id"])
         self.models.blockSignals(True)
-        self.models.clear()
-        groups = list(dict.fromkeys(m.get("catalog_group", "Trained models") for m in models))
-        for index, group in enumerate(groups):
-            if index:
-                self.models.insertSeparator(self.models.count)
-            self.models.addItem(group)
-            heading = self.models.model().item(self.models.count - 1)
-            heading.setEnabled(False)
-            heading.setSelectable(False)
-            font = heading.font()
-            font.setBold(True)
-            heading.setFont(font)
-            for model in models:
-                if model.get("catalog_group", "Trained models") == group:
-                    self.models.addItem(model["name"], model["id"])
+        self.list_models(models)
         asset_index = self.assets.findData(selected_asset)
         if asset_index >= 0:
             self.assets.setCurrentIndex(asset_index)
-        model_index = self.models.findData(selected_model) if selected_model else -1
+        model_index = self.model_index(selected_model) if selected_model else -1
         if model_index < 0:
             default = self.project.get("annotation_model_id") or next(
                 iter(self.project.get("defaults", {}).values()), None
             )
-            model_index = self.models.findData(default) if default else -1
+            model_index = self.model_index(default) if default else -1
         if models:
             self.models.setCurrentIndex(
-                model_index if model_index >= 0 else self.models.findData(models[0]["id"])
+                model_index if model_index >= 0 else self.model_index(models[0]["id"])
             )
         self.models.blockSignals(False)
         self.configure_interaction()
@@ -595,21 +765,117 @@ class AnnotationDock:
                 self.assets.setCurrentIndex(index)
                 self.open_selected()
 
+    def list_models(self, models):
+        """Fill Model: a heading for each group, and each model once below its own."""
+        self.models.clear()
+        # A trained model is listed once. Its entry stands for one of its versions: the
+        # newest, until Version or a reply chooses another.
+        self.model_families = {}
+        for model in models:
+            self.model_families.setdefault(model.get("learner_id") or model["id"], []).append(model)
+        self.model_chosen = {key: v[-1]["id"] for key, v in self.model_families.items()}
+        groups = list(dict.fromkeys(m.get("catalog_group", "Trained models") for m in models))
+        for index, group in enumerate(groups):
+            if index:
+                self.models.insertSeparator(self.models.count)
+            self.models.addItem(group)
+            heading = self.models.model().item(self.models.count - 1)
+            heading.setEnabled(False)
+            heading.setSelectable(False)
+            font = heading.font()
+            font.setBold(True)
+            heading.setFont(font)
+            for versions in self.model_families.values():
+                if versions[0].get("catalog_group", "Trained models") == group:
+                    self.models.addItem(versions[-1]["name"], versions[-1]["id"])
+
+    def model_index(self, identifier):
+        """Where Model lists a model, with its entry made to stand for this version."""
+        for key, versions in getattr(self, "model_families", {}).items():
+            if any(model["id"] == identifier for model in versions):
+                index = self.models.findData(self.model_chosen[key])
+                if index >= 0 and self.model_chosen[key] != identifier:
+                    self.models.setItemData(index, identifier)
+                    self.model_chosen[key] = identifier
+                    if index == self.models.currentIndex:
+                        self.show_versions()
+                return index
+        return self.models.findData(identifier)
+
+    def show_versions(self):
+        """List the versions of the chosen model, newest first, when it has several."""
+        if not hasattr(self, "model_versions"):
+            return
+        chosen = self.models.currentData
+        versions = next(
+            (
+                versions
+                for versions in getattr(self, "model_families", {}).values()
+                if len(versions) > 1 and any(model["id"] == chosen for model in versions)
+            ),
+            [],
+        )
+        self.model_versions.blockSignals(True)
+        self.model_versions.clear()
+        for number, model in reversed(list(enumerate(versions, 1))):
+            self.model_versions.addItem(version_day(number, model), model["id"])
+        if versions:
+            self.model_versions.setCurrentIndex(self.model_versions.findData(chosen))
+        self.model_versions.blockSignals(False)
+        self.model_versions.setVisible(bool(versions))
+        self.version_label.setVisible(bool(versions))
+
+    def select_version(self, *args):
+        identifier = self.model_versions.currentData
+        if identifier and identifier != self.models.currentData:
+            self.model_index(identifier)
+            self.select_interaction_model()
+
+    def target_colors(self, model):
+        """The color of each label name: the project's, else the model's standard color."""
+        colors = {
+            name.casefold(): color for name, color in (model.get("target_colors") or {}).items()
+        }
+        for label in (self.project or {}).get("labels", []):
+            if label["id"] and label.get("color"):
+                colors[label["name"].casefold()] = label["color"]
+        return colors
+
     def open_selected(self):
+        self.open_asset(self.assets.currentData)
+
+    def open_asset(self, identifier, name=None, confirmed=False):
+        """Load a sample of the project. `confirmed`: the person gave up unsaved edits."""
         if self.future or self.job_id or self.loading:
             return
-        identifier = self.assets.currentData
         if not identifier:
             return
+        if (
+            not confirmed
+            and next_sample.unsaved(self)
+            and not self.confirm(next_sample.UNSAVED, "Unsaved edits")
+        ):
+            return
         self.loading = True
+        mode = "review" if self.review_mode else "annotation"
+        shown = self.session_asset or (self.asset or {}).get("id")
 
         def load():
+            if identifier != shown:
+                # The server checks that this viewer may show the sample, and a browser
+                # desktop is then listed under it. A refusal leaves the open sample.
+                self.request(f"/api/assets/{identifier}/viewer-session", {"mode": mode})
+                self.session_asset = identifier
             files = (
                 self.request(f"/api/assets/{identifier}/viewer-files")
                 if self.shared_filesystem
                 else {}
             )
             asset = files.get("asset") or self.request(f"/api/assets/{identifier}")
+            # Read, and told when the sample opens, in a review session only: a sample
+            # opened to annotate shows nothing of review, whatever the account's roles.
+            reviewing = self.review_mode and self.can_review
+            decision = self.latest_decision(asset) if reviewing else None
             directory = Path(self.temporary.name)
             path = volume_files.local_nifti(files.get("image_path"), directory)
             if path is None:
@@ -629,18 +895,24 @@ class AnnotationDock:
                     )
                 if mask.dtype != np.uint8 or tuple(mask.shape) != tuple(asset["spatial_shape"]):
                     raise RuntimeError("Saved mask does not match the source volume.")
-            return asset, str(path), mask
+            return asset, str(path), mask, decision
 
         def loaded(result):
             try:
                 self.opened(result)
+                if name is not None:
+                    # The list of samples may be older than the server's answer. It names
+                    # the sample only once that is open: a refused one is not selected.
+                    if self.assets.findData(identifier) < 0:
+                        self.assets.addItem(name, identifier)
+                    self.assets.setCurrentIndex(self.assets.findData(identifier))
             finally:
                 self.loading = False
 
         self.run(load, loaded)
 
     def opened(self, result):
-        asset, path, mask = result
+        asset, path, mask, decision = result
         volume = None
         segmentation = None
         try:
@@ -675,6 +947,8 @@ class AnnotationDock:
         self.interaction_target = ""
         self.hint_target.setEditText("")
         self.asset, self.volume, self.segmentation = asset, volume, segmentation
+        correction_time.opened(self)
+        self.decision = decision
         self.editor.setSegmentationNode(self.segmentation)
         self.editor.setSourceVolumeNode(self.volume)
         self.editor.setUndoEnabled(True)
@@ -684,13 +958,19 @@ class AnnotationDock:
         self.context["asset_id"] = self.asset["id"]
         self.proposal_id = None
         self.restore_button.hide()
+        self.replace_button.hide()
         self.draft_status.setText("")
         self.recovery = None
         can_edit = self.can_review if self.review_mode else self.can_annotate
         if can_edit:
             self.recovery = volume_drafts.VolumeDraft(self, mask)
         self.sample_name.setText(f"{name} · revision {self.asset['revision']}")
+        if decision:
+            self.append_message(
+                "Assistant", "Latest review decision: " + self.describe_decision(decision)
+            )
         self.configure_interaction()
+        review_aids.opened(self)
 
     @staticmethod
     def reverses_slices(volume, asset):
@@ -721,6 +1001,21 @@ class AnnotationDock:
                 "Harden or remove transforms before saving to the source voxel grid."
             )
         reverse = self.reverses_slices(self.volume, self.asset)
+        # Only project labels have a place in the mask. Never drop other voxels silently.
+        segments = self.segmentation.GetSegmentation()
+        known = {str(label["id"]) for label in self.project["labels"] if label["id"]}
+        for index in range(segments.GetNumberOfSegments()):
+            identifier = segments.GetNthSegmentID(index)
+            if identifier not in known and np.any(
+                slicer.util.arrayFromSegmentBinaryLabelmap(
+                    self.segmentation, identifier, self.volume
+                )
+            ):
+                name = segments.GetSegment(identifier).GetName()
+                raise RuntimeError(
+                    f'Segment "{name}" is not a project label, so its voxels cannot be saved '
+                    "or submitted. Paint them with a project label, then remove that segment."
+                )
         mask = np.zeros(self.asset["spatial_shape"], dtype=np.uint8)
         for label in self.project["labels"]:
             if label["id"] == 0:
@@ -752,8 +1047,11 @@ class AnnotationDock:
             else:
                 segments.AddEmptySegment(identifier, label["name"], color)
 
-    def apply_mask(self, values):
+    def apply_mask(self, values, edit=True):
+        """Write a mask to the open sample. `edit`: it is a change the person makes now."""
         self.write_mask(values, self.asset, self.volume, self.segmentation)
+        if not edit:
+            correction_time.settle(self)
 
     def write_mask(self, values, asset, volume, segmentation):
         mask = np.asarray(values, dtype=np.uint8)
@@ -799,9 +1097,11 @@ class AnnotationDock:
         context = dict(self.context)
         context["viewer_actions"] = (
             ["remove_regions", "roi", "box", "edit_spatial_prompts", "set_interaction_mode"]
+            # The chat tool offers the scribble and lasso modes only to a viewer that draws them.
+            + ["stroke_prompts"]
             + (["clear_segments", "undo", "redo"] if self.can_annotate or self.can_review else [])
             + (["submit"] if self.can_annotate and not self.review_mode else [])
-            + (["review_annotation"] if self.can_review else [])
+            + (["review_annotation"] if self.can_review and self.review_mode else [])
         )
         if self.asset:
             context["base_revision"] = self.asset["revision"]
@@ -860,8 +1160,24 @@ class AnnotationDock:
         spatial_hints.observe_selection(node)
         slicer.modules.markups.logic().SetActiveListID(node)
 
+    def show_target_color(self, target):
+        """Keep the color beside Target label that of the label named there, or none."""
+        box = self.hint_target
+        index = max(box.findText(target, qt.Qt.MatchFixedString), 0)
+        if index == box.currentIndex:
+            return
+        # Choosing an entry writes its own spelling and moves the cursor: put both back.
+        editor = box.lineEdit()
+        text, cursor = editor.text, editor.cursorPosition
+        box.blockSignals(True)
+        box.setCurrentIndex(index)
+        box.setEditText(text)
+        editor.setCursorPosition(cursor)
+        box.blockSignals(False)
+
     def set_interaction_target(self, text):
         target = str(text).strip()
+        self.show_target_color(target)
         if target != self.interaction_target:
             spatial_hints.cancel_placement(self)
             self.interaction_target = target
@@ -887,7 +1203,7 @@ class AnnotationDock:
 
     def select_interaction_model(self, *args):
         if not self.models.currentData:
-            index = self.models.findData(getattr(self, "hint_model_id", None))
+            index = self.model_index(getattr(self, "hint_model_id", None))
             if index >= 0:
                 self.models.blockSignals(True)
                 self.models.setCurrentIndex(index)
@@ -941,8 +1257,38 @@ class AnnotationDock:
         self.update_hints.setText("Update volume" if value == "full" else "Update slice")
         for action in self.hint_scope_menu.actions():
             action.setChecked(action.data() == value)
+        self.place_update()
         if run:
             self.update_interaction()
+
+    def place_update(self):
+        """Put Update below the prompt tools when the narrowest panel has no room beside them.
+
+        A row with less room than it needs takes the difference from its widest control,
+        which is Update, and Qt then shortens its label. A wider panel would not fit
+        beside Slicer's own panels on a small desktop.
+        """
+        rows = self.hint_panel.layout()
+        tools = next(
+            row
+            for row in (rows.itemAt(index).layout() for index in range(rows.count()))
+            if row and row.indexOf(self.hint_buttons["box"]) >= 0
+        )
+        tools.removeWidget(self.update_hints)
+        rows.removeWidget(self.update_hints)
+        # What is left of the row ends with the divider before Update and the stretch after it.
+        divider = tools.itemAt(tools.count() - 2).widget()
+        divider.show()
+        # A tool shown or hidden just now is not yet in the size the row remembers.
+        tools.invalidate()
+        needed = tools.minimumSize().width() + tools.spacing + self.update_hints.sizeHint.width()
+        margins = self.layout.contentsMargins()
+        room = self.layout.parentWidget().minimumWidth - margins.left() - margins.right()
+        if needed > room:
+            divider.hide()
+            rows.addWidget(self.update_hints)
+        else:
+            tools.insertWidget(tools.count() - 1, self.update_hints)
 
     def configure_interaction(self, *args):
         model = next(
@@ -954,6 +1300,7 @@ class AnnotationDock:
             None,
         )
         specification = model.get("interaction") if model else None
+        self.show_versions()
         self.hint_panel.setToolTip(
             (model["name"] if model else "Spatial prompts")
             + " · "
@@ -966,8 +1313,7 @@ class AnnotationDock:
             return
         inputs = specification["inputs"] if specification else {}
         mode = self.interaction_mode
-        kind = "box" if mode == "box" else mode + "_point"
-        if mode != "navigate" and kind not in inputs:
+        if mode != "navigate" and spatial_hints.input_key(mode) not in inputs:
             spatial_hints.cancel_placement(self)
         for kind, button in self.hint_buttons.items():
             button.setVisible(kind in inputs)
@@ -988,9 +1334,7 @@ class AnnotationDock:
             )
             action.setData(value)
             action.setCheckable(True)
-            action.triggered.connect(
-                lambda checked=False, v=value: self.set_hint_scope(v, run=True)
-            )
+        self.connect_scope_actions()
         changed = getattr(self, "hint_model_id", None) != model["id"]
         self.hint_model_id = model["id"]
         self.set_hint_scope(
@@ -1007,8 +1351,14 @@ class AnnotationDock:
             targets = [
                 label["name"] for label in (self.project or {}).get("labels", []) if label["id"]
             ]
-        self.hint_target.addItems(targets)
+        # Each label is listed behind its color: the project's, or the standard color
+        # the model's name gets when it becomes a label.
+        colors = self.target_colors(model)
+        for name in targets:
+            # A name without a color keeps its place in the column of names.
+            self.hint_target.addItem(color_icon(colors.get(name.casefold())), name)
         self.hint_target.setEditText(self.interaction_target)
+        self.show_target_color(self.interaction_target)
         self.hint_target.blockSignals(False)
         self.hint_panel.show()
         self.set_busy(bool(self.future or self.job_id))
@@ -1028,8 +1378,7 @@ class AnnotationDock:
 
     def place_hint(self, kind, positive):
         try:
-            mode = "box" if kind == "box" else "positive" if positive else "negative"
-            if self.interaction_mode == mode:
+            if self.interaction_mode == spatial_hints.mode_of(kind, positive):
                 spatial_hints.cancel_placement(self)
             else:
                 spatial_hints.place(self, kind, positive)
@@ -1062,8 +1411,12 @@ class AnnotationDock:
             reply["data"].get("model_id")
             and reply["data"].get("client_action") != "set_interaction_mode"
         ):
-            index = self.models.findData(reply["data"]["model_id"])
-            if index >= 0:
+            index = self.model_index(reply["data"]["model_id"])
+            if index >= 0 and index == self.models.currentIndex:
+                # Another version of the chosen model: its entry stays, so no signal says it.
+                if getattr(self, "hint_model_id", None) != reply["data"]["model_id"]:
+                    self.configure_interaction()
+            elif index >= 0:
                 self.models.setCurrentIndex(index)
         updated = reply["data"].get("project")
         if updated and updated["id"] == self.project["id"]:
@@ -1099,7 +1452,7 @@ class AnnotationDock:
             self.hint_target.setEditText(self.interaction_target)
             self.hint_target.blockSignals(False)
             if action.get("model_id"):
-                index = self.models.findData(action["model_id"])
+                index = self.model_index(action["model_id"])
                 if index < 0:
                     raise RuntimeError("Refresh the viewer to load the selected model.")
                 self.models.setCurrentIndex(index)
@@ -1107,11 +1460,7 @@ class AnnotationDock:
             if action["mode"] == "navigate":
                 self.stop_interaction()
             else:
-                spatial_hints.place(
-                    self,
-                    "box" if action["mode"] == "box" else "point",
-                    action["mode"] != "negative",
-                )
+                spatial_hints.place(self, *spatial_hints.TOOLS[action["mode"]])
             self.append_message("Assistant", reply["message"])
             return
         if reply["data"].get("client_action") == "edit_spatial_prompts":
@@ -1123,6 +1472,10 @@ class AnnotationDock:
             self.append_message("Assistant", text)
             return
         if reply["data"].get("client_action") == "review_annotation":
+            if not self.review_mode:
+                # This session did not offer the action. Nothing of review is recorded here.
+                self.append_message("Assistant", NOT_REVIEWING)
+                return
             action = reply["data"]
             if (
                 action["asset_id"] != self.asset["id"]
@@ -1186,7 +1539,7 @@ class AnnotationDock:
         self.apply_mask(updated)
         self.proposal_id = None
         return (
-            f"Cleared {names} {where} ({count:,} voxels). "
+            f"Cleared {names} {where} ({count:,} {'voxel' if count == 1 else 'voxels'}). "
             'Say "undo" to restore. This is a local edit until you submit.'
         )
 
@@ -1199,6 +1552,9 @@ class AnnotationDock:
         if job["status"] != "succeeded":
             return
         self.job_id = None
+        if review_aids.compared(self, job):
+            # A mask made for comparison is shown beside the annotation, never merged into it.
+            return
         result = job["result"]
         self.context.update(
             {k: v for k, v in result.items() if k in {"model_id", "snapshot_id", "evaluation_id"}}
@@ -1264,8 +1620,10 @@ class AnnotationDock:
 
     def roi_proposed(self, region):
         first, last = region["slice"]["index"] + 1, region["end_index"] + 1
+        # A range of one slice is that slice.
+        where = f"slice {first}" if first == last else f"slices {first}–{last}"
         if not region["bounds"]:
-            text = f"No {region['target']} was detected on slices {first}–{last}. No ROI was added."
+            text = f"No {region['target']} was detected on {where}. No ROI was added."
         else:
             if self.volume.GetParentTransformNode():
                 raise RuntimeError("Harden the volume transform before adding a source-grid ROI.")
@@ -1293,9 +1651,10 @@ class AnnotationDock:
             self.region_nodes.append(node)
             self.select_hint(node)
             text = (
-                f"Added an editable {region['target']} ROI spanning slices {first}–{last} "
+                f"Added an editable {region['target']} ROI spanning {where} "
                 f"(numbered from 1). Target detected on {region['detected_slices']} of "
-                f"{last - first + 1} slices; width and height enclose all detections. "
+                f"{last - first + 1} {'slice' if first == last else 'slices'}; "
+                "width and height enclose all detections. "
                 "Save the Slicer scene to retain ROI edits. ROIs are not segmentation labels."
             )
         self.append_message("Assistant", text)
@@ -1361,7 +1720,8 @@ class AnnotationDock:
         ]
         matches = []
         for node in self.region_nodes:
-            if not node.IsA("vtkMRMLMarkupsClosedCurveNode"):
+            # A lasso is a closed curve too, and it is a hint, not a box of the annotation.
+            if not node.IsA("vtkMRMLMarkupsClosedCurveNode") or stroke_hints.kind(node):
                 continue
             # Bridge-owned nodes can identify their target through the generated name,
             # including Slicer's _1 suffixes.
@@ -1413,7 +1773,10 @@ class AnnotationDock:
                 or self.capture_spatial_hint() != self.before_legacy_hint
             ):
                 raise RuntimeError("The selected spatial hint changed during inference. Retry it.")
-        signature = hashlib.sha256(self.current_mask().tobytes()).hexdigest()
+        if proposal.get("status") == "comparison":
+            raise RuntimeError("A mask made for comparison is not applied to the annotation.")
+        current = self.current_mask()
+        signature = hashlib.sha256(current.tobytes()).hexdigest()
         if signature != self.before_prediction:
             raise RuntimeError(
                 "Local edits changed during inference. The proposal was not applied."
@@ -1424,13 +1787,14 @@ class AnnotationDock:
         ):
             raise RuntimeError("Proposal belongs to another volume or revision.")
         combined = merge_proposal(
-            self.current_mask(),
+            current,
             np.asarray(mask, dtype=np.uint8),
             proposal["label_ids"],
             None if proposal.get("all_slices") else proposal.get("slice"),
         )
         self.editor.saveStateForUndo()
-        self.apply_mask(combined)
+        # An answer that leaves the mask as it was is not a change the person made.
+        self.apply_mask(combined, edit=not np.array_equal(combined, current))
         self.proposal_id = proposal["id"]
         measured = mask
         if proposal.get("slice"):
@@ -1440,58 +1804,175 @@ class AnnotationDock:
         count = int(np.count_nonzero(selected))
         scope = "all slices" if proposal.get("all_slices") else "the requested region"
         text = (
-            f"Proposal applied to {scope}: {count:,} labeled voxels. "
+            f"Proposal applied to {scope}: {count:,} labeled "
+            f"{'voxel' if count == 1 else 'voxels'}. "
             "Inspect the colored overlay and correct it in Segment Editor before submission."
             if count
             else "The model returned no target on this image. No colored region was added; "
             "check the selected slice, window, and model."
         )
         self.append_message("Assistant", text)
+        self.show_result(current, combined)
+
+    def show_result(self, before, after):
+        """Bring what a model put into the mask into the slice views when none shows it.
+
+        When a view shows part of it, every view stays where the person has it, so that
+        someone who refines the slice on screen is not taken away from it.
+        """
+        to_voxels = np.linalg.inv(np.asarray(self.asset["affine"]))
+        views = [
+            (
+                to_voxels @ slicer.util.arrayFromVTKMatrix(node.GetXYToRAS()),
+                *node.GetDimensions()[:2],
+            )
+            for node in slicer.util.getNodesByClass("vtkMRMLSliceNode")
+            # A view outside the layout shows nobody anything.
+            if node.IsMappedInLayout()
+        ]
+        place = geometry.result_place(before, after, views)
+        if place is not None:
+            world = self.source_matrix().MultiplyPoint([*map(float, place), 1.0])[:3]
+            review_aids.jump(world)
 
     def submit_mask(self, path, payload, headers=None):
+        proposal = volume_drafts.named(path, headers)
+        if proposal and not self.proposal_stands(proposal):
+            # The mask is the person's work, whatever became of the model's answer. It is
+            # submitted as one that began as no proposal, and never refused over the link.
+            path, headers = volume_drafts.unnamed(path, headers)
+            self.proposal_id = None
         annotation = self.request(path, payload, headers=headers)
         if self.recovery:
             self.recovery.submitted(payload)
         return annotation
 
-    def review_decision(self, verdict, comment=None):
-        if not self.can_review or not self.asset or not self.asset.get("annotation_id"):
+    def proposal_stands(self, identifier):
+        """Whether a submission of the open sample may name the proposal. Runs in the worker.
+
+        One that came back with a draft may have been decided since, or have been made
+        for a revision that is gone. The server refuses a mask that names such a one.
+        """
+        try:
+            found = self.request("/api/proposals/" + urllib.parse.quote(identifier, safe=""))
+        except RuntimeError as error:
+            # It is gone, or it is another person's preview of a refinement.
+            if getattr(error, "status", None) not in {403, 404}:
+                raise
+            return False
+        return volume_drafts.stands(found, self.asset)
+
+    def latest_decision(self, asset):
+        """The newest review decision for the sample's annotation, or None."""
+        if not asset.get("annotation_id"):
+            return None
+        # The server lists a project's decisions oldest first.
+        decisions = self.request(f"/api/projects/{asset['project_id']}/decisions")
+        found = [d for d in decisions if d["annotation_id"] == asset["annotation_id"]]
+        return found[-1] if found else None
+
+    @staticmethod
+    def describe_decision(decision):
+        verdict = {"accepted": "Good", "changes_requested": "Needs changes"}.get(
+            (decision or {}).get("verdict"), "Pending review"
+        )
+        comment = (decision or {}).get("comment")
+        return f"{verdict} · {comment}" if comment else verdict
+
+    def send_decision(self, send, asset, seen, accepted):
+        """Send a review naming the decision its reviewer saw. Runs in the worker."""
+        try:
+            result = send()
+        except RuntimeError as error:
+            if getattr(error, "status", None) != 409:
+                raise
+            latest = self.latest_decision(asset)
+            # Another conflict, such as a newer revision, keeps its own message.
+            if (latest or {}).get("id") == seen:
+                raise
+            # Show the colleague's decision. It is never answered automatically.
+            self.decision = latest
+            raise RuntimeError(
+                "Another reviewer's decision arrived: "
+                f"{self.describe_decision(latest)}. Your review was not saved. "
+                "Check it, then decide again."
+            ) from error
+        if not accepted:
+            return result, result
+        # Good is now the latest decision, on a new annotation if the mask changed.
+        try:
+            return result, self.latest_decision({**asset, "annotation_id": result["id"]})
+        except Exception:
+            return result, False
+
+    def review_decision(self, verdict, comment=None, and_next=False):
+        if not (self.review_mode and self.can_review):
+            return
+        if not self.asset or not self.asset.get("annotation_id"):
             return
         try:
+            asset = dict(self.asset)
+            if self.decision is False:
+                # It was not read after the last review or an in-place update.
+                self.run(lambda: self.latest_decision(asset), self.decision_read)
+                return
             note = self.review_comment.text if comment is None else comment
             identifier = self.asset["id"]
+            seen = self.decision["id"] if self.decision else None
             if verdict == "accepted":
                 metadata = {
                     "base_revision": self.asset["revision"],
                     "covered_labels": [label["id"] for label in self.project["labels"]],
                     "comment": note,
+                    "decision_id": seen,
+                    **self.correction.report(),
                 }
                 payload = self.current_mask().tobytes()
                 self.run(
-                    lambda: self.submit_mask(
-                        f"/api/assets/{identifier}/review-complete",
-                        payload,
-                        headers={"X-MONAILABEL-REVIEW": json.dumps(metadata)},
+                    lambda: self.send_decision(
+                        lambda: self.submit_mask(
+                            f"/api/assets/{identifier}/review-complete",
+                            payload,
+                            headers={"X-MONAILABEL-REVIEW": json.dumps(metadata)},
+                        ),
+                        asset,
+                        seen,
+                        True,
                     ),
-                    lambda annotation: self.reviewed(annotation, True),
+                    lambda result: self.reviewed(result, True, and_next),
                 )
             else:
                 annotation_id = self.asset["annotation_id"]
                 self.run(
-                    lambda: self.request(
-                        f"/api/annotations/{annotation_id}/decision",
-                        {"verdict": "changes_requested", "comment": note},
+                    lambda: self.send_decision(
+                        lambda: self.request(
+                            f"/api/annotations/{annotation_id}/decision",
+                            {"verdict": "changes_requested", "comment": note, "decision_id": seen},
+                        ),
+                        asset,
+                        seen,
+                        False,
                     ),
-                    lambda decision: self.reviewed(decision, False),
+                    lambda result: self.reviewed(result, False, and_next),
                 )
         except Exception as error:
             self.report_error(error)
 
-    def reviewed(self, result, accepted):
+    def decision_read(self, decision):
+        self.decision = decision
+        self.append_message(
+            "Assistant",
+            f"The latest review decision was read again: {self.describe_decision(decision)}. "
+            "Check it, then decide again.",
+        )
+
+    def reviewed(self, outcome, accepted, and_next=False):
+        result, self.decision = outcome
         if accepted:
             self.asset["revision"] = result["revision"]
             self.asset["annotation_id"] = result["id"]
             self.proposal_id = None
+            self.correction.submitted()
         text = (
             f"Review saved: {'Good' if accepted else 'Needs changes'} · "
             f"revision {result['revision']}."
@@ -1499,9 +1980,9 @@ class AnnotationDock:
         if not accepted:
             text += " Segmentation edits are not included in this decision."
         self.review_comment.clear()
-        self.submission_complete("Review submitted", text)
+        self.finished("Review submitted", text, and_next)
 
-    def save(self):
+    def save(self, and_next=False):
         if self.review_mode:
             self.report_error(
                 "Choose Accept current mask or Request changes to submit your review."
@@ -1513,6 +1994,7 @@ class AnnotationDock:
             params = {
                 "base_revision": self.asset["revision"],
                 "covered_labels": [label["id"] for label in self.project["labels"]],
+                **self.correction.report(),
             }
             if self.proposal_id:
                 params["proposal_id"] = self.proposal_id
@@ -1521,22 +2003,36 @@ class AnnotationDock:
             identifier = self.asset["id"]
             self.run(
                 lambda: self.submit_mask(f"/api/assets/{identifier}/review-mask?{query}", payload),
-                self.saved,
+                lambda annotation: self.saved(annotation, and_next),
             )
         except Exception as error:
             self.report_error(error)
 
-    def saved(self, annotation):
+    def saved(self, annotation, and_next=False):
         self.asset["revision"] = annotation["revision"]
         self.asset["annotation_id"] = annotation["id"]
+        # A new revision starts without a review decision.
+        self.decision = None
         self.proposal_id = None
-        self.submission_complete(
+        self.correction.submitted()
+        self.finished(
             "Annotation submitted",
             f"Revision {annotation['revision']} saved. Awaiting reviewer acceptance.",
+            and_next,
         )
 
-    def submission_complete(self, title, text):
-        """Offer to exit only after the server has persisted the submission."""
+    def finished(self, title, text, and_next):
+        """After the server has persisted a submission: go on, or offer what can follow."""
+        if not and_next:
+            self.submission_complete(title, text)
+            return
+        if self.recovery:
+            self.recovery.show_status()
+        self.append_message("Assistant", text)
+        next_sample.start(self, done=title)
+
+    def submission_complete(self, title, text, offer_next=True):
+        """Offer the next sample or to exit only after the server has persisted the submission."""
         if self.recovery:
             self.recovery.show_status()
         self.append_message("Assistant", text)
@@ -1550,33 +2046,62 @@ class AnnotationDock:
             "Other local edits, boxes and ROIs are not saved by exiting. "
             "Choose Keep working to save those in your scene first."
         )
+        # Nothing is offered that the server has just said is not there, or that the
+        # account's role has no queue for.
+        offer_next = offer_next and next_sample.allowed(self)
+        next_button = (
+            dialog.addButton("Next sample", qt.QMessageBox.ActionRole) if offer_next else None
+        )
         exit_button = dialog.addButton("Exit Slicer", qt.QMessageBox.AcceptRole)
         keep_button = dialog.addButton("Keep working", qt.QMessageBox.RejectRole)
         dialog.setDefaultButton(exit_button)
         dialog.setEscapeButton(keep_button)
         self.timer.stop()
-        exit_requested = False
+        exit_requested = next_requested = False
         try:
             dialog.exec()
             exit_requested = dialog.clickedButton() == exit_button
+            next_requested = offer_next and dialog.clickedButton() == next_button
         finally:
             if not exit_requested:
                 self.timer.start()
             dialog.deleteLater()
         if exit_requested:
             slicer.util.exit()
+        elif next_requested:
+            next_sample.start(self, done=title)
 
 
 def start():
     existing = getattr(slicer, "monailabelAssistant", None)
     if existing is not None:
-        if existing.future or existing.job_id or getattr(existing, "loading", False):
+        recovery = getattr(existing, "recovery", None)
+        if (
+            existing.future
+            or existing.job_id
+            or getattr(existing, "loading", False)
+            or getattr(recovery, "saving", None)
+        ):
             raise RuntimeError(
                 "Wait for the current assistant operation before updating the bridge."
             )
+        # A hint being placed is watched by the previous release. Placed hints stay.
+        spatial_hints.cancel_placement(existing)
         existing.__class__ = AnnotationDock
-        if not hasattr(existing, "restore_button"):
-            existing.add_draft_controls()
+        existing.add_version_control()
+        existing.add_draft_controls()
+        panel_shortcuts.add_controls(existing)
+        stroke_hints.add_controls(existing)
+        next_sample.add_controls(existing)
+        review_aids.add_controls(existing)
+        correction_time.watch(existing, qt, slicer)
+        if recovery is not None:
+            # The open sample keeps its draft state and follows this release's rules.
+            volume_drafts.adopt(recovery)
+            recovery.show_status()
+        existing.connect_signals()
+        # The release that built the panel may have left Update beside more tools than fit.
+        existing.place_update()
         if hasattr(existing, "corrected_button"):
             # Older panels used two buttons for the same acceptance operation.
             existing.corrected_button.hide()

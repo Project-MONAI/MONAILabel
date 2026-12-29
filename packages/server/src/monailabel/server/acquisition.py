@@ -50,7 +50,7 @@ def disagreement(
     """Report the most divergent structure and its highest-difference source K plane."""
     worst = -1.0
     target = index = None
-    reason = "Neither mask detected the selected structures. Check for a shared miss."
+    reason = "Neither mask detected the selected labels. Check for a shared miss."
     for label, name in labels.items():
         left, right = first == label, second == label
         a, b = int(np.count_nonzero(left)), int(np.count_nonzero(right))

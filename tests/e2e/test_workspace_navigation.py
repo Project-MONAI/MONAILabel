@@ -14,6 +14,7 @@
 import httpx
 import pytest
 from conftest import VideoStack
+from volume_fixture import reference_mask, small_project
 
 from monailabel.client.client import Client
 
@@ -32,7 +33,7 @@ def test_manager_review_and_removal_while_a_form_is_open(tmp_path):
             manager = {"username": "review-manager", "password": stack.password}
             user = admin.post("/api/auth/users", manager)
             stack.app.state.services.presets.enabled = True
-            project = admin.post("/api/demo")["project_id"]
+            project = small_project(admin)["project_id"]
             prefix = f"/api/projects/{project}"
             member = admin.request(
                 "PUT", prefix + "/members", {"user_id": user["id"], "roles": ["manager"]}
@@ -44,7 +45,7 @@ def test_manager_review_and_removal_while_a_form_is_open(tmp_path):
                 {
                     "base_revision": 0,
                     "covered_labels": [0, 1, 2],
-                    "mask": admin.get(path + "/fixture")["mask"],
+                    "mask": reference_mask(path),
                 },
             )
             browser = playwright.chromium.launch()
@@ -64,12 +65,10 @@ def test_manager_review_and_removal_while_a_form_is_open(tmp_path):
                 expect(page.locator("#dialog")).not_to_be_visible()
 
                 page.locator('#workspace nav [data-page="models"]').click()
-                expect(page.locator("#breadcrumb")).to_contain_text("Synthetic demo")
-                expect(page.locator("#content")).to_contain_text("standard model presets")
+                expect(page.locator("#content")).to_contain_text("Choose a model in your viewer")
                 expect(page.locator("[data-model-id]")).to_have_count(6)
-                expect(page.locator("[data-model-id]").filter(has_text="VISTA3D")).to_contain_text(
-                    "Default"
-                )
+                # No model is marked as a default.
+                expect(page.locator("#content .badge.Default")).to_have_count(0)
                 page.locator('#content [data-action="model"]').click()
                 expect(page.locator("#dialog")).to_be_visible()
                 expect(page.locator('#dialog [data-id="endpoint"]')).to_have_count(0)
@@ -124,9 +123,7 @@ def test_pages_links_model_notices_and_manual_accounts(tmp_path):
                 page.get_by_role("button", name="Create user", exact=True).click()
                 form = page.locator("#action-form")
                 form.get_by_label("Username", exact=True).fill("manual-reviewer")
-                form.get_by_label("Password (at least 12 characters)", exact=True).fill(
-                    stack.password
-                )
+                form.get_by_label("Password", exact=True).fill(stack.password)
                 form.get_by_role("button", name="Save", exact=True).click()
                 expect(page.locator("#dialog")).not_to_be_visible()
                 page.get_by_role("button", name="Assign roles", exact=True).click()
@@ -135,7 +132,12 @@ def test_pages_links_model_notices_and_manual_accounts(tmp_path):
                 form.get_by_label("Reviewer", exact=True).check()
                 form.get_by_role("button", name="Save", exact=True).click()
                 expect(page.locator("#dialog")).not_to_be_visible()
-                row = page.locator("#content tr").filter(has_text="manual-reviewer")
+                # The Accounts table lists the same user; the project row has the role actions.
+                row = (
+                    page.locator("#content tr")
+                    .filter(has_text="manual-reviewer")
+                    .filter(has_text="Edit roles")
+                )
                 expect(row).to_contain_text("Annotator")
                 expect(row).to_contain_text("Reviewer")
                 members = page.request.get(
@@ -157,33 +159,46 @@ def test_pages_links_model_notices_and_manual_accounts(tmp_path):
                 page.locator('#workspace nav [data-page="models"]').click()
                 cards = page.locator("[data-model-id]")
                 expect(cards).to_have_count(6)
-                expect(page.locator("#breadcrumb")).to_have_text("Navigation")
-                expect(page.locator("#content")).not_to_contain_text("synthetic demo")
+                # The project's menu in the sidebar names the project: the page's title has
+                # no line above it that repeats the name.
+                expect(page.locator("#breadcrumb")).to_be_hidden()
                 widths = cards.evaluate_all(
                     "cards => cards.map(card => card.getBoundingClientRect().width)"
                 )
                 assert max(widths) - min(widths) < 2
                 page.screenshot(path=str(tmp_path / "model-library.png"), full_page=True)
+                window = page.locator("#dialog.model-window")
                 for model, text in (
                     ("VISTA3D", "noncommercial research/evaluation"),
                     ("MedSAM2", "research and education"),
                 ):
+                    # A model's terms are in its window, which its card opens.
                     card = cards.filter(has=page.get_by_role("heading", name=model, exact=True))
-                    card.locator("summary").click()
-                    expect(card).to_contain_text(text)
-                    assert card.locator('a[href^="https://huggingface.co/"]').count() >= 1
+                    card.get_by_role("button", name=f"Details of {model}", exact=True).click()
+                    expect(window.get_by_role("heading", level=2)).to_have_text(model)
+                    expect(window).to_contain_text(text)
+                    assert window.locator('a[href^="https://huggingface.co/"]').count() >= 1
+                    window.get_by_role("button", name="Done", exact=True).click()
+                    expect(window).not_to_be_visible()
                 interactive = cards.filter(
                     has=page.get_by_role("heading", name="nnInteractive", exact=True)
                 )
-                interactive.locator("summary").click()
-                expect(interactive).to_contain_text("CC BY-NC-SA 4.0")
-                expect(interactive).to_contain_text("Noncommercial")
+                interactive.get_by_role(
+                    "button", name="Details of nnInteractive", exact=True
+                ).click()
+                expect(window).to_contain_text("CC BY-NC-SA 4.0")
+                expect(window).to_contain_text("Noncommercial")
                 assert (
-                    interactive.locator(
+                    window.locator(
                         'a[href="https://creativecommons.org/licenses/by-nc-sa/4.0/"]'
                     ).count()
                     == 1
                 )
+                page.keyboard.press("Escape")
+                expect(window).not_to_be_visible()
+                expect(
+                    interactive.get_by_role("button", name="Details of nnInteractive", exact=True)
+                ).to_be_focused()
                 for href in page.locator('a[href^="/"]').evaluate_all(
                     "links => [...new Set(links.map(link => link.getAttribute('href')))]"
                 ):
@@ -383,7 +398,7 @@ def test_deleting_all_samples_clears_unused_structures_before_next_import(tmp_pa
                 page.get_by_role("checkbox", name="Select old-image.png", exact=True).check()
                 page.get_by_role("button", name="Delete selected files", exact=True).click()
                 expect(page.locator("#dialog")).to_contain_text(
-                    "Deleting the last sample clears leftover unused structures"
+                    "Deleting the last sample clears the labels that are left unused"
                 )
                 page.get_by_role("button", name="Delete files", exact=True).click()
                 expect(page.locator("#dialog")).not_to_be_visible()

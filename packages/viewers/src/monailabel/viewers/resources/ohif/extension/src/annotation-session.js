@@ -15,9 +15,18 @@ import { api } from "./api";
 import { panelSession } from "./panel-session";
 import { eventTarget } from "@cornerstonejs/core";
 import { Enums } from "@cornerstonejs/tools";
-import { maskRecovery } from "./drafts";
+import {
+  correctionClock,
+  draftKept,
+  voxelsChanged,
+  watchPerson,
+} from "./correction-time";
+import { guardLeaving, maskRecovery } from "./drafts";
 import { MaskTransfer } from "./masks";
 import { initializeAnnotation } from "./initialize";
+import { loadDecision, mayDecide } from "./review-decisions";
+import { showChange } from "./review-overlays";
+import { remember } from "./segmentation-edits";
 
 /** Own loading at viewer scope, including when the assistant is closed on phones. */
 export function startAnnotationSession(servicesManager, assetId) {
@@ -51,14 +60,34 @@ export function startAnnotationSession(servicesManager, assetId) {
           review,
           request: api,
           read: () => s.transfer.read(),
-          write: (mask, proposalId) => {
+          write: (mask, draft) => {
             if (session.get("busy", false))
               throw new Error("Wait for the current operation.");
-            s.undo.push(s.transfer.read());
-            s.redo.length = 0;
-            s.proposal = proposalId ?? null;
+            const before = s.transfer.read();
+            remember(s, before);
+            s.proposal = draft.proposal_id ?? null;
             s.transfer.write(mask);
+            // Putting the draft back is no edit. The time and the edits it
+            // was saved with are the person's, and the count goes on from them.
+            s.correction.resume(draft);
+            // The viewer opens on its first image, and a generated mask or a
+            // draft may lie far from it: show the image that holds it. Right
+            // after opening the view may not be readable yet, so it is tried
+            // again for a few seconds.
+            const show = (tries) => {
+              if (s.closed) return;
+              const shown = showChange(
+                servicesManager.services,
+                s,
+                before,
+                mask,
+              );
+              if (shown === null && tries)
+                setTimeout(() => show(tries - 1), 500);
+            };
+            show(8);
           },
+          kept: () => draftKept(s.correction, s.proposal, review),
           notify: (value) => session.set("draft", value),
         });
       }
@@ -91,7 +120,18 @@ export function startAnnotationSession(servicesManager, assetId) {
           api("/projects/" + asset.project_id + "/models"),
           api("/projects/" + asset.project_id + "/permissions"),
         ]);
+        const canReview = permissions.roles.some((role) =>
+          ["manager", "reviewer"].includes(role),
+        );
+        // A review names the decision that was the latest when the case opened.
+        // An annotation session records none, so it reads none.
+        const review =
+          new URLSearchParams(location.search).get("mode") === "review";
+        const decision = mayDecide(review, canReview)
+          ? await loadDecision(api, asset)
+          : null;
         if (s.closed) return;
+        session.set("decision", decision);
         Object.assign(s, {
           asset,
           source,
@@ -120,12 +160,7 @@ export function startAnnotationSession(servicesManager, assetId) {
             ["manager", "annotator"].includes(role),
           ),
         );
-        session.set(
-          "canReview",
-          permissions.roles.some((role) =>
-            ["manager", "reviewer"].includes(role),
-          ),
-        );
+        session.set("canReview", canReview);
       }
       if (!s.initialized) session.set("loadingText", "Waiting for the image…");
       await load();
@@ -156,20 +191,45 @@ export function startAnnotationSession(servicesManager, assetId) {
       load,
     ),
   ];
+  // The person's time on this sample. A next sample is a new page and starts again.
+  s.correction = correctionClock();
+  const unwatch = watchPerson(window, s.correction);
   const modified = (event) => {
-    if (event.detail?.segmentationId === s.transfer?.id) s.recovery?.changed();
+    if (event.detail?.segmentationId !== s.transfer?.id) return;
+    s.recovery?.changed();
+    // The panel counts its own writes where it makes them.
+    if (voxelsChanged(event.detail)) s.correction.changed();
   };
   eventTarget.addEventListener(
     Enums.Events.SEGMENTATION_DATA_MODIFIED,
     modified,
   );
+  // OHIF's own segmentation panel can also hide or show the mask.
+  const represented = (event) => {
+    if (event.detail?.segmentationId !== s.transfer?.id) return;
+    const visible = s.transfer.shown();
+    if (session.get("maskVisible", true) !== visible)
+      session.set("maskVisible", visible);
+  };
+  eventTarget.addEventListener(
+    Enums.Events.SEGMENTATION_REPRESENTATION_MODIFIED,
+    represented,
+  );
+  const unguard = guardLeaving(window, () => Boolean(s.recovery?.unsaved));
   session.retry();
   return () => {
+    unguard();
+    unwatch();
+    eventTarget.removeEventListener(
+      Enums.Events.SEGMENTATION_REPRESENTATION_MODIFIED,
+      represented,
+    );
     eventTarget.removeEventListener(
       Enums.Events.SEGMENTATION_DATA_MODIFIED,
       modified,
     );
     s.recovery?.close();
+    s.transfer?.close();
     s.closed = true;
     subscriptions.forEach(({ unsubscribe }) => unsubscribe());
   };

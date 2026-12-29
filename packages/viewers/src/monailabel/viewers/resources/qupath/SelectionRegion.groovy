@@ -45,6 +45,7 @@ class SelectionRegion {
         int bottom = Math.min(imageHeight, (int)Math.ceil(roi.boundsY + roi.boundsHeight))
         int width = right - x, height = bottom - y
         if (width <= 0 || height <= 0) throw new IllegalArgumentException('The selected region is outside the image.')
+        if ((long)width * height > MaskObjects.MAX_PIXELS) throw new IllegalArgumentException('Select a smaller region, of at most 16,777,216 pixels.')
         def canvas = new BufferedImage(width, height, BufferedImage.TYPE_BYTE_GRAY)
         def g = canvas.createGraphics()
         g.translate(-x, -y); g.setColor(java.awt.Color.WHITE); g.fill(RoiTools.getShape(roi)); g.dispose()
@@ -80,6 +81,7 @@ class SelectionRegion {
     }
     static List replacement(imageData, byte[] merged, List labels, List ids, Map region) {
         int width = imageData.server.width, height = imageData.server.height
+        MaskObjects.requireBounded(width, height)
         byte[] inside = new byte[width * height]
         for (int y = 0; y < region.scope.height; y++) for (int x = 0; x < region.scope.width; x++) {
             if (region.pixels[y * (int)region.scope.width + x] == 0) continue
@@ -89,13 +91,8 @@ class SelectionRegion {
         return outsideObjects(imageData, labels, ids, region) + MaskObjects.decode(inside, width, height, labels)
     }
     static List outsideObjects(imageData, List labels, List ids, Map region) {
-        int width = imageData.server.width, height = imageData.server.height
-        byte[] footprint = new byte[width * height]
-        for (int y = 0; y < region.scope.height; y++) for (int x = 0; x < region.scope.width; x++) {
-            if (region.pixels[y * (int)region.scope.width + x] != 0)
-                footprint[(y + (int)region.scope.y) * width + x + (int)region.scope.x] = 1
-        }
-        def cut = MaskObjects.decode(footprint, width, height, [[id: 1, name: 'Selection']])[0].ROI
+        // Traced from the region's own pixels, so this also works on a whole slide.
+        def cut = SlideRegions.outline(region)
         def targetNames = labels.findAll { ids.contains(it.id as int) }.collect { it.name }
         List objects = []
         imageData.hierarchy.annotationObjects.each { object ->

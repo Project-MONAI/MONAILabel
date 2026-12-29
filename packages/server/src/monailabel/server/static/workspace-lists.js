@@ -12,8 +12,16 @@ limitations under the License.
 */
 
 import { videoButtons } from "./videos.js";
+import { viewerMode } from "./viewer-launch.js";
+import { accountRows } from "./accounts.js";
+import { workerRows, WORKERS_NOTE } from "./workers.js";
 import { icon, paginationButton } from "./icons.js";
-import { mayReview, reviewDecisionControl } from "./review-controls.js";
+import {
+  DIFFERENT_REVIEWER,
+  mayReview,
+  ownSubmission,
+  reviewDecisionControl,
+} from "./review-controls.js";
 import { reviewItems, reviewSummary } from "./review-items.js";
 // Compact project lists. Page/search/filter state stays with the application controller.
 import {
@@ -21,6 +29,7 @@ import {
   agentOutcome,
   badge,
   button,
+  counted,
   jobName,
   jobFinished,
 } from "./ui.js";
@@ -60,17 +69,32 @@ export const samples = (state) =>
     (a.created_at || "").localeCompare(b.created_at || ""),
   );
 export const sampleType = (a) =>
-  ({ image2d: "Image", volume3d: "Volume", video: "Video" })[a.kind] || "Image";
+  a.slide
+    ? "Whole slide"
+    : ({ image2d: "Image", volume3d: "Volume", video: "Video" })[a.kind] ||
+      "Image";
+// Readings, label map import and pinned locations work on a complete image.
+// The server refuses them for a whole slide, which has work for its regions only.
+export const wholeImageWork = (a) => a.kind !== "video" && !a.slide;
+export const SLIDE_WORK =
+  "A whole slide is annotated, submitted and reviewed one region at a time in QuPath. Independent readings, label map import and pinned locations need a complete image and are not available for it.";
+// A whole slide has no annotation of its own: its submitted regions are reviewed.
+export const submitted = (state, a) =>
+  Boolean(a?.annotation_id || (a?.slide && state.unitsByAsset?.has(a.id)));
 export const sampleDimensions = (a) =>
   a.kind === "video"
-    ? `${a.width} × ${a.height} · ${a.frames} frames · ${a.duration.toFixed(2)} s`
+    ? `${a.width} × ${a.height} · ${counted(a.frames, "frame")} · ${a.duration.toFixed(2)} s`
     : a.spatial_shape.join(" × ");
 export const sampleUse = (a) =>
   a.split === "validation" ? "Evaluation only" : "Annotation & training";
+// A reviewer without annotation access can open a sample only once it has a
+// submitted annotation to review.
 export const viewerButtons = (state, a) =>
   a.kind === "video"
     ? videoButtons(state, a)
-    : `<div class="row-actions viewer-actions">${button(a.kind === "volume3d" ? "Slicer" : "QuPath", "viewer", a.id)}${a.kind === "volume3d" ? button("OHIF", "ohif", a.id) : ""}</div>`;
+    : viewerMode(state.roles, "annotation", submitted(state, a))
+      ? `<div class="row-actions viewer-actions">${button(a.kind === "volume3d" ? "Slicer" : "QuPath", "viewer", a.id)}${a.kind === "volume3d" ? button("OHIF", "ohif", a.id) : ""}</div>`
+      : "";
 export function reviewButtons(state, a) {
   if (a.unit_id) return button("Inspect", "review-unit", a.unit_id);
   if (a.kind !== "video") return viewerButtons(state, a);
@@ -183,7 +207,7 @@ export function reviewQueue(state, statusOf, latestDecision) {
     ["all", "All reviews"],
   ].map(([id, label]) => [id, `${label} (${counts[id]})`]);
   return (
-    `<p class="muted">${canReview ? "Inspect annotations in a viewer, then select rows to record a decision." : "Open submitted annotations to inspect them in a viewer."}</p>` +
+    `<p class="muted">${canReview ? "Inspect annotations in a viewer, then select rows to record a decision." : "Open submitted annotations to inspect them in a viewer."}${canReview && state.project?.different_reviewer_required ? " This project requires a different reviewer: revisions you submitted are left for someone else." : ""}</p>` +
     filters(
       state,
       "review",
@@ -208,7 +232,7 @@ export function reviewQueue(state, statusOf, latestDecision) {
           ],
           rows.map(
             (a) =>
-              `<tr>${canReview ? `<td class="check-cell">${`<input type="checkbox" data-review-selection="${a.annotation_id}" aria-label="Select ${esc(a.name)}" ${selected.has(a.annotation_id) ? "checked" : ""}>`}</td>` : ""}<td class="sample-cell">${esc(a.source_name || a.name)}<small>${a.unit_id ? esc(a.scope.kind === "region" ? `Region ${a.scope.region.x}, ${a.scope.region.y} · ${a.scope.region.width} × ${a.scope.region.height}` : `Frames ${a.scope.start}–${a.scope.stop - 1}`) + " · " : ""}Revision ${a.revision}</small>${a.unit_id ? `<small>${esc(reviewSummary(state, { id: a.source_id }, latestDecision))}</small>` : ""}</td><td>${badge(statusOf(a))}${latestDecision(a)?.comment ? `<p class="cell-note" title="${esc(latestDecision(a).comment)}">${esc(latestDecision(a).comment)}</p>` : ""}</td><td><div class="row-actions">${!a.unit_id && a.kind !== "video" ? button("Check mask", "quality-mask", a.annotation_id) : ""}${reviewButtons(state, a)}</div></td></tr>`,
+              `<tr>${canReview ? `<td class="check-cell">${`<input type="checkbox" data-review-selection="${a.annotation_id}" aria-label="Select ${esc(a.name)}" ${ownSubmission(state, a) ? `disabled title="${DIFFERENT_REVIEWER}"` : selected.has(a.annotation_id) ? "checked" : ""}>`}</td>` : ""}<td class="sample-cell">${esc(a.source_name || a.name)}<small>${a.unit_id ? esc(a.scope.kind === "region" ? `Region ${a.scope.region.x}, ${a.scope.region.y} · ${a.scope.region.width} × ${a.scope.region.height}` : `Frames ${a.scope.start}–${a.scope.stop - 1}`) + " · " : ""}Revision ${a.revision}</small>${a.unit_id ? `<small>${esc(reviewSummary(state, { id: a.source_id }, latestDecision))}</small>` : ""}</td><td>${badge(statusOf(a))}${canReview && ownSubmission(state, a) ? `<small>${DIFFERENT_REVIEWER}</small>` : ""}${latestDecision(a)?.comment ? `<p class="cell-note" title="${esc(latestDecision(a).comment)}">${esc(latestDecision(a).comment)}</p>` : ""}</td><td><div class="row-actions">${!a.unit_id && a.kind !== "video" ? button("Check mask", "quality-mask", a.annotation_id) : ""}${reviewButtons(state, a)}</div></td></tr>`,
           ),
         )
       : empty(
@@ -221,9 +245,13 @@ export function reviewQueue(state, statusOf, latestDecision) {
   );
 }
 export function activity(state) {
-  const canCancel = (kind) =>
+  const canCancel = (job) =>
     state.roles.includes("manager") ||
-    state.cancellableAnnotationJobs.includes(kind);
+    state.cancellableAnnotationJobs.includes(job.kind) ||
+    // Whoever started a model comparison may stop it, whatever their role.
+    (job.kind === "model_comparison" &&
+      !!state.user?.id &&
+      job.request?.user_id === state.user.id);
   const items = [...state.jobs]
     .reverse()
     .filter(
@@ -265,7 +293,7 @@ export function activity(state) {
           ["Task", "Status", "Started", "Actions"],
           rows.map(
             (j) =>
-              `<tr><td class="task-cell"><strong>${esc(jobName(j.kind))}</strong><p class="cell-note" title="${summary(j)}">${summary(j)}</p></td><td>${badge(j.status)}${!jobFinished(j) ? `<progress value="${j.progress}" max="1" aria-label="${esc(jobName(j.kind))} progress"></progress><small>${Math.round(j.progress * 100)}%</small>` : ""}</td><td class="date-cell">${esc(new Date(j.created_at).toLocaleDateString())}<small>${esc(new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small></td><td><div class="row-actions">${button(["train", "evaluate", "training_report", "batch_annotate"].includes(j.kind) ? (jobFinished(j) ? "Results" : "View logs") : "Details", "job-details", j.id)}${canCancel(j.kind) && !jobFinished(j) ? button("Cancel", "cancel", j.id) : ""}</div></td></tr>`,
+              `<tr><td class="task-cell"><strong>${esc(jobName(j.kind))}</strong><p class="cell-note" title="${summary(j)}">${summary(j)}</p></td><td>${badge(j.status)}${!jobFinished(j) ? `<progress value="${j.progress}" max="1" aria-label="${esc(jobName(j.kind))} progress"></progress><small>${Math.round(j.progress * 100)}%</small>` : ""}</td><td class="date-cell">${esc(new Date(j.created_at).toLocaleDateString())}<small>${esc(new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}</small></td><td><div class="row-actions">${button(["train", "evaluate", "training_report", "batch_annotate"].includes(j.kind) ? (jobFinished(j) ? "Results" : "View logs") : "Details", "job-details", j.id)}${canCancel(j) && !jobFinished(j) ? button("Cancel", "cancel", j.id) : ""}</div></td></tr>`,
           ),
         )
       : empty(
@@ -277,9 +305,27 @@ export function activity(state) {
     pagination(items, state, "activity")
   );
 }
-export function team(state, manage) {
+// Administrators manage every account on the server here, with or without a
+// project. Project roles above grant access to one project.
+function accounts(state) {
+  if (!state.user.is_admin) return "";
+  const rows = accountRows(state);
+  const workers = workerRows(state);
   return (
-    `<div class="section-heading"><p class="muted">Your access: ${esc(state.roles.map((r) => r[0].toUpperCase() + r.slice(1)).join(", "))}</p><div class="toolbar">${manage ? button("Assign roles", "member", "", "primary") : ""}${state.user.is_admin ? button("Create user", "user") : ""}</div></div>` +
+    `<div class="section-heading accounts-heading"><h2>Accounts</h2><div class="toolbar">${button("Create user", "user")}</div></div><p class="muted">Every account on this server. Change your own password under Account in the sidebar.</p>` +
+    (rows.length
+      ? table(["Account", "Status", "Actions"], rows)
+      : empty("Loading accounts…")) +
+    `<div class="section-heading accounts-heading"><h2>Training workers</h2><div class="toolbar">${workers.length ? button("Refresh", "worker-refresh") : ""}${button("Add worker", "worker")}</div></div><p class="muted">${WORKERS_NOTE}</p>` +
+    (workers.length
+      ? table(["Worker", "Status", "Can train", "Now", "Actions"], workers)
+      : "")
+  );
+}
+export function team(state, manage) {
+  if (!state.project) return accounts(state);
+  return (
+    `<div class="section-heading"><p class="muted">Your access: ${esc(state.roles.map((r) => r[0].toUpperCase() + r.slice(1)).join(", "))}</p><div class="toolbar">${manage ? button("Assign roles", "member", "", "primary") : ""}</div></div>` +
     (manage
       ? state.members.length
         ? table(
@@ -293,6 +339,7 @@ export function team(state, manage) {
             "No project members assigned. Administrators already have access.",
           )
       : "") +
-    `<details class="card" ${manage && state.members.length ? "" : "open"}><summary>About project roles</summary><dl class="details-list"><dt>Manager</dt><dd>Manage data, models, team and training. Annotate and review.</dd><dt>Annotator</dt><dd>Generate, edit and submit annotations.</dd><dt>Reviewer</dt><dd>Review in the viewer, accept corrections or request changes.</dd></dl><p class="muted">Administrators have access to every project and can add DICOM servers and custom model endpoints. Managers may review their own work.</p></details>`
+    `<details class="card" ${manage && state.members.length ? "" : "open"}><summary>About project roles</summary><dl class="details-list"><dt>Manager</dt><dd>Manage data, models, team and training. Annotate and review.</dd><dt>Annotator</dt><dd>Generate, edit and submit annotations.</dd><dt>Reviewer</dt><dd>Review in the viewer, accept corrections or request changes.</dd></dl><p class="muted">Administrators have access to every project and can add DICOM servers and custom model endpoints. ${state.project.different_reviewer_required ? "This project requires a different reviewer: nobody, including managers and administrators, can review a revision they submitted." : "Managers may review their own work."}${manage ? " Change this under Edit project." : ""}</p></details>` +
+    accounts(state)
   );
 }

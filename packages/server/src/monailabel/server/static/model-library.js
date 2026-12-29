@@ -17,10 +17,332 @@ import {
 } from "./evaluation-sets.js";
 import { actionLabel, icon } from "./icons.js";
 import { trainingSettingLabel } from "./training-settings.js";
-import { escapeHTML, badge, button, targetNames, modelTitle } from "./ui.js";
-import { targetSummary } from "./model-targets.js";
+import {
+  counted,
+  escapeHTML,
+  badge,
+  button,
+  familyName,
+  labelBadges,
+  labelList,
+  labelTagOf,
+  labelTags,
+  modelFamilies,
+  modelTitle,
+  shortDay,
+  versionName,
+} from "./ui.js";
 import { reviewItems } from "./review-items.js";
-import { evaluationSelection } from "./learning-controls.js";
+import {
+  evaluationSelection,
+  promptProtocolNote,
+  scorable,
+} from "./learning-controls.js";
+
+// A day as New label states it, so that a comparison reads the same here and there.
+export const day = (value) =>
+  `${new Date(value).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  })} (UTC)`;
+// The comparisons that New label made of a version on a label's held-out cases, newest
+// first. No baseline is part of them, so they are no evaluation: the job keeps what
+// each found, and the label's record keeps the rest.
+const labelComparisons = (state, model) =>
+  (state.jobs || [])
+    .filter(
+      (job) =>
+        job.kind === "label_compare" &&
+        job.status === "succeeded" &&
+        job.result?.model_id === model.id,
+    )
+    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+export const latestEvaluation = (state, model) =>
+  [...(state.evaluations || [])]
+    .reverse()
+    .find((e) => e.candidate_id === model.id);
+// The held-out score of a version where it has one: the mean Dice of its latest
+// evaluation, or what New label's latest comparison of it found, whichever is newer.
+// An evaluation as it is read: a model is not scored on a case whose scored mask began
+// as its own. The server works it out; without it the stored figures stand.
+export const readingOf = (state, evaluation) =>
+  (state.evaluationReadings || []).find(
+    (reading) => reading.evaluation_id === evaluation?.id,
+  );
+// What is known of a version on held-out cases: the mean Dice of its latest evaluation as
+// it is read, or what New label's latest comparison of it found, whichever is newer, and
+// the lowest Dice that one case has on its own. `evaluation` is set where the figures
+// are an evaluation's.
+export function heldOut(state, model) {
+  const evaluation = latestEvaluation(state, model);
+  const compared = labelComparisons(state, model)[0];
+  const scores = Object.values(evaluation?.candidate?.per_class || {});
+  const reading = readingOf(state, evaluation);
+  const mean = reading
+    ? reading.candidate_mean
+    : (evaluation?.candidate?.mean_dice ??
+      (scores.length
+        ? scores.reduce((sum, score) => sum + Number(score), 0) / scores.length
+        : null));
+  if (
+    compared &&
+    (mean == null ||
+      String(compared.created_at) > String(evaluation.created_at || ""))
+  )
+    return {
+      dice: Number(compared.result.dice),
+      lowest: compared.result.lowest_dice ?? null,
+      evaluation: null,
+    };
+  // Without a reading the stored figures stand, each case's own among them.
+  const each = (evaluation?.cases || [])
+    .map((item) => item.candidate_dice)
+    .filter((dice) => dice != null);
+  const lowest = reading
+    ? reading.candidate_lowest
+    : each.length
+      ? Math.min(...each)
+      : null;
+  return {
+    dice: mean == null ? null : Number(mean),
+    lowest: mean == null ? null : (lowest ?? null),
+    evaluation: evaluation || null,
+  };
+}
+const heldOutDice = (state, model) => heldOut(state, model).dice;
+// One version as a menu names it: its held-out score where it has one, the day it was
+// trained and the patient groups it was trained on. The score comes first, so that a
+// narrow menu cuts the rest.
+function versionText(state, family, version) {
+  const dice = heldOutDice(state, version);
+  return [
+    versionName(family, version),
+    dice == null ? "" : `Dice ${dice.toFixed(3)}`,
+    shortDay(version.created_at),
+    counted(version.training_groups?.length || 0, "group"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+// Versions of a model, newest first, as a menu that has `attributes`.
+const versionSelect = (
+  state,
+  family,
+  chosen,
+  attributes,
+  versions = family.versions,
+) =>
+  `<select ${attributes}>${[...versions]
+    .reverse()
+    .map(
+      (version) =>
+        `<option value="${escapeHTML(version.id)}" ${version.id === chosen?.id ? "selected" : ""}>${escapeHTML(versionText(state, family, version))}</option>`,
+    )
+    .join("")}</select>`;
+// The same with its name above it, as the page shows it.
+const versionMenu = (...args) =>
+  `<label class="model-version">Version${versionSelect(...args)}</label>`;
+// The version of a model that its window shows: the newest until another is chosen.
+export const chosenVersion = (state, family) =>
+  family.versions.find(
+    (version) => version.id === state.modelVersions?.[family.key],
+  ) || family.versions.at(-1);
+
+const VISION = [
+  "openai-polygons",
+  "openai-chat-polygons",
+  "anthropic-polygons",
+];
+const TOTAL = ["totalsegmentator-ct", "totalsegmentator-mr"];
+export const trained = (model) =>
+  Boolean(model.snapshot_id || model.learner_id || model.mode);
+const category = (model) =>
+  ["vista3d", ...TOTAL].includes(model.provider)
+    ? "radiology"
+    : Boolean(model.interaction)
+      ? "interactive"
+      : VISION.includes(model.provider)
+        ? "vision"
+        : "other";
+// What kind of model it is, as its card and its window say it.
+export const modelKind = (model) =>
+  trained(model)
+    ? "Trained in this project"
+    : VISION.includes(model.provider)
+      ? "Vision-language model"
+      : model.preset
+        ? "Pretrained model"
+        : "Added to this project";
+// How one trained version began. A version that started from another version of the
+// same model names it by its version: both have the model's name.
+export function versionOrigin(state, model) {
+  const found = state.models.find((item) => item.id === model.parent_id);
+  const family =
+    found?.learner_id && found.learner_id === model.learner_id
+      ? modelFamilies(state.models).find((item) =>
+          item.versions.includes(found),
+        )
+      : null;
+  const parent = found && {
+    name: family?.versions.length > 1 ? versionName(family, found) : found.name,
+  };
+  if (model.mode === "scratch") return "Trained from scratch";
+  if (model.mode === "fine_tune")
+    return parent ? `Fine-tuned from ${parent.name}` : "Fine-tuned model";
+  if (model.mode === "continue")
+    return parent ? `Continued from ${parent.name}` : "Continued training";
+  return "Trained in this project";
+}
+// What a model takes and where it runs, in a few words.
+export function modelScope(m) {
+  if (TOTAL.includes(m.provider))
+    return `${m.provider === "totalsegmentator-ct" ? "3D CT" : "3D MRI"} · 3 mm · local`;
+  if (m.interaction)
+    return m.interaction?.volume_only
+      ? m.interaction.output_scopes.includes("full")
+        ? "3D volume · local"
+        : "Volume slice · local"
+      : "2D / selected slice · local";
+  if (m.provider === "vista3d") return "3D CT · local";
+  if (m.provider === "nnunet-v2") return `3D ${m.config.modality} · nnU-Net v2`;
+  if (m.provider === "monai-unet")
+    return `${m.config.spatial_dims || 3}D U-Net`;
+  if ([...VISION, "huggingface"].includes(m.provider))
+    return "2D / selected slice";
+  return m.provider === "pixel-gaussian"
+    ? "Gaussian · local"
+    : "2D / 3D mask service";
+}
+// The sign of a model beside its name, on its card and in its window.
+export function modelSymbol(m) {
+  const logo = !trained(m) && m.preset === "vista3d" ? "monai.ico" : null;
+  const symbol = trained(m)
+    ? "network"
+    : m.provider === "totalsegmentator-mr"
+      ? "magnet"
+      : category(m) === "radiology"
+        ? "scan"
+        : m.interaction
+          ? "segment"
+          : category(m) === "vision"
+            ? "vision"
+            : "server";
+  return {
+    image: Boolean(logo),
+    html: logo
+      ? `<img src="/static/model-icons/${logo}" alt="" width="30" height="30">`
+      : icon(symbol),
+  };
+}
+// What a model segments, as the badges of its card: a fixed set by its size, prompts by
+// their kind, and the project's own labels one by one in their colors.
+export function modelCovers(state, m) {
+  const fixed = TOTAL.includes(m.provider)
+    ? m.provider === "totalsegmentator-ct"
+      ? "117 labels"
+      : "50 labels"
+    : m.interaction
+      ? "Box / point prompts"
+      : m.read_only && m.provider === "vista3d"
+        ? "CT anatomy"
+        : VISION.includes(m.provider)
+          ? "Prompt-defined labels"
+          : "";
+  return fixed ? badge(fixed) : labelBadges(state.project, m.label_ids);
+}
+// What a manager may do with a model from its card and from its window: one action, or
+// the two of a model that was added, each as its words, its action and what it acts on.
+// `note` says where the action leads.
+export function modelActions(state, m, canManage) {
+  if (!canManage) return { list: [], note: "" };
+  const setup = state.learners.find((learner) => learner.id === m.learner_id);
+  if (m.preset && m.connection_mode)
+    return {
+      list: [["Change provider", "model-provider", m.id]],
+      note:
+        m.connection_mode === "manual"
+          ? "This project uses the provider that was selected for it"
+          : "Automatic selection uses a connected provider that offers this model",
+    };
+  if (!m.preset)
+    return setup
+      ? {
+          list: [["Manage model", "manage-training-model", setup.id]],
+          note: "Training, evaluation set, rename and delete",
+        }
+      : {
+          list: [
+            ["Rename", "rename-model", m.id],
+            ["Delete", "delete-model", m.id],
+          ],
+          note: "",
+        };
+  if (m.read_only && ["vista3d", ...TOTAL].includes(m.provider))
+    return {
+      list: [
+        [
+          'Create project model <span aria-hidden="true">→</span>',
+          "derive-model",
+          m.id,
+        ],
+      ],
+      note: "Fine-tune a copy on this project’s reviewed masks",
+    };
+  return { list: [], note: "" };
+}
+// What a trained model's card says of its versions: how many there are and the newest,
+// with its held-out Dice where it has one. One version is said by the day it was trained.
+function versionsLine(state, family) {
+  const latest = family.versions.at(-1);
+  const dice = heldOutDice(state, latest);
+  const score =
+    dice == null ? "" : ` · Dice <strong>${dice.toFixed(3)}</strong>`;
+  return `<p class="model-latest" data-model-versions>${
+    family.versions.length > 1
+      ? `${counted(family.versions.length, "version")} · latest <strong>${versionName(family, latest)}</strong>`
+      : `Trained ${shortDay(latest.created_at)}`
+  }${score}</p>`;
+}
+
+// A model chosen in a dialog from `list`: a menu with each model once, and a menu of the
+// chosen model's versions where the list has several, newest first. The field `name`
+// holds the version, and the menu of models is marked so that the dialog can draw both
+// again when another model is chosen. `note` adds what a dialog says after a model's name.
+export function modelPicker(
+  state,
+  list,
+  chosen,
+  name,
+  label,
+  note = () => "",
+) {
+  const families = modelFamilies(list, state.models);
+  const family =
+    families.find((item) => item.versions.some((m) => m.id === chosen)) ||
+    families[0];
+  const current =
+    family.versions.find((m) => m.id === chosen) || family.versions.at(-1);
+  const several = family.versions.length > 1;
+  const models = families
+    .map((item) => {
+      const shown = item === family ? current : item.versions.at(-1);
+      return `<option value="${escapeHTML(shown.id)}" ${item === family ? "selected" : ""}>${escapeHTML(familyName(state.models, item) + note(shown))}</option>`;
+    })
+    .join("");
+  return {
+    model: `<select data-model-picker="${name}"${several ? "" : ` name="${name}"`} aria-label="${label}">${models}</select>`,
+    version: several
+      ? versionSelect(
+          state,
+          family,
+          current,
+          `name="${name}" aria-label="Version of ${escapeHTML(current.name)}"`,
+        )
+      : "",
+  };
+}
 
 export function modelLibrary(state, canManage, latestDecision) {
   const tab = state.modelsTab;
@@ -42,122 +364,37 @@ export function modelLibrary(state, canManage, latestDecision) {
         `<button data-action="model-tab" data-id="${id}" aria-pressed="${tab === id}" class="${tab === id ? "active" : ""}">${label}</button>`,
     )
     .join("")}</div>`;
-  const names = (ids) =>
-    state.project.labels
-      .filter((l) => l.id && ids.includes(l.id))
-      .map((l) => l.name)
-      .join(", ");
-  const trained = (model) =>
-    Boolean(model.snapshot_id || model.learner_id || model.mode);
   const predefined = state.models.filter((m) => m.preset && !trained(m));
-  const category = (model) =>
-    ["vista3d", "totalsegmentator-ct", "totalsegmentator-mr"].includes(
-      model.provider,
-    )
-      ? "radiology"
-      : Boolean(model.interaction)
-        ? "interactive"
-        : [
-              "openai-polygons",
-              "openai-chat-polygons",
-              "anthropic-polygons",
-            ].includes(model.provider)
-          ? "vision"
-          : "other";
-  const origin = (model) => {
-    const parent = state.models.find((item) => item.id === model.parent_id);
-    if (model.mode === "scratch") return "Trained from scratch";
-    if (model.mode === "fine_tune")
-      return parent ? `Fine-tuned from ${parent.name}` : "Fine-tuned model";
-    if (model.mode === "continue")
-      return parent ? `Continued from ${parent.name}` : "Continued training";
-    if (trained(model)) return "Trained in this project";
-    if (
-      [
-        "openai-polygons",
-        "openai-chat-polygons",
-        "anthropic-polygons",
-      ].includes(model.provider)
-    )
-      return "Vision-language model";
-    return model.preset ? "Pretrained model" : "Added to this project";
-  };
-  function card(m) {
-    const provider = providerName(m);
-    const trainingSetup = state.learners.find(
-      (learner) => learner.id === m.learner_id,
+  // One card for a model: what it is and what it covers. Its window has the rest, and
+  // opens from the card wherever it is clicked outside a control.
+  function card(family) {
+    const m = family.versions.at(-1);
+    const several = family.versions.length > 1;
+    const name = familyName(state.models, family);
+    const symbol = modelSymbol(m);
+    const quick = modelActions(state, m, canManage()).list.map(
+      ([text, action, id]) =>
+        button(
+          text,
+          action,
+          id,
+          `model-text-action${action === "derive-model" ? " model-derive" : ""}`,
+        ),
     );
-    const isDefault = state.project.annotation_model_id === m.id;
-    const spatial = Boolean(m.interaction);
-    const total = ["totalsegmentator-ct", "totalsegmentator-mr"].includes(
-      m.provider,
-    );
-    const logo = !trained(m) && m.preset === "vista3d" ? "monai.ico" : null;
-    const symbol = trained(m)
-      ? "network"
-      : m.provider === "totalsegmentator-mr"
-        ? "magnet"
-        : category(m) === "radiology"
-          ? "scan"
-          : spatial
-            ? "segment"
-            : category(m) === "vision"
-              ? "vision"
-              : "server";
-    const scope = total
-      ? `${m.provider === "totalsegmentator-ct" ? "3D CT" : "3D MRI"} · 3 mm · local`
-      : spatial
-        ? m.interaction?.volume_only
-          ? "3D volume · local"
-          : "2D / selected slice · local"
-        : ["monai-unet", "nnunet-v2", "vista3d"].includes(m.provider)
-          ? m.provider === "vista3d"
-            ? "3D CT · local"
-            : m.provider === "nnunet-v2"
-              ? `3D ${m.config.modality} · nnU-Net v2`
-              : `${m.config.spatial_dims || 3}D U-Net`
-          : [
-                "openai-polygons",
-                "openai-chat-polygons",
-                "anthropic-polygons",
-                "huggingface",
-              ].includes(m.provider)
-            ? "2D / selected slice"
-            : m.provider === "pixel-gaussian"
-              ? "Gaussian · local"
-              : "2D / 3D mask service";
-    const derive =
-      m.read_only &&
-      ["vista3d", "totalsegmentator-ct", "totalsegmentator-mr"].includes(
-        m.provider,
-      ) &&
-      canManage();
-    return `<article class="card" data-model-id="${escapeHTML(m.id)}">
-      <div class="model-top"><span class="model-symbol${logo ? " model-symbol-image" : ""}" aria-hidden="true">${logo ? `<img src="/static/model-icons/${logo}" alt="" width="30" height="30">` : icon(symbol)}</span><h3>${escapeHTML(modelTitle(state.models, m.id))}</h3>${isDefault ? badge("Default") : ""}</div>
-      <p class="model-provenance">${escapeHTML(origin(m))} · Provider: ${escapeHTML(provider)}${m.connection_mode ? ` · ${m.connection_mode === "manual" ? "Selected for this project" : "Automatic"}` : ""}</p>
-      <div class="model-meta">${badge(total ? (m.provider === "totalsegmentator-ct" ? "117 structures" : "50 structures") : spatial ? "Box / point prompts" : m.read_only && m.provider === "vista3d" ? "CT anatomy" : ["openai-polygons", "openai-chat-polygons", "anthropic-polygons"].includes(m.provider) ? "Prompt-defined labels" : names(m.label_ids))}${badge(scope)}${m.unreviewed_training ? badge("Trained on unreviewed predictions") : ""}</div>
+    return `<article class="card" data-model-id="${escapeHTML(m.id)}"${several ? ` data-model-family="${escapeHTML(family.key)}"` : ""}>
+      <div class="model-top"><span class="model-symbol${symbol.image ? " model-symbol-image" : ""}" aria-hidden="true">${symbol.html}</span><h3>${escapeHTML(name)}</h3></div>
+      <p class="model-provenance">${escapeHTML(modelKind(m))} · Provider: ${escapeHTML(providerName(m))}${m.connection_mode ? ` · ${m.connection_mode === "manual" ? "Selected for this project" : "Automatic"}` : ""}</p>
+      <div class="model-meta">${modelCovers(state, m)}${badge(modelScope(m))}${m.unreviewed_training ? badge("Trained on unreviewed predictions") : ""}</div>
+      ${trained(m) ? versionsLine(state, family) : ""}
       <div class="model-card-footer">
-        <details><summary aria-label="Model details">Details</summary><div class="model-detail-body">
-          ${targetSummary(state, m)}
-          ${m.preset === "gemini-flash" && m.connection_mode === "automatic" ? '<p class="muted">For Gemini 4, automatic selection prefers Carbon when a connected provider offers it with image support. Otherwise it uses the next compatible model.</p>' : ""}
-          ${total ? '<p class="muted">Apache-2.0 · Local inference and fine-tuning. Weights download on first use.</p>' : ""}
-          ${m.provider === "vista3d" ? '<p class="muted"><a href="https://huggingface.co/MONAI/vista3d/blob/c6dbe159632a4767696e09f91d74d729b82e73e6/LICENSE" target="_blank" rel="noopener noreferrer">Weight license</a>: noncommercial research/evaluation only, including fine-tuned weights.</p>' : ""}
-          ${m.provider === "nninteractive" ? '<p class="muted"><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer">Weights: CC BY-NC-SA 4.0</a> · Noncommercial use, attribution and share-alike. Downloads on first use.</p>' : ""}
-          ${m.provider === "medsam2" ? '<p class="muted"><a href="https://huggingface.co/wanglab/MedSAM2/blob/e4a6f35edd7e091619cbc0750f462f1574e23955/README.md#license" target="_blank" rel="noopener noreferrer">Weight terms</a>: research and education only.</p>' : ""}
-          <p class="code">${escapeHTML(m.config.model || m.provider)}</p>
-          ${m.config.url ? `<p class="muted">Inference URL<br><code class="model-endpoint">${escapeHTML(m.config.url)}</code></p>` : `<p class="muted">${m.read_only ? "Pinned shared weights · reused locally" : "Local project checkpoint"}</p>`}
-          ${evaluationDetails(state, m)}
-          <div class="model-detail-actions">${!isDefault && canManage() ? button("Make default", "default-model", m.id, "model-text-action") : ""}${spatial ? "" : button("Use as evaluation baseline", "baseline", m.id, "model-text-action")}</div>
-        </div></details>
-        ${canManage() && m.preset && m.connection_mode ? button("Change provider", "model-provider", m.id, "model-text-action") : ""}
-        ${canManage() && !m.preset ? `<div class="model-detail-actions">${trainingSetup ? button("Manage model", "manage-training-model", trainingSetup.id, "model-text-action") : button("Rename", "rename-model", m.id, "model-text-action") + button("Delete", "delete-model", m.id, "model-text-action")}</div>` : ""}
-        ${derive ? button('Create project model <span aria-hidden="true">→</span>', "derive-model", m.id, "model-text-action model-derive") : ""}
+        <button type="button" class="model-text-action model-open" data-action="model-window" data-id="${escapeHTML(m.id)}" aria-label="Details of ${escapeHTML(name)}">Details</button>
+        ${quick.length > 1 ? `<div class="model-detail-actions">${quick.join("")}</div>` : quick.join("")}
       </div>
     </article>`;
   }
   function group(id, title, description, list) {
     return list.length
-      ? `<section class="model-group" aria-labelledby="model-group-${id}"><header class="model-group-header"><h2 id="model-group-${id}">${title}<span class="model-group-count" aria-label="${list.length} models">${list.length}</span></h2><p>${description}</p></header><div class="model-grid">${list.map(card).join("")}</div></section>`
+      ? `<section class="model-group" aria-labelledby="model-group-${id}"><header class="model-group-header"><h2 id="model-group-${id}">${title}<span class="model-group-count" aria-label="${counted(list.length, "model")}">${list.length}</span></h2><p>${description}</p></header><div class="model-grid">${list.map(card).join("")}</div></section>`
       : "";
   }
   const accepted = (split) =>
@@ -168,10 +405,13 @@ export function modelLibrary(state, canManage, latestDecision) {
         )
         .map((a) => a.source_id || a.id),
     ).size;
+  // A version with something to show under Evaluation: an evaluation of it, or a
+  // comparison that New label made.
+  const scored = (m) =>
+    state.evaluations.some((e) => e.candidate_id === m.id) ||
+    labelComparisons(state, m).length > 0;
   const subtitle = {
-    annotation: state.project.is_demo
-      ? "This project uses synthetic samples and the standard model presets."
-      : "Choose a model in your viewer or ask the assistant.",
+    annotation: "Choose a model in your viewer or ask the assistant.",
     training: "Train a new version from accepted annotations.",
     evaluation:
       "Compare two models on the same cases, held out from training for both.",
@@ -185,37 +425,47 @@ export function modelLibrary(state, canManage, latestDecision) {
               "project",
               "Project models",
               "Trained or fine-tuned in this project.",
-              state.models.filter(trained),
+              modelFamilies(state.models.filter(trained), state.models),
             ),
             group(
               "added",
               "Added models",
               "Models and services connected to this project.",
-              state.models.filter((m) => !trained(m) && !m.preset),
+              modelFamilies(
+                state.models.filter((m) => !trained(m) && !m.preset),
+              ),
             ),
             group(
               "radiology",
               "Radiology segmentation",
               "Predefined models for CT and MRI anatomy.",
-              predefined.filter((m) => category(m) === "radiology"),
+              modelFamilies(
+                predefined.filter((m) => category(m) === "radiology"),
+              ),
             ),
             group(
               "interactive",
               "Interactive segmentation",
               "Guide segmentation with boxes or points.",
-              predefined.filter((m) => category(m) === "interactive"),
+              modelFamilies(
+                predefined.filter((m) => category(m) === "interactive"),
+              ),
             ),
             group(
               "vision",
               "Vision-language models",
               "Use text prompts to annotate images, slices and video frames.",
-              predefined.filter((m) => category(m) === "vision"),
+              modelFamilies(
+                predefined.filter((m) => category(m) === "vision"),
+              ),
             ),
             group(
               "other",
               "Other predefined models",
               "Additional annotation models.",
-              predefined.filter((m) => category(m) === "other"),
+              modelFamilies(
+                predefined.filter((m) => category(m) === "other"),
+              ),
             ),
           ].join("")
         : ""
@@ -241,13 +491,12 @@ export function modelLibrary(state, canManage, latestDecision) {
               j.request.learner_id === l.id &&
               ["queued", "running"].includes(j.status),
           );
-          return `<article class="card" data-learner-id="${l.id}"><div class="model-top"><h3>${escapeHTML(l.name)}</h3>${badge(running ? "training" : versions.length ? `${versions.length} trained versions` : "Not trained")}</div><p>${escapeHTML(state.recipes.find((r) => r.id === l.recipe)?.name || l.recipe)} · ${escapeHTML(names(l.label_ids) || (l.inherit_targets ? "Choose organs when training" : "No targets"))}</p><p class="muted">${["monai-unet", "nnunet-v2", "vista3d", "totalsegmentator-ct", "totalsegmentator-mr"].includes(l.recipe) ? (l.recipe === "monai-unet" && l.config.spatial_dims === 2 ? "Local neural network · 2D images" : "Local neural network · scalar volumes") : "Workflow demonstration baseline"}</p><div class="toolbar">${canManage() && !running ? button("Start training", "start-training", l.id, "primary") : ""}${state.modelSplits.some((s) => s.learner_id === l.id) ? button("Evaluation set", "model-split", l.id) : ""}${completed ? button("Results", "job-details", completed.id) : ""}${canManage() && !running ? button("Rename", "rename-learner", l.id) + button("Delete", "delete-learner", l.id) : ""}</div><details><summary>Recommended training settings</summary><p class="muted">Override these when you start a training run.</p><dl class="details-list">${Object.entries(
+          return `<article class="card" data-learner-id="${l.id}"><div class="model-top"><h3>${escapeHTML(l.name)}</h3>${badge(running ? "training" : versions.length ? counted(versions.length, "trained version") : "Not trained")}</div><p>${escapeHTML(state.recipes.find((r) => r.id === l.recipe)?.name || l.recipe)} · ${labelTags(state.project, l.label_ids) || (l.inherit_targets ? "Choose organs when training" : "No targets")}</p><p class="muted">${["sam2", "medsam2"].includes(l.recipe) ? "Fine-tuned interactive model · box and point prompts" : ["monai-unet", "nnunet-v2", "vista3d", "totalsegmentator-ct", "totalsegmentator-mr"].includes(l.recipe) ? (l.recipe === "monai-unet" && l.config.spatial_dims === 2 ? "Local neural network · 2D images" : "Local neural network · scalar volumes") : "Intensity baseline · for checking the learning workflow"}</p><div class="toolbar">${canManage() && !running ? button("Start training", "start-training", l.id, "primary") : ""}${state.modelSplits.some((s) => s.learner_id === l.id) ? button("Evaluation set", "model-split", l.id) : ""}${completed ? button("Results", "job-details", completed.id) : ""}${canManage() && !running ? button("Rename", "rename-learner", l.id) + button("Delete", "delete-learner", l.id) : ""}</div><details><summary>Recommended training settings</summary><p class="muted">Override these when you start a training run.</p><dl class="details-list">${Object.entries(
             {
               ...state.recipes.find((r) => r.id === l.recipe)?.default_config,
               ...l.config,
             },
           )
-            .filter(([key]) => key !== "device")
             .map(
               ([key, value]) =>
                 `<dt>${escapeHTML(trainingSettingLabel(key))}</dt><dd>${escapeHTML(typeof value === "object" ? JSON.stringify(value) : value)}</dd>`,
@@ -255,42 +504,35 @@ export function modelLibrary(state, canManage, latestDecision) {
             .join("")}</dl></details></article>`;
         })
         .join("") ||
-      '<div class="empty"><h3>No training setups yet</h3><p>Choose a structure from this project to train a model. Each model keeps its own training and validation split.</p></div>'
+      '<div class="empty"><h3>No training setups yet</h3><p>Choose a label of this project to train a model. Each model keeps its own training and validation split.</p></div>'
     }</div>`
         : ""
     }
     ${
       tab === "evaluation"
-        ? `<section class="card"><div class="section-heading"><h2>Compare models</h2>${button("Manage evaluation sets", "evaluation-sets")}</div>${activeSets.length ? `<label>Evaluation set<select data-context="evaluation_set_id" aria-label="Evaluation set"><option value="" ${selectedSet ? "" : "selected"} disabled>Choose an evaluation set</option>${activeSets.map((s) => `<option value="${s.id}" ${selectedSet?.id === s.id ? "selected" : ""}>${escapeHTML(s.name)}</option>`).join("")}</select></label>` : ""}${selectedSet && state.evaluationVersions.filter((v) => v.evaluation_set_id === selectedSet.id).length > 1 ? `<details ${currentVersion ? "open" : ""}><summary>Evaluation options</summary><label>Reference version<select data-context="evaluation_version_id" aria-label="Reference version"><option value="">Latest saved version</option>${evaluationOptions}</select></label></details>` : ""}<div class="comparison-selectors">${[
-            ["model_id", "Model to evaluate"],
-            ["baseline_id", "Compare against"],
-          ]
-            .map(
-              ([key, label]) =>
-                `<label>${label}<select data-context="${key}" aria-label="${label}"><option value="">Select a model</option>${state.models
-                  .filter((m) => !m.interaction)
-                  .map(
-                    (m) =>
-                      `<option value="${m.id}" ${state.context[key] === m.id ? "selected" : ""}>${escapeHTML(modelTitle(state.models, m.id))}</option>`,
-                  )
-                  .join("")}</select></label>`,
-            )
-            .join(
-              "",
-            )}</div>${canManage() ? `<div class="comparison-check" data-comparison-check role="status"></div><div class="toolbar"><button type="button" class="primary" data-action="evaluate" disabled>${actionLabel("Compare models", "compare")}</button></div>` : ""}</section>${state.models
-            .filter((m) =>
-              state.evaluations.some((e) => e.candidate_id === m.id),
-            )
-            .map(
-              (m) =>
-                `<article class="card"><h3>${escapeHTML(modelTitle(state.models, m.id))}</h3>${evaluationDetails(state, m)}${canManage() && [...state.evaluations].reverse().find((e) => e.candidate_id === m.id)?.eligible_labels.length ? button("Promote eligible targets", "promote", [...state.evaluations].reverse().find((e) => e.candidate_id === m.id).id) : ""}</article>`,
-            )
+        ? `<section class="card"><div class="section-heading"><h2>Compare models</h2>${button("Manage evaluation sets", "evaluation-sets")}</div>${activeSets.length ? `<label>Evaluation set<select data-context="evaluation_set_id" aria-label="Evaluation set"><option value="" ${selectedSet ? "" : "selected"} disabled>Choose an evaluation set</option>${activeSets.map((s) => `<option value="${s.id}" ${selectedSet?.id === s.id ? "selected" : ""}>${escapeHTML(s.name)}</option>`).join("")}</select></label>` : ""}${selectedSet && state.evaluationVersions.filter((v) => v.evaluation_set_id === selectedSet.id).length > 1 ? `<details ${currentVersion ? "open" : ""}><summary>Evaluation options</summary><label>Reference version<select data-context="evaluation_version_id" aria-label="Reference version"><option value="">Latest saved version</option>${evaluationOptions}</select></label></details>` : ""}<div class="comparison-selectors">${modelChoice(state, "model_id", "Model to evaluate")}${modelChoice(state, "baseline_id", "Compare against")}</div>${canManage() ? `<div class="comparison-check" data-comparison-check role="status"></div><div class="toolbar"><button type="button" class="primary" data-action="evaluate" disabled>${actionLabel("Compare models", "compare")}</button></div>` : ""}</section>${modelFamilies(state.models)
+            .filter((family) => family.versions.some(scored))
+            .map((family) => {
+              // One card for the model, with the versions that have a score: the
+              // newest of them until another is chosen. What is chosen here is kept
+              // apart from the version that the model's card shows under Annotation,
+              // which may have no score.
+              const versions = family.versions.filter(scored);
+              const key = `evaluation:${family.key}`;
+              const m =
+                versions.find(
+                  (version) => version.id === state.modelVersions?.[key],
+                ) || versions.at(-1);
+              const name = familyName(state.models, family);
+              const one = versions.length === 1 && family.versions.length > 1;
+              return `<article class="card" data-evaluated-model="${escapeHTML(m.id)}"><h3>${escapeHTML(one ? `${name} · ${versionName(family, m)}` : name)}</h3>${versions.length > 1 ? versionMenu(state, family, m, `data-model-version="${escapeHTML(key)}" aria-label="Evaluated version of ${escapeHTML(name)}"`, versions) : ""}${evaluationDetails(state, m)}</article>`;
+            })
             .join("")}`
         : ""
     }
     `;
 }
-function providerName(model) {
+export function providerName(model) {
   if (!model.config.url) return "Local";
   try {
     const host = new URL(model.config.url).hostname;
@@ -312,20 +554,91 @@ function providerName(model) {
     return "Custom service";
   }
 }
-function evaluationDetails(state, model) {
-  if (Boolean(model.interaction)) return "";
-  const result = [...state.evaluations]
-    .reverse()
-    .find((e) => e.candidate_id === model.id);
-  if (!result) return '<p class="muted">No held-out evaluation yet.</p>';
-  return `<p><strong>Held-out Dice</strong> · 0–1, higher is better</p>
-    <table><thead><tr><th>Target</th><th>This model</th><th>Baseline</th></tr></thead><tbody>${Object.entries(
-      result.candidate.per_class,
+// A model is chosen once and its version beside it, the newest unless another is
+// chosen, so that the versions of one model do not fill the list.
+function modelChoice(state, key, label) {
+  const families = modelFamilies(state.models.filter(scorable), state.models);
+  const current = state.context[key];
+  const family = families.find((item) =>
+    item.versions.some((version) => version.id === current),
+  );
+  const models = families
+    .map(
+      (item) =>
+        `<option value="${escapeHTML(item === family ? current : item.versions.at(-1).id)}" ${item === family ? "selected" : ""}>${escapeHTML(familyName(state.models, item))}</option>`,
     )
-      .map(
-        ([id, score]) =>
-          `<tr><td>${escapeHTML(state.project.labels.find((l) => l.id === Number(id))?.name || id)}</td><td>${Number(score).toFixed(3)}</td><td>${Number(result.baseline.per_class[id]).toFixed(3)}</td></tr>`,
-      )
-      .join("")}</tbody></table>
-    <p class="muted">${escapeHTML(evaluationVersionName(state, result.evaluation_version_id))} · ${new Set(result.validation_assets).size} held-out ${new Set(result.validation_assets).size === 1 ? "case" : "cases"} · Baseline: ${escapeHTML(modelTitle(state.models, result.baseline_id))}<br>${result.eligible_labels.length ? "Targets eligible for promotion: " + escapeHTML(targetNames(state.project, result.eligible_labels)) : "No target met the promotion criteria."}</p>`;
+    .join("");
+  const versions =
+    family && family.versions.length > 1
+      ? versionMenu(
+          state,
+          family,
+          family.versions.find((version) => version.id === current),
+          `data-context-version="${key}" aria-label="Version of the ${label === "Compare against" ? "model to compare against" : "model to evaluate"}"`,
+        )
+      : "";
+  return `<div class="model-choice"><label>${label}<select data-context="${key}" aria-label="${label}"><option value="">Select a model</option>${models}</select></label>${versions}</div>`;
+}
+// What New label found when it compared a version on a label's held-out cases.
+export function comparisonDetails(state, model) {
+  const [latest, ...earlier] = labelComparisons(state, model);
+  if (!latest) return "";
+  const found = latest.result;
+  // In a sentence: the name stands on the line of the words that follow it.
+  const label = labelList([
+    labelTagOf(
+      state.project,
+      latest.request?.label_id,
+      `Label ${latest.request?.label_id}`,
+    ),
+  ]);
+  const first =
+    found.first_dice == null
+      ? ""
+      : ` · first annotations ${Number(found.first_dice).toFixed(3)} on ${counted(found.first_cases, "case")}`;
+  return `<p><strong>New label comparison</strong> · held-out cases, no baseline</p>
+    <p class="muted" data-label-comparison>${label} · Dice ${Number(found.dice).toFixed(3)} on ${counted(found.held_out_cases, "held-out case")} in ${counted(found.held_out_groups, "patient group")} · ${day(latest.created_at)}${first}<br>${earlier.length ? `${counted(earlier.length, "earlier comparison")} of this version. ` : ""}Overview → New label → Record has every comparison of the label and the score each needed.</p>`;
+}
+// One side's Dice on one label. A model's Dice on a mask that began as its own is
+// agreement with itself, so it is said on which cases the figure stands, or that the
+// model is not scored and why.
+export function scoreCell(stored, side, of) {
+  if (!side) return Number(stored).toFixed(3);
+  const one = side.own === 1;
+  if (side.dice == null)
+    return side.cases
+      ? `Not scored<small>the accepted ${one ? "mask" : "masks"} of ${side.own} of these ${of} cases began as its own, and this comparison kept one score for all labels of a case</small>`
+      : `Not scored<small>the accepted ${of === 1 ? "mask of this case" : "masks of these cases"} began as its own</small>`;
+  const figure = Number(side.dice).toFixed(3);
+  if (side.own)
+    return `${figure}<small>on the ${counted(side.cases, "case")} whose accepted ${side.cases === 1 ? "mask" : "masks"} did not begin as its own</small>`;
+  // Left out for the other model, a case is no part of the comparison.
+  return side.cases < of
+    ? `${figure}<small>on the ${counted(side.cases, "case")} that this model is scored on</small>`
+    : figure;
+}
+// The rows of an evaluation's table: each label with each side's Dice as it is read.
+export function scoreRows(state, result) {
+  const reading = readingOf(state, result);
+  return Object.entries(result.candidate.per_class)
+    .map(
+      ([id, score]) =>
+        `<tr><td>${labelTagOf(state.project, id)}</td><td>${scoreCell(score, reading?.candidate[id], reading?.cases)}</td><td>${scoreCell(result.baseline.per_class[id], reading?.baseline[id], reading?.cases)}</td></tr>`,
+    )
+    .join("");
+}
+// The evaluation set of an evaluation and how many cases it held out.
+export function heldOutCases(state, result) {
+  const cases = new Set(result.validation_assets).size;
+  return `${escapeHTML(evaluationVersionName(state, result.evaluation_version_id))} · ${cases} held-out ${cases === 1 ? "case" : "cases"}`;
+}
+function evaluationDetails(state, model) {
+  if (!scorable(model)) return "";
+  const result = latestEvaluation(state, model);
+  const compared = comparisonDetails(state, model);
+  if (!result)
+    return compared || '<p class="muted">No held-out evaluation yet.</p>';
+  return `<p><strong>Held-out Dice</strong> · 0–1, higher is better</p>
+    <table class="score-table"><thead><tr><th>Label</th><th>This model</th><th>Baseline</th></tr></thead><tbody>${scoreRows(state, result)}</tbody></table>
+    <p class="muted">${heldOutCases(state, result)} · Baseline: ${escapeHTML(modelTitle(state.models, result.baseline_id))}</p>${promptProtocolNote(result)}${compared}`;
 }

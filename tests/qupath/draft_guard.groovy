@@ -19,6 +19,7 @@ import java.nio.file.Files
 import qupath.lib.projects.Projects
 import qupath.lib.images.ImageData
 import qupath.lib.images.servers.ImageServerProvider
+import qupath.lib.io.PathIO
 import qupath.lib.objects.PathObjects
 import qupath.lib.objects.hierarchy.events.PathObjectHierarchyListener
 import qupath.lib.regions.ImagePlane
@@ -54,6 +55,38 @@ try {
     assert loaded.hierarchy.annotationObjects.size() == 1
     assert loaded.getProperty("MONAILabel.BaseRevision") == 3
     loaded.server.close()
+
+    // A save outside the guard, as QuPath makes when an image closes, is replaced only when the user says so.
+    entry.saveImageData(data)
+    assert writer.changed()
+    String message = null
+    try { writer.save { throw new AssertionError("Overwriting a native save unasked") } }
+    catch (IllegalStateException error) { message = error.message }
+    assert message.contains("Choose Save QuPath draft")
+    writer.adopt()
+    assert !writer.changed()
+    data.setProperty("MONAILabel.BaseRevision", 4)
+    writer.save { entry.saveImageData(data); project.syncChanges() }
+    def adopted = entry.readImageData()
+    assert adopted.getProperty("MONAILabel.BaseRevision") == 4
+    adopted.server.close()
+
+    // A restored project is a draft of the server revision only when it says so.
+    def submitted = [revision: 3L, annotation_id: "annotation"]
+    assert DraftGuard.basis(3, submitted, true) == "current"
+    assert DraftGuard.basis(3L, submitted, false) == "current"
+    assert DraftGuard.basis(2, submitted, true) == "stale"
+    assert DraftGuard.basis(null, submitted, true) == "stale"
+    assert DraftGuard.basis(2, submitted, false) == "load"
+    assert DraftGuard.basis(null, submitted, false) == "load"
+    assert DraftGuard.basis(null, [revision: 0L, annotation_id: null], true) == "current"
+    assert DraftGuard.basis(null, [revision: 0L, annotation_id: null], false) == "load"
+    assert DraftGuard.basis(1, [revision: 2L, annotation_id: null], true) == "stale"
+
+    // Objects replaced by the server revision are kept in a file QuPath can import.
+    def kept = Files.createTempFile(root, "replaced-objects-", ".geojson")
+    PathIO.exportObjectsAsGeoJSON(kept.toFile(), data.hierarchy.annotationObjects)
+    assert PathIO.readObjects(kept.toFile()).size() == 1
     println "QUPATH_DRAFT_ROUNDTRIP_AND_STALE_SAVE_OK"
 } finally {
     server?.close()

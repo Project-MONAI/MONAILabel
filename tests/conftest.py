@@ -9,13 +9,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import shutil
+import subprocess
+
 import httpx
 import pytest
 from chat_fixture import ScriptedChat
 from fastapi.testclient import TestClient
 from model_fixture import gaussian_checkpoint
+from volume_fixture import small_project
 
 from monailabel.client.client import Client
+from monailabel.core import gpu
 from monailabel.core.models import ModelRecord, Project
 from monailabel.providers.catalog import discovery
 from monailabel.providers.catalog.presets import HOSTED_PRESETS, resolve_presets
@@ -91,10 +97,87 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(skip)
 
 
+@pytest.fixture(scope="session")
+def page_node(tmp_path_factory):
+    """A Node.js that can run the page's own modules, or a skip that says why not.
+
+    The page's modules are ES modules in `.js` files. Node reads such a file as an ES
+    module by itself only from 20.19 and 22.7, so an older Node is asked and not assumed.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is required to run the page's own code.")
+    probe = tmp_path_factory.mktemp("page-node") / "probe.js"
+    probe.write_text("export const loaded = true;\n")
+    asked = subprocess.run(
+        [node, "--input-type=module", "-e", f"await import({json.dumps(probe.as_uri())});"],
+        capture_output=True,
+        text=True,
+    )
+    if asked.returncode:
+        version = subprocess.run([node, "--version"], capture_output=True, text=True)
+        pytest.skip(
+            f"Node {version.stdout.strip() or 'here'} does not load the page's modules; "
+            "use Node 22.7 or later."
+        )
+    return node
+
+
+DEVICE_RULE = gpu.device
+
+
+def cpu_device():
+    import torch
+
+    return torch.device("cpu")
+
+
+@pytest.fixture(autouse=True)
+def tiny_networks_on_the_cpu(monkeypatch):
+    """Run the runtimes' logic on the CPU, here and where there is no GPU alike.
+
+    The product has no such setting: this replaces its one device rule for the test.
+    """
+    monkeypatch.setattr(gpu, "device", cpu_device)
+
+
+@pytest.fixture
+def device_rule(monkeypatch):
+    """The product's own rule, for its refusal and for the opt-in GPU tests."""
+    monkeypatch.setattr(gpu, "device", DEVICE_RULE)
+
+
+@pytest.fixture
+def no_gpu(device_rule, monkeypatch):
+    """The product's own rule on a machine where PyTorch cannot access a GPU."""
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
+@pytest.fixture(autouse=True)
+def private_tools(request, monkeypatch, tmp_path):
+    """Keep viewer provisioning out of the person's own tools folder.
+
+    A test that follows a viewer launch to its result would otherwise build or download
+    into the default cache. The viewer suites provision there on purpose.
+    """
+    if not {"browser_e2e", "desktop_e2e", "video_e2e"} & set(request.keywords):
+        monkeypatch.setenv("MONAILABEL_TOOLS_DIR", str(tmp_path / "tools"))
+
+
 @pytest.fixture(autouse=True)
 def isolated_presets(monkeypatch, tmp_path):
     monkeypatch.setenv("MONAILABEL_PRELOAD_MODELS", "0")
     monkeypatch.setenv("MONAILABEL_DATASETS_DIR", str(tmp_path / "download-cache"))
+
+
+@pytest.fixture(autouse=True)
+def testserver_host(monkeypatch):
+    """Starlette's test client sends Host: testserver, which a real server refuses."""
+    from monailabel.server import app, network
+
+    monkeypatch.setattr(app, "allowed_hosts", lambda: [*network.allowed_hosts(), "testserver"])
 
 
 @pytest.fixture
@@ -137,7 +220,7 @@ def install_test_model():
 
 @pytest.fixture
 def seeded(client, http, install_test_model):
-    setup = client.post("/api/demo")
+    setup = small_project(client)
     setup["baseline_id"] = install_test_model(http.app.state.services, setup["project_id"])
     assets = client.get(f"/api/projects/{setup['project_id']}/assets")
     return setup, assets

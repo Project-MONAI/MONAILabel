@@ -12,6 +12,7 @@
 """Workspace review actions preserve history, revisions, permissions and viewer drafts."""
 
 import pytest
+from volume_fixture import reference_mask
 
 from monailabel.core.chat import ChatMessage, ToolCall
 
@@ -26,7 +27,7 @@ def pending(client, seeded):
                 {
                     "base_revision": 0,
                     "covered_labels": [0, 1, 2],
-                    "mask": client.get(f"/api/assets/{asset['id']}/fixture")["mask"],
+                    "mask": reference_mask(asset["id"]),
                 },
             )
         )
@@ -65,7 +66,7 @@ def test_batch_is_atomic_when_a_later_annotation_was_replaced(client, http, seed
         {
             "base_revision": changed["revision"],
             "covered_labels": [0, 1, 2],
-            "mask": client.get(f"/api/assets/{changed['asset_id']}/fixture")["mask"],
+            "mask": reference_mask(changed["asset_id"]),
         },
     )
     response = http.post(

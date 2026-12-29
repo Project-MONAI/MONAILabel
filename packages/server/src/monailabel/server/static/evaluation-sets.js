@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc, button } from "./ui.js";
+import { counted, escapeHTML as esc, button, labelDot } from "./ui.js";
 import { showDatasets } from "./dataset-import.js";
 
 export function evaluationVersionOptions(state, selected = "") {
@@ -28,7 +28,7 @@ export function evaluationVersionOptions(state, selected = "") {
           .sort((a, b) => b.number - a.number)
           .map(
             (v) =>
-              `<option value="${v.id}" ${selected === v.id ? "selected" : ""}>${esc(s.name)} · v${v.number} · ${v.samples.length} cases</option>`,
+              `<option value="${v.id}" ${selected === v.id ? "selected" : ""}>${esc(s.name)} · v${v.number} · ${counted(v.samples.length, "case")}</option>`,
           )
           .join("")}</optgroup>`,
     )
@@ -76,21 +76,21 @@ export async function evaluationSetAction(name, id, ui) {
             const versions = state.evaluationVersions.filter(
               (v) => v.evaluation_set_id === s.id,
             );
-            return `<section class="evaluation-set-card"><h3>${esc(s.name)}</h3><p>${members.length} evaluation-only cases${s.archived ? " · Archived" : ""}</p><p class="muted">${pending ? `${pending} awaiting accepted reference labels.` : members.length ? "All cases have accepted references." : "No cases reserved yet."} ${versions.length} saved version${versions.length === 1 ? "" : "s"}.</p><div class="toolbar">${button("View cases", "evaluation-set-cases", s.id)}${manage ? button("Settings", "evaluation-set-edit", s.id) + (!s.archived ? button("Save evaluation references", "evaluation-set-publish", s.id) + (state.selectedFiles.size ? button("Add selected samples", "evaluation-set-extend", s.id) : "") : "") + button(s.archived ? "Restore" : "Archive", "evaluation-set-archive", s.id) + (!versions.length ? button("Delete", "evaluation-set-delete", s.id) : "") : ""}</div>${
+            return `<section class="evaluation-set-card"><h3>${esc(s.name)}</h3><p>${counted(members.length, "evaluation-only case")}${s.archived ? " · Archived" : ""}</p><p class="muted">${pending ? `${pending} awaiting accepted reference labels.` : members.length === 1 ? "The case has accepted references." : members.length ? "All cases have accepted references." : "No cases reserved yet."} ${versions.length} saved version${versions.length === 1 ? "" : "s"}.</p><div class="toolbar">${button("View cases", "evaluation-set-cases", s.id)}${manage ? button("Settings", "evaluation-set-edit", s.id) + (!s.archived ? button("Save evaluation references", "evaluation-set-publish", s.id) + (state.selectedFiles.size ? button(`Add ${state.selectedFiles.size} selected sample${state.selectedFiles.size === 1 ? "" : "s"}`, "evaluation-set-extend", s.id) : "") : "") + button(s.archived ? "Restore" : "Archive", "evaluation-set-archive", s.id) + (!versions.length ? button("Delete", "evaluation-set-delete", s.id) : "") : ""}</div>${
               versions.length
                 ? `<details><summary>Version history</summary>${versions
                     .slice()
                     .reverse()
                     .map(
                       (v) =>
-                        `<p>v${v.number} · ${v.samples.length} cases · ${esc(new Date(v.created_at).toLocaleDateString())}</p>`,
+                        `<p>v${v.number} · ${counted(v.samples.length, "case")} · ${esc(new Date(v.created_at).toLocaleDateString())}</p>`,
                     )
                     .join("")}</details>`
                 : ""
             }</section>`;
           })
           .join("") || '<p class="muted">No matching evaluation sets.</p>') +
-        `<div class="pagination"><span>${matches.length} sets · Page ${state.evaluationSetPage} of ${pageCount}</span><div>${state.evaluationSetPage > 1 ? button("Previous", "evaluation-set-page", String(state.evaluationSetPage - 1)) : ""}${state.evaluationSetPage < pageCount ? button("Next", "evaluation-set-page", String(state.evaluationSetPage + 1)) : ""}</div></div>`,
+        `<div class="pagination"><span>${counted(matches.length, "set")} · Page ${state.evaluationSetPage} of ${pageCount}</span><div>${state.evaluationSetPage > 1 ? button("Previous", "evaluation-set-page", String(state.evaluationSetPage - 1)) : ""}${state.evaluationSetPage < pageCount ? button("Next", "evaluation-set-page", String(state.evaluationSetPage + 1)) : ""}</div></div>`,
       async () => true,
       "Close",
     );
@@ -127,6 +127,14 @@ export async function evaluationSetAction(name, id, ui) {
     throw new Error(
       "Fixed evaluation references support images. Select image samples; video tracking evaluation is not available.",
     );
+  // Reserving is permanent, and a slide has references for its regions only.
+  if (
+    ["evaluation-set-create", "evaluation-set-extend"].includes(name) &&
+    state.assets.some((a) => a.slide && state.selectedFiles.has(a.id))
+  )
+    throw new Error(
+      "An evaluation set needs references for whole images, and a whole slide has them for regions only. Deselect the slides; hold them out with the model's own evaluation split instead.",
+    );
   if (name === "evaluation-set-create" || name === "evaluation-set-edit") {
     const editing = Boolean(record);
     const ids = [...state.selectedFiles];
@@ -138,7 +146,7 @@ export async function evaluationSetAction(name, id, ui) {
         "text",
         `required maxlength="120" value="${esc(record?.name || "Evaluation set " + (state.evaluationSets.length + 1))}"`,
       ) +
-        `<p class="muted">${editing ? "Existing cases stay reserved." : ids.length ? `Reserves all ${ids.length} selected samples.` : "Creates an empty set. Import images + labels into it afterward."} Evaluation-only cases are excluded from every model's training. Model-specific percentages are set when starting training.</p>`,
+        `<p class="muted">${editing ? "Existing cases stay reserved." : ids.length === 1 ? "Reserves the selected sample." : ids.length ? `Reserves all ${ids.length} selected samples.` : "Creates an empty set. Import images + labels into it afterward."} Evaluation-only cases are excluded from every model's training. Model-specific percentages are set when starting training.</p>`,
       async (form) => {
         const body = {
           name: form.get("name").trim(),
@@ -178,11 +186,11 @@ export async function evaluationSetAction(name, id, ui) {
     const labels = state.project.labels.filter((l) => l.id);
     return modal(
       `Save ${record.name} evaluation references`,
-      '<p>Freezes the current cases and their accepted reference labels. Unchanged references reuse the existing version.</p><fieldset><legend>Structures to evaluate</legend><div class="checkboxes">' +
+      '<p>Freezes the current cases and their accepted reference labels. Unchanged references reuse the existing version.</p><fieldset><legend>Labels to evaluate</legend><div class="checkboxes">' +
         labels
           .map(
             (l) =>
-              `<label><input type="checkbox" name="labels" value="${l.id}" checked>${esc(l.name)}</label>`,
+              `<label><input type="checkbox" name="labels" value="${l.id}" checked>${labelDot(l.color)}${esc(l.name)}</label>`,
           )
           .join("") +
         "</div></fieldset>",
@@ -209,12 +217,32 @@ export async function evaluationSetAction(name, id, ui) {
       },
       "Delete set",
     );
-  if (name === "evaluation-set-extend")
-    await api(`${prefix}/${id}/extend`, "POST", {
-      base_version: record.version,
-      asset_ids: [...state.selectedFiles],
-      include_all: true,
-    });
+  if (name === "evaluation-set-extend") {
+    // Reservations are permanent, so name the cases before reserving them.
+    const chosen = state.assets.filter((a) => state.selectedFiles.has(a.id));
+    if (!chosen.length)
+      throw new Error("Select image samples in Datasets first.");
+    const count = `${chosen.length} case${chosen.length === 1 ? "" : "s"}`;
+    return modal(
+      `Add ${count} to ${record.name}?`,
+      `<ul class="review-targets">${chosen
+        .slice(0, 5)
+        .map((a) => `<li>${esc(a.name)}</li>`)
+        .join(
+          "",
+        )}${chosen.length > 5 ? `<li>and ${chosen.length - 5} more</li>` : ""}</ul><p>${chosen.length === 1 ? "This case" : "These cases"} and all samples of the same patient or slide become evaluation-only and cannot return to training.</p>`,
+      async () => {
+        await api(`${prefix}/${id}/extend`, "POST", {
+          base_version: record.version,
+          asset_ids: chosen.map((a) => a.id),
+          include_all: true,
+        });
+        notice(`${count} reserved for evaluation in ${record.name}.`);
+        return show;
+      },
+      `Reserve ${count}`,
+    );
+  }
   if (name === "evaluation-set-archive")
     await api(`${prefix}/${id}`, "PATCH", {
       base_version: record.version,

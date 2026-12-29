@@ -24,16 +24,28 @@ from monailabel.core.errors import DomainError
 from monailabel.providers.sam import MODELS
 
 
-@cache
-def weights(provider: str) -> Path:
+def location(provider: str) -> Path:
+    """Where the pinned checkpoint is kept, whether or not it has been downloaded."""
     spec = MODELS[provider]
-    root = (
+    return (
         Path(os.environ.get("MONAILABEL_MODELS_DIR", str(user_cache_path("monailabel") / "models")))
         / provider
         / spec.revision
+        / spec.filename
     )
+
+
+def cached(provider: str) -> bool:
+    """Whether a run starts without a download. Looks at the disk and nothing else."""
+    return location(provider).exists()
+
+
+@cache
+def weights(provider: str) -> Path:
+    spec = MODELS[provider]
+    path = location(provider)
+    root = path.parent
     root.mkdir(parents=True, exist_ok=True)
-    path = root / spec.filename
     with FileLock(str(root / "download.lock"), timeout=1800):
         if not path.exists():
             temporary = root / "weights.part"

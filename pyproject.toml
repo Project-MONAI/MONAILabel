@@ -113,7 +113,7 @@ module = ["nibabel.*", "sam2.*", "totalsegmentator.*", "nnunetv2.*", "nnInteract
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["monailabel.viewers.resources.slicer_bridge", "monailabel.viewers.resources.spatial_hints"]
+module = ["monailabel.viewers.resources.slicer_bridge", "monailabel.viewers.resources.spatial_hints", "monailabel.viewers.resources.panel_shortcuts", "monailabel.viewers.resources.stroke_hints", "monailabel.viewers.resources.next_sample", "monailabel.viewers.resources.review_aids"]
 ignore_errors = true
 
 [tool.coverage.run]

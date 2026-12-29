@@ -80,17 +80,75 @@ def test_model_lifecycle_guards_preserve_checkpoint(client, http, seeded):
         {"model_id": model.id, "base_version": project["version"]},
     )
     body = {"confirmation_name": renamed["name"], "base_version": 1}
-    assert http.request("DELETE", route, json=body).status_code == 422
-    project = client.get(prefix)
-    client.request(
-        "PUT",
-        prefix + "/annotation-model",
-        {"model_id": seeded[0]["baseline_id"], "base_version": project["version"]},
-    )
+    # A stale version is still refused, and the default it names is left alone.
+    assert http.request("DELETE", route, json=body | {"base_version": 0}).status_code == 409
+    assert client.get(prefix)["annotation_model_id"] == model.id
     client.request("DELETE", route, body)
     assert model.id not in {m["id"] for m in client.get(prefix + "/models")}
     assert service.store.get(ModelRecord, model.id).state_key == "checkpoint"
     assert service.store.get(ModelRecord, model.id).archived
+
+
+def test_deleting_a_default_model_leaves_the_project_without_that_default(client, http, seeded):
+    """No page chooses a default, so a model that is one is not kept for being one."""
+    prefix = f"/api/projects/{seeded[0]['project_id']}"
+    service = http.app.state.services
+    models = [
+        ModelRecord(
+            project_id=seeded[0]["project_id"],
+            name=name,
+            provider="pixel-gaussian",
+            label_ids=[0, 1, 2],
+            state_key="checkpoint",
+        )
+        for name in ("Whole project", "One label", "Not a default")
+    ]
+    with service.store.transaction() as session:
+        for model in models:
+            session.insert(model)
+    whole, one, plain = models
+    for route, body in (
+        ("/annotation-model", {"model_id": whole.id}),
+        ("/defaults", {"model_id": one.id, "label_ids": [1]}),
+    ):
+        client.request(
+            "PUT", prefix + route, body | {"base_version": client.get(prefix)["version"]}
+        )
+    project = client.get(prefix)
+    assert project["annotation_model_id"] == whole.id
+    assert project["defaults"] == {"1": one.id, "2": whole.id}
+
+    def delete(model):
+        client.request(
+            "DELETE",
+            prefix + "/models/" + model.id,
+            {"confirmation_name": model.name, "base_version": model.version},
+        )
+        assert service.store.get(ModelRecord, model.id).archived
+        return client.get(prefix)
+
+    # A model no default names leaves the project as it was.
+    assert delete(plain) == project
+    # The label's own default goes, and the label falls back to the project's.
+    after = delete(one)
+    assert after["defaults"] == {"2": whole.id}
+    assert after["annotation_model_id"] == whole.id
+    assert after["version"] == project["version"] + 1
+    # The project's default goes, and nothing takes its place.
+    cleared = delete(whole)
+    assert cleared["annotation_model_id"] is None and cleared["defaults"] == {}
+    assert cleared["version"] == after["version"] + 1
+    assert cleared["labels"] == project["labels"]
+    # A request that names no model is then asked for one; a named model still annotates.
+    asset = next(a for a in seeded[1] if a["kind"] != "video")
+    route = f"/api/assets/{asset['id']}/annotate"
+    refused = http.post(route, json={"label_ids": [1]})
+    assert refused.status_code == 422
+    assert "Select a model; label 1 has no default." in refused.text
+    assert (
+        http.post(route, json={"label_ids": [1], "model_id": seeded[0]["baseline_id"]}).status_code
+        == 202
+    )
 
 
 def test_setup_controls_enforce_project_role_revision_and_busy_jobs(client, http, seeded):
@@ -265,9 +323,7 @@ def test_delete_project_model_removes_setup_and_all_versions_atomically(
     assert store.get(Job, completed.id) == completed
 
 
-@pytest.mark.parametrize(
-    "blocker", ["changed_version", "new_version", "default", "dependent_setup"]
-)
+@pytest.mark.parametrize("blocker", ["changed_version", "new_version", "dependent_setup"])
 def test_model_family_delete_guards_leave_every_record_unchanged(client, http, seeded, blocker):
     prefix, learner = setup(client, seeded)
     store = http.app.state.services.store
@@ -289,13 +345,6 @@ def test_model_family_delete_guards_leave_every_record_unchanged(client, http, s
     elif blocker == "new_version":
         with store.transaction() as session:
             session.insert(model.model_copy(update={"id": "new-version"}))
-    elif blocker == "default":
-        project = client.get(prefix)
-        client.request(
-            "PUT",
-            prefix + "/annotation-model",
-            {"model_id": model.id, "base_version": project["version"]},
-        )
     else:
         with store.transaction() as session:
             session.insert(
@@ -323,6 +372,56 @@ def test_model_family_delete_guards_leave_every_record_unchanged(client, http, s
     assert response.status_code == (409 if blocker in {"changed_version", "new_version"} else 422)
     assert store.list(ModelRecord, seeded[0]["project_id"]) == before_models
     assert store.list(Learner, seeded[0]["project_id"]) == before_learners
+
+
+@pytest.mark.parametrize("origin", ["learners", "models"])
+def test_deleting_a_trained_model_clears_the_defaults_that_named_its_versions(
+    client, http, seeded, origin
+):
+    prefix, learner = setup(client, seeded)
+    store = http.app.state.services.store
+    versions = [
+        ModelRecord(
+            project_id=seeded[0]["project_id"],
+            name=f"Specialist v{number + 1}",
+            provider="pixel-gaussian",
+            label_ids=[0, 1, 2],
+            learner_id=learner["id"],
+            state_key=f"checkpoint-{number}",
+        )
+        for number in range(2)
+    ]
+    with store.transaction() as session:
+        for model in versions:
+            session.insert(model)
+    for route, body in (
+        ("/annotation-model", {"model_id": versions[0].id}),
+        ("/defaults", {"model_id": versions[1].id, "label_ids": [1]}),
+        ("/defaults", {"model_id": seeded[0]["baseline_id"], "label_ids": [2]}),
+    ):
+        client.request(
+            "PUT", prefix + route, body | {"base_version": client.get(prefix)["version"]}
+        )
+    project = client.get(prefix)
+    record = learner if origin == "learners" else versions[1].model_dump()
+    client.request(
+        "DELETE",
+        prefix + f"/{origin}/{record['id']}",
+        {
+            "confirmation_name": record["name"],
+            "base_version": record["version"],
+            "scope": "model",
+            "related_versions": {learner["id"]: learner["version"]}
+            | {model.id: model.version for model in versions},
+        },
+    )
+    assert client.get(prefix + "/learners") == []
+    assert all(store.get(ModelRecord, model.id).archived for model in versions)
+    after = client.get(prefix)
+    assert after["annotation_model_id"] is None
+    # A default that names another model is kept.
+    assert after["defaults"] == {"2": seeded[0]["baseline_id"]}
+    assert after["version"] == project["version"] + 1
 
 
 def test_training_rename_updates_matching_version_names_and_preserves_custom_names(

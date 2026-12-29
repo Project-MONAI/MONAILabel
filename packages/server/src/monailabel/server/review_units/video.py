@@ -19,7 +19,7 @@ import numpy as np
 
 from monailabel.core.models import Contract
 from monailabel.core.review_units import FrameScope
-from monailabel.core.video import ObjectTrack, TrackDocument
+from monailabel.core.video import MaskKeyframe, ObjectTrack, TrackDocument
 
 
 def state(track: ObjectTrack | None, frames: list[int], frame: int) -> object:
@@ -29,9 +29,16 @@ def state(track: ObjectTrack | None, frames: list[int], frame: int) -> object:
     key = track.keyframes[position]
     if key.outside:
         return None
+    if isinstance(key, MaskKeyframe):
+        # A mask is held as it is: the same pixels are the same state on every frame,
+        # whichever keyframe holds them.
+        return track.label_id, key.model_copy(update={"frame": frame}), None
     following = track.keyframes[position + 1] if position + 1 < len(track.keyframes) else None
-    # Exact keyframes do not depend on the next interpolation endpoint.
-    return track.label_id, key, following if key.frame != frame else None
+    # Exact keyframes do not depend on the next interpolation endpoint, and a shape is
+    # held, not interpolated, up to the keyframe that ends its track.
+    if key.frame == frame or (following and following.outside):
+        following = None
+    return track.label_id, key, following
 
 
 def changed_frames(before: TrackDocument, after: TrackDocument, count: int) -> set[int]:
@@ -56,7 +63,7 @@ def changed_frames(before: TrackDocument, after: TrackDocument, count: int) -> s
     return set(np.flatnonzero(changed).tolist())
 
 
-EventKind = Literal["appears", "occluded", "clear", "last_visible"]
+EventKind = Literal["appears", "occluded", "clear", "last_visible", "lost"]
 
 
 class TrackEvent(Contract):
@@ -89,6 +96,7 @@ def timeline(document: TrackDocument, scope: FrameScope) -> TrackTimeline:
     for number, track in enumerate(document.tracks, 1):
         seen = False
         keys = track.keyframes
+        lost = {loss.frame for loss in track.losses}
         for index, key in enumerate(keys):
             if key.frame >= scope.stop:
                 break
@@ -111,5 +119,7 @@ def timeline(document: TrackDocument, scope: FrameScope) -> TrackTimeline:
             if kind:
                 record(max(scope.start, key.frame), track.label_id, number, kind)
             if following and following.outside and following.frame <= scope.stop:
-                record(following.frame - 1, track.label_id, number, "last_visible")
+                # A track a tracker gave up on is not known to be absent afterwards.
+                ended: EventKind = "lost" if following.frame in lost else "last_visible"
+                record(following.frame - 1, track.label_id, number, ended)
     return TrackTimeline(tracks=dict(counts), events=events, omitted=omitted)

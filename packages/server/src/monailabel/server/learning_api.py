@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, Response
 from monailabel.core.errors import DomainError
 from monailabel.core.evaluation import (
     EvaluationReadiness,
+    EvaluationReading,
     EvaluationSet,
     EvaluationSetCreate,
     EvaluationSetDelete,
@@ -47,6 +48,7 @@ from monailabel.core.models import (
 )
 from monailabel.core.work import TrainingReadiness
 from monailabel.server.access import Idempotency, Principal, Service, authorize
+from monailabel.server.evaluation_reading import readings
 from monailabel.server.training_samples import training_sources
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
@@ -110,8 +112,8 @@ def list_training_sources(project_id: str, service: Service) -> list[TrainingSou
 
 @router.get("/projects/{project_id}/recipes")
 def recipes(project_id: str, service: Service) -> list[RecipeInfo]:
-    project = service.store.get(Project, project_id)
-    return service.learning.recipes.list(include_demo=project.is_demo)
+    service.store.get(Project, project_id)
+    return service.learning.recipes.list()
 
 
 @router.get("/projects/{project_id}/learners")
@@ -195,6 +197,14 @@ def evaluation(evaluation_id: str, service: Service) -> Evaluation:
 @router.get("/projects/{project_id}/evaluations")
 def evaluations(project_id: str, service: Service) -> list[Evaluation]:
     return service.store.list(Evaluation, project_id)
+
+
+@router.get("/projects/{project_id}/evaluation-readings")
+def evaluation_readings(project_id: str, service: Service) -> list[EvaluationReading]:
+    """Each evaluation's Dice as it counts: a model is not scored on a case whose scored
+    mask began as its own."""
+    with service.store.transaction() as session:
+        return readings(session, project_id)
 
 
 @router.post("/projects/{project_id}/promote", status_code=201)

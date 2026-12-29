@@ -11,14 +11,30 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { cache } from "@cornerstonejs/core";
-import { segmentation } from "@cornerstonejs/tools";
+import { cache, eventTarget, Enums as CoreEnums } from "@cornerstonejs/core";
+import { Enums, segmentation } from "@cornerstonejs/tools";
 import { mat4, vec3 } from "gl-matrix";
+import { measureWhenLoaded } from "./segment-statistics";
+import { segmentChanges } from "./segmentation-edits";
+
+const LOADING = {
+  cache,
+  eventTarget,
+  events: {
+    added: CoreEnums.Events.IMAGE_CACHE_IMAGE_ADDED,
+    removed: CoreEnums.Events.IMAGE_CACHE_IMAGE_REMOVED,
+    modified: Enums.Events.SEGMENTATION_DATA_MODIFIED,
+  },
+};
 
 export class MaskTransfer {
-  constructor(services, asset, source, project) {
-    Object.assign(this, { services, asset, source, project });
-    this.id = "monailabel:" + asset.id;
+  /**
+   * `layer` describes a second, read-only mask of the same sample: its own
+   * id and name, one color for every label, and never the active mask.
+   */
+  constructor(services, asset, source, project, layer = null) {
+    Object.assign(this, { services, asset, source, project, layer });
+    this.id = layer ? layer.id : "monailabel:" + asset.id;
   }
   sourceViewports() {
     const { viewportGridService, cornerstoneViewportService } = this.services;
@@ -45,23 +61,22 @@ export class MaskTransfer {
   syncProject(project) {
     const service = this.services.segmentationService;
     const current = service.getSegmentation(this.id);
-    for (const label of project.labels.filter((l) => l.id)) {
-      const color = [
-        ...label.color
-          .slice(1)
-          .match(/../g)
-          .map((c) => parseInt(c, 16)),
-        255,
-      ];
-      if (current && !current.segments?.[label.id]) {
+    for (const change of segmentChanges(
+      project.labels,
+      this.project.labels,
+      current?.segments,
+      this.layer?.color,
+    )) {
+      if (current && change.add)
         service.addSegment(this.id, {
-          segmentIndex: label.id,
-          label: label.name,
-          color,
+          segmentIndex: change.id,
+          label: change.name,
+          color: change.color,
         });
-      }
+      else if (change.rename)
+        service.setSegmentLabel(this.id, change.id, change.name);
       for (const id of service.getViewportIdsWithSegmentation(this.id))
-        service.setSegmentColor(id, this.id, label.id, color);
+        service.setSegmentColor(id, this.id, change.id, change.color);
     }
     this.project = project;
   }
@@ -80,7 +95,7 @@ export class MaskTransfer {
       );
       await segmentationService.createLabelmapForDisplaySet(ds, {
         segmentationId: this.id,
-        label: "MONAI Label",
+        label: this.layer ? this.layer.label : "MONAI Label",
         segments,
       });
     }
@@ -100,7 +115,18 @@ export class MaskTransfer {
       });
       if (new Set(this.indices).size !== this.source.instance_uids.length)
         throw new Error("Incomplete source series.");
+      // Before the first write: OHIF measures the mask a second after it. A
+      // layer lives and ends with the mask it is compared with.
+      if (!this.layer)
+        this.stopMeasuring = measureWhenLoaded(
+          LOADING,
+          this.services,
+          this.id,
+          this.references,
+        );
     }
+    // A viewport added by a layout change must not bring a hidden mask back.
+    const hidden = !this.shown();
     for (const viewportId of this.sourceViewports()) {
       if (
         !segmentationService
@@ -110,9 +136,48 @@ export class MaskTransfer {
         await segmentationService.addSegmentationRepresentation(viewportId, {
           segmentationId: this.id,
         });
-      segmentationService.setActiveSegmentation(viewportId, this.id);
+      // Tools edit the active mask: a read-only layer never becomes it.
+      if (!this.layer)
+        segmentationService.setActiveSegmentation(viewportId, this.id);
     }
+    if (hidden) this.show(false);
     this.syncProject(this.project);
+  }
+  /** End what the mask keeps running. The viewer removes the mask itself. */
+  close() {
+    this.stopMeasuring?.();
+    this.stopMeasuring = null;
+  }
+  /** Whether any viewport draws the mask. Hiding it never changes its voxels. */
+  shown() {
+    const ids =
+      this.services.segmentationService.getViewportIdsWithSegmentation(this.id);
+    return (
+      !ids.length ||
+      ids.some(
+        (id) =>
+          segmentation.config.visibility.getSegmentationRepresentationVisibility(
+            id,
+            {
+              segmentationId: this.id,
+              type: Enums.SegmentationRepresentations.Labelmap,
+            },
+          ) !== false,
+      )
+    );
+  }
+  show(visible) {
+    for (const id of this.services.segmentationService.getViewportIdsWithSegmentation(
+      this.id,
+    ))
+      segmentation.config.visibility.setSegmentationRepresentationVisibility(
+        id,
+        {
+          segmentationId: this.id,
+          type: Enums.SegmentationRepresentations.Labelmap,
+        },
+        visible,
+      );
   }
   read() {
     if (!this.images) throw new Error("Initialize the annotation layer first.");

@@ -16,6 +16,7 @@ Skill tool lists narrow model context; service authorization remains authoritati
 """
 
 import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -34,8 +35,31 @@ WORKFLOW_TOOL_REMINDER = (
     "Loading a skill only reads instructions. Fulfill the original request with a tool. "
     "To show or list existing data, use inspect_workspace; do not start a new job. "
     "If the current workflow has no suitable tool, load the matching skill first. "
-    "Use clarify_request only for essential missing information. "
+    "If no skill has one, call explain_unavailable; never substitute a lookup. "
+    "If the request does not say what to do, ask with clarify_request. "
     "Do not report completion without a tool result."
+)
+# “How do I…” asks for an explanation and “List…” for the lookup itself, whichever
+# purpose a small model passes.
+EXPLANATION = re.compile(
+    r"\W*(?:how (?:do|can|should|would|could) (?:i|we|you)|how (?:to|does)|why|explain)\b",
+    re.IGNORECASE,
+)
+LISTING = re.compile(r"\W*(?:list|show|display)\b(?!.*\bhow\b)", re.IGNORECASE)
+# What an explanation may still run: lookups and replies. A question opens no form and
+# starts no work, whichever tools its skill describes.
+ANSWER_TOOLS = frozenset(
+    {"inspect_workspace", "list_videos", "clarify_request", "explain_unavailable", "show_guide"}
+)
+
+
+# Added to a skill that describes creating projects when the account cannot create one.
+NO_PROJECT_CREATION = (
+    "This account cannot create projects on this server: create_project and the project "
+    "form are not available to it. Answer any request for a new project with "
+    "explain_unavailable(action=create_project). When explaining how to get started, say "
+    "that an administrator creates the project and gives the account a role in it; leave "
+    "out New."
 )
 
 
@@ -160,6 +184,7 @@ class SkillSession:
         in_workspace: bool = True,
         source_kind: str | None = None,
         inspect: Callable[[str], str] | None = None,
+        explanation: bool = False,
     ):
         self.catalog = {
             skill.header.name: skill
@@ -168,20 +193,30 @@ class SkillSession:
             )
         }
         self.all_tools = definitions
+        # Server policy can keep an account from creating projects. Its tool is then not
+        # offered, and neither the skill list nor a loaded skill presents it.
+        self.creates = any(tool.name == "create_project" for tool in definitions)
         self.active: set[str] = set()
         self.needs_action = False
+        self.explanation = explanation
         self.inspect = inspect
+        self.attached: set[str] = set()
 
     def definitions(self) -> list[ToolDefinition]:
-        exposed = {"inspect_workspace", "clarify_request"} if self.active else set()
+        exposed = (
+            {"inspect_workspace", "clarify_request", "explain_unavailable"}
+            if self.active
+            else set()
+        )
         for name in self.active:
             exposed.update(self.catalog[name].tools)
         return [
             ToolDefinition(
                 name="load_skill",
                 description="Enable the action tools for a workflow and read its instructions. "
-                "Tools are loaded on demand: monailabel-workspace enables creating projects; "
-                "other skills enable importing, annotation, review, training or comparison. "
+                "Tools are loaded on demand: monailabel-workspace "
+                + ("enables creating projects" if self.creates else "opens setup forms")
+                + "; other skills enable importing, annotation, review, training or comparison. "
                 "Choose a name from available_skills, then use the newly available tools. "
                 "You can load another skill if the current tools do not support the request.",
                 parameters={
@@ -217,10 +252,12 @@ class SkillSession:
             raise DomainError(
                 "Choose a skill name from available_skills.", code="invalid_tool_arguments"
             )
-        self.needs_action = self.needs_action or args.purpose == "action"
+        self.needs_action = self.needs_action or (args.purpose == "action" and not self.explanation)
         if args.name in self.active:
             return "This skill is already loaded. Use its tools or ask for missing information."
         content = f'<skill_instructions name="{args.name}">\n{skill.body}\n</skill_instructions>'
+        if not self.creates and "create_project" in skill.tools:
+            content += "\n<account_limits>\n" + NO_PROJECT_CREATION + "\n</account_limits>"
         if self.inspect:
             for collection in skill.header.metadata.get("monailabel-collections", "").split():
                 content += (
@@ -228,6 +265,7 @@ class SkillSession:
                     + escape(self.inspect(collection))
                     + "\n</workspace_data>"
                 )
+                self.attached.add(collection)
         self.active.add(args.name)
         return content
 

@@ -11,6 +11,7 @@
 
 """Workspace evaluation-set and pending-review operations."""
 
+import re
 from typing import Literal
 
 from pydantic import Field
@@ -31,6 +32,8 @@ from monailabel.core.models import (
     ReviewDecision,
     ReviewTarget,
 )
+from monailabel.core.text import counted
+from monailabel.server.review_units.decisions import own_submissions
 from monailabel.server.review_units.queue import saved_reviews
 
 from .base import ToolContext, ToolRegistry
@@ -75,11 +78,43 @@ def register(registry: ToolRegistry) -> None:
     def reply(message: str) -> AssistantReply:
         return AssistantReply(assistant="dataset", message=message, data={"page": "datasets"})
 
+    # Evaluation cases stay out of training for good, so a set changes only on the user's words.
+    def named(name: str) -> bool:
+        return bool(
+            re.search(
+                r"(?<!\w)" + re.escape(" ".join(name.split())) + r"(?!\w)",
+                " ".join(ctx.message.split()),
+                re.IGNORECASE,
+            )
+        )
+
+    def saved(set_id: str) -> EvaluationSet:
+        record = ctx.service.store.get(EvaluationSet, set_id)
+        # "The evaluation set" is enough when the project has only this one.
+        only = len(ctx.service.store.list(EvaluationSet, ctx.project.id)) == 1 and re.search(
+            r"\bevaluation(?:[- ]only)?[- ]set\b", ctx.message, re.IGNORECASE
+        )
+        if record.project_id != ctx.project.id or not (named(record.name) or only):
+            raise DomainError(
+                "Name the evaluation set to change, for example “Add these cases to "
+                "evaluation set Holdout”. Nothing was changed."
+            )
+        return record
+
     def create(args: EvaluationSetCreate) -> AssistantReply:
+        text = " ".join(ctx.message.casefold().split())
+        reserve = r"\b(?:reserve|hold out|set aside|keep)\b.*\b(?:for|as)\b.*\bevaluation"
+        make = r"\b(?:create|make|add|new|define|build|set up)\b.*\bevaluation(?:[- ]only)?[- ]set"
+        if not (re.search(reserve, text) or named(args.name) and re.search(make, text)):
+            raise DomainError(
+                "Say “Create an evaluation set named” followed by its name, or “Reserve 20% "
+                "for evaluation”. Its cases are then kept out of training. Nothing was created."
+            )
         value = ctx.service.evaluation_sets.create(ctx.project.id, args)
         return reply(f"Created {value.name}. Its evaluation cases are kept out of training.")
 
     def update(args: UpdateArgs) -> AssistantReply:
+        saved(args.set_id)
         value = ctx.service.evaluation_sets.update(
             ctx.project.id,
             args.set_id,
@@ -90,6 +125,7 @@ def register(registry: ToolRegistry) -> None:
         )
 
     def extend(args: ExtendArgs) -> AssistantReply:
+        saved(args.set_id)
         value = ctx.service.evaluation_sets.extend(
             ctx.project.id,
             args.set_id,
@@ -107,7 +143,8 @@ def register(registry: ToolRegistry) -> None:
             ctx.user.id,
         )
         return reply(
-            f"Evaluation version {value.number} is ready with {len(value.samples)} reviewed cases."
+            f"Evaluation version {value.number} is ready with "
+            f"{counted(len(value.samples), 'reviewed case')}."
         )
 
     def delete(args: DeleteArgs) -> AssistantReply:
@@ -125,7 +162,8 @@ def register(registry: ToolRegistry) -> None:
         "create_evaluation_set",
         "Create a named reusable evaluation set from a percentage of project patient "
         "groups. Omit asset_ids for all current samples. auto_update splits future imports;"
-        " other eligible cases become training cases. Only when requested; never create a "
+        " other eligible cases become training cases. Only when the user asks to create "
+        "one and names it, or asks to reserve cases for evaluation; never create a "
         "new set per training run.",
         EvaluationSetCreate,
         create,
@@ -134,15 +172,15 @@ def register(registry: ToolRegistry) -> None:
     registry.add(
         "update_evaluation_set",
         "Rename, change percentage, freeze growth (auto_update=false), archive "
-        "(archived=true) or restore a set. Inspect evaluation_sets for its current "
-        "base_version. Reservations persist.",
+        "(archived=true) or restore a set the user named. Inspect evaluation_sets for its "
+        "current base_version. Reservations persist.",
         UpdateArgs,
         update,
         action="manage",
     )
     registry.add(
         "extend_evaluation_set",
-        "Add specified project samples to an existing set's percentage-based split without "
+        "Add specified project samples to an existing set the user named, without "
         "reshuffling existing members.",
         ExtendArgs,
         extend,
@@ -211,10 +249,23 @@ def review(ctx: ToolContext, args: ReviewArgs) -> AssistantReply:
                 or (decisions[identifier].verdict if identifier in decisions else "pending")
                 == args.scope
             ]
+        # Where the project requires a different reviewer, propose only what this account
+        # can decide. The decision itself is checked again when it is confirmed.
+        own = set(own_submissions(session, project_id, ctx.user.id))
+        left_out = sum(identifier in own for identifier in identifiers)
+        identifiers = [identifier for identifier in identifiers if identifier not in own]
         items = [
             ReviewTarget(annotation_id=i, decision_id=decisions[i].id if i in decisions else None)
             for i in identifiers
         ]
+    if left_out and not items:
+        raise DomainError(
+            "This project requires a different reviewer: you submitted every revision this "
+            "request covers, so there is nothing for you to decide. Ask another reviewer, or "
+            "ask a manager to turn off “Require a different reviewer” in the project settings.",
+            code="different_reviewer_required",
+            status=403,
+        )
     if not items:
         return AssistantReply(
             assistant="review",
@@ -224,8 +275,25 @@ def review(ctx: ToolContext, args: ReviewArgs) -> AssistantReply:
     if len(items) > 10000 or len(set(identifiers)) != len(items):
         raise DomainError("Select up to 10,000 distinct saved annotations.")
     preview = BatchReviewRequest(items=items, verdict=args.verdict, comment=args.comment)
+    note = (
+        "This project requires a different reviewer: "
+        + (
+            "1 revision you submitted is"
+            if left_out == 1
+            else f"{left_out} revisions you submitted are"
+        )
+        + " left for someone else."
+        if left_out
+        else ""
+    )
     return AssistantReply(
         assistant="review",
-        message="Check the proposed decision and revisions in Reviews. Confirm to apply changes.",
-        data={"page": "review", "review_preview": preview.model_dump(mode="json")},
+        message="Check the proposed decision and revisions in Reviews. Confirm to apply changes."
+        + (" " + note if note else ""),
+        data={
+            "page": "review",
+            "review_preview": preview.model_dump(mode="json"),
+            # Shown with the preview, so the count it lists is not mistaken for every match.
+            **({"review_note": note} if note else {}),
+        },
     )

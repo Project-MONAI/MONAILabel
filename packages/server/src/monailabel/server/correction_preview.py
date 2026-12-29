@@ -80,7 +80,7 @@ def correction_preview(
         if body.label_id not in {
             label.id for label in session.get(Project, asset.project_id).labels
         }:
-            raise DomainError("Choose a project structure.")
+            raise DomainError("Choose a label of the project.")
         if draft.proposal_id:
             proposal = session.get(Proposal, draft.proposal_id)
             if (
@@ -102,7 +102,7 @@ def correction_preview(
     before = baseline[:, :, center] == body.label_id
     after = original[:, :, center] == body.label_id
     if np.array_equal(before, after):
-        raise DomainError("Choose a slice where you changed this structure in the viewer.")
+        raise DomainError("Choose a slice where you changed this label in the viewer.")
     image = service.artifacts.array(asset.image_key) if not body.selected else None
     output = original.copy() if body.selected else original
     planes = []

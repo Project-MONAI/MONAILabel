@@ -46,7 +46,7 @@ class RefinementService:
             or model.provider != "nninteractive"
             or request.label_id not in {v.id for v in project.labels}
         ):
-            raise DomainError("Choose a volume, project structure and nnInteractive.")
+            raise DomainError("Choose a volume, a label of the project and nnInteractive.")
         for point in request.points + request.negatives + (request.box or []):
             if len(point) != 3 or any(
                 i >= n for i, n in zip(point, asset.spatial_shape, strict=True)

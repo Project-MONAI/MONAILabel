@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field, ValidationError
 from monailabel.core.models import Label
 from monailabel.core.review_units import FrameScope, RegionScope, UnitScope
 
+try:
+    from lzma import LZMAError
+except ImportError:  # A Python built without liblzma cannot open such members at all.
+    LZMAError = CompressionError  # type: ignore[assignment,misc]
+
 
 class FileRecord(BaseModel):
     path: str
@@ -228,6 +233,7 @@ def verify_export(path: Path, expected_sha256: str | None = None) -> dict[str, o
         OSError,
         BadZipFile,
         CompressionError,
+        LZMAError,
         RuntimeError,
         KeyError,
         ValidationError,

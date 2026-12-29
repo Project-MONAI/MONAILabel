@@ -19,10 +19,10 @@ import numpy as np
 import pydicom
 
 from monailabel.core.errors import Cancelled, Conflict, DomainError
-from monailabel.core.models import Asset, DicomSeries, Job, JobStatus, Project, Split
+from monailabel.core.models import Asset, DicomSeries, Job, JobStatus, Project
 from monailabel.dicom.nifti_view import viewing_series
 from monailabel.server.dicom.imports import prepare_series
-from monailabel.server.evaluation_sets import EvaluationSets
+from monailabel.server.evaluation_sets import EvaluationSets, cohort_split
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.storage import Artifacts, Store
 
@@ -109,7 +109,11 @@ class Dicom:
                     raise Conflict("Matching images have conflicting source groups.")
                 if groups:
                     asset = asset.model_copy(update={"group_id": groups.pop()})
-                if any(a.group_id == asset.group_id and a.split != Split.POOL for a in assets):
+                # A percentage evaluation set divides its patients; later series follow them.
+                split = cohort_split(session, project_id, asset.group_id, assets)
+                if split:
+                    asset = asset.model_copy(update={"split": split})
+                if any(a.group_id == asset.group_id and a.split != asset.split for a in assets):
                     raise Conflict("This patient already belongs to a learning split.")
                 session.insert(asset)
                 EvaluationSets.on_import(session, asset, is_new=True)

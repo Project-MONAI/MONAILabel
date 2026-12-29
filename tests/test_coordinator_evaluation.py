@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from monailabel.core.evaluation import EvaluationReadiness
 from monailabel.core.models import AssistantContext
 from monailabel.server.assistant_tools.learning import EvaluateArgs, evaluate
 
@@ -36,7 +37,11 @@ def test_selected_comparison_needs_no_copied_identifiers(reference):
         context=context,
         project=SimpleNamespace(id="project"),
         user=SimpleNamespace(id="owner"),
-        service=SimpleNamespace(learning=SimpleNamespace(evaluate=start)),
+        service=SimpleNamespace(
+            learning=SimpleNamespace(
+                evaluate=start, evaluation_readiness=lambda *_: EvaluationReadiness()
+            )
+        ),
     )
     assert evaluate(tools, EvaluateArgs()).job_id == "evaluation-job"
     (request,) = requests

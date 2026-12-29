@@ -24,13 +24,9 @@ import javafx.scene.layout.*
 import javafx.stage.Stage
 import javafx.stage.Screen
 import qupath.lib.gui.QuPathGUI
-import qupath.lib.objects.classes.PathClass
 import qupath.lib.objects.hierarchy.events.PathObjectHierarchyListener
-import qupath.lib.images.servers.ImageServerProvider
 import qupath.lib.images.ImageData
-import qupath.lib.projects.Projects
-import qupath.lib.projects.ProjectIO
-import java.awt.image.BufferedImage
+import qupath.lib.io.PathIO
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.Executors
@@ -40,6 +36,7 @@ class AnnotationPanel {
     final Stage stage = new Stage()
     final Tab tab = new Tab('MONAI Label')
     final Button popButton = new Button('Pop out')
+    final HBox header = new HBox(10, new Label('Annotation assistant'), popButton)
     VBox pane
     boolean floating = false
     final TextArea history = new TextArea()
@@ -48,11 +45,21 @@ class AnnotationPanel {
     final TextArea prompt = new TextArea()
     final ComboBox<Map> modelChoice = new ComboBox<>()
     final ComboBox<String> targetChoice = new ComboBox<>()
+    // A trained model is listed once in Model. Version chooses among its versions.
+    final ComboBox<Map> versionChoice = new ComboBox<>()
+    final Label versionLabel = new Label('Version')
+    final Map<String, String> chosenVersions = [:]
+    boolean listingVersions = false
+    // The color of the label named in Target label, beside the field.
+    final javafx.scene.shape.Rectangle targetSwatch = ModelMenu.swatch(null)
     final HBox inputTools = new HBox(4)
     final Separator inputSeparator = new Separator(javafx.geometry.Orientation.VERTICAL)
     final SplitMenuButton updateButton = new SplitMenuButton()
     final HBox interactionToolbar = new HBox(6)
     final InteractionHints hints = new InteractionHints(this)
+    final PanelShortcuts shortcuts = new PanelShortcuts(this)
+    final NextSample next = new NextSample(this)
+    final ReviewAids aids = new ReviewAids(this)
     String updateScope = 'selected_region'
     final Label status = new Label('Connecting…')
     final Button sendButton = new Button('Send prompt')
@@ -61,6 +68,10 @@ class AnnotationPanel {
     final Button preparedButton = new Button('Load prepared mask')
     Map preparedDraft
     final Button draftButton = new Button('Save QuPath draft')
+    final Button serverButton = new Button('Load server revision')
+    // The server's revision is not what is shown here: nothing may be submitted or reviewed as it.
+    boolean stale = false
+    Path root
     final CheckBox autosave = new CheckBox('Autosave locally')
     final PauseTransition draftTimer = new PauseTransition(Duration.seconds(2))
     DraftGuard draftGuard
@@ -68,6 +79,10 @@ class AnnotationPanel {
         def thread = new Thread(runnable, 'monailabel-qupath'); thread.daemon = true; thread
     }
     Backend backend
+    final CorrectionTime time = new CorrectionTime()
+    final SlideRegions slideRegions = new SlideRegions(this)
+    final RegionCorrections corrections = new RegionCorrections(this)
+    final AreaAnnotation areas = new AreaAnnotation(this)
     Map project, asset
     List models = []
     List submissionRegions = []
@@ -84,8 +99,11 @@ class AnnotationPanel {
     final Button badButton = new Button('Bad / needs changes')
     final Button correctedButton = new Button('Good with corrections')
     final FlowPane reviewButtons = new FlowPane(8, 6, goodButton, badButton, correctedButton)
-    final List<List> undo = []
-    final List<List> redo = []
+    // The latest review decision shown to this reviewer. A review names it.
+    Map decision
+    boolean decisionRead = false
+    final List<Map> undo = []
+    final List<Map> redo = []
     List classificationCategories = ['Tumor', 'Immune', 'Stromal']
 
     AnnotationPanel(QuPathGUI qupath) {
@@ -102,6 +120,23 @@ class AnnotationPanel {
         targetChoice.editable = true; targetChoice.maxWidth = Double.MAX_VALUE
         targetChoice.editor.promptText = 'Choose or type a target label'; targetChoice.setAccessibleText('Target label')
         targetChoice.editor.textProperty().addListener { observable, previous, current -> hints.navigate(); controls() }
+        targetChoice.cellFactory = { ignored -> new ListCell<String>() {
+            @Override
+            protected void updateItem(String item, boolean empty) {
+                super.updateItem(item, empty)
+                text = empty ? null : item
+                graphic = empty || item == null ? null : ModelMenu.swatch(ModelMenu.color(item, project?.labels, modelChoice.value))
+            }
+        } }
+        targetSwatch.managedProperty().bind(targetSwatch.visibleProperty()); targetSwatch.visible = false
+        versionChoice.maxWidth = Double.MAX_VALUE; versionChoice.setAccessibleText('Model version')
+        versionChoice.tooltip = new Tooltip('The version of this trained model that annotates')
+        [versionChoice, versionLabel].each { it.visible = false; it.managedProperty().bind(it.visibleProperty()) }
+        versionChoice.cellFactory = { ignored -> versionCell() }
+        versionChoice.buttonCell = versionCell()
+        versionChoice.valueProperty().addListener { observable, previous, current ->
+            if (!listingVersions && current && current.id != modelChoice.value?.id) chooseModel((String)current.id)
+        }
         modelChoice.valueProperty().addListener { observable, previous, current ->
             if (current?.heading) {
                 int index = modelChoice.items.indexOf(current)
@@ -112,6 +147,7 @@ class AnnotationPanel {
                 else modelChoice.selectionModel.select(previous)
                 return
             }
+            showVersions()
             configureModel()
         }
         updateButton.text = '▶ Update region'; updateButton.setAccessibleText('Update segmentation')
@@ -142,8 +178,11 @@ class AnnotationPanel {
             try { saveDraft(); draftButton.text = 'QuPath draft saved' }
             catch (Exception error) { autosave.selected = false; log('Autosave stopped. ' + error.message) }
         }
-        draftButton.setOnAction { try { saveDraft(); log('Saved QuPath draft. It is not submitted for review.') }
-            catch (Exception error) { log(error.message) } }
+        draftButton.setOnAction { saveByUser(false) }
+        // QuPath's own Save and Save As keep the draft as the button does.
+        if (!NativeSave.install(qupath) { saveByUser(true) })
+            log('QuPath\'s own Save is not connected to this assistant. Use Save QuPath draft.')
+        serverButton.setOnAction { loadServer() }
         preparedButton.setOnAction { loadPrepared() }
         submitButton.setOnAction { submit() }
         def split = new SplitPane(history, prompt); split.orientation = javafx.geometry.Orientation.VERTICAL
@@ -154,16 +193,19 @@ class AnnotationPanel {
         correctedButton.setId('monailabel-review-corrected')
         goodButton.setOnAction { reviewDecision('accepted') }
         badButton.setOnAction { reviewDecision('changes_requested') }
-        correctedButton.setOnAction { reviewDecision('accepted') }
+        correctedButton.setOnAction { reviewDecision('accepted', null, true) }
         guideText.editable = false; guideText.wrapText = true; guideText.prefRowCount = 5
         guide.expanded = false; guide.visible = false; guide.managedProperty().bind(guide.visibleProperty())
-        pane = new VBox(10, new HBox(10, new Label('Annotation assistant'), popButton), guide, new Label('Model'), modelChoice, targetChoice, interactionToolbar, split,
-            new HBox(8, sendButton, cancelButton), new FlowPane(8, 6, preparedButton, draftButton, autosave), submitButton, reviewComment, reviewButtons, status)
+        def targetRow = new HBox(6, targetSwatch, targetChoice)
+        targetRow.alignment = javafx.geometry.Pos.CENTER_LEFT; HBox.setHgrow(targetChoice, Priority.ALWAYS)
+        pane = new VBox(10, header, guide, new Label('Model'), modelChoice, versionLabel, versionChoice, targetRow, interactionToolbar, split,
+            new HBox(8, sendButton, cancelButton), new FlowPane(8, 6, draftButton, autosave, PanelLayout.kept(preparedButton), PanelLayout.kept(serverButton)), submitButton, reviewComment, reviewButtons, status)
         pane.padding = new Insets(14); VBox.setVgrow(split, Priority.ALWAYS)
         pane.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, { event ->
             if (event.code == KeyCode.ESCAPE) { hints.navigate(); controls() }
         } as javafx.event.EventHandler)
-        status.wrapText = true; modelChoice.maxWidth = Double.MAX_VALUE
+        PanelLayout.status(status); modelChoice.maxWidth = Double.MAX_VALUE
+        PanelLayout.widest(draftButton, ['Save QuPath draft', 'QuPath draft saved'])
         stage.scene = new Scene(new VBox(), 470, 760)
         stage.minWidth = 360; stage.minHeight = 480
         stage.setOnShown {
@@ -175,6 +217,14 @@ class AnnotationPanel {
         tab.closable = false; tab.setId('monailabel-tab'); tab.content = pane
         qupath.analysisTabPane.tabs.add(tab)
         qupath.analysisTabPane.selectionModel.select(tab)
+        shortcuts.install(); next.install(); aids.install()
+        // Input in any window of QuPath is work on the sample, while it is the image that is open.
+        def worked = { event ->
+            if (qupath.imageData == imageData && CorrectionTime.INPUT.contains(event.eventType)) time.input()
+        } as javafx.event.EventHandler
+        def watch = { window -> window.addEventFilter(javafx.scene.input.InputEvent.ANY, worked) }
+        javafx.stage.Window.windows.each(watch)
+        javafx.stage.Window.windows.addListener({ change -> while (change.next()) change.addedSubList.each(watch) } as javafx.collections.ListChangeListener)
         background({ connect() }, { data -> opened(data) })
     }
     void show() {
@@ -192,6 +242,8 @@ class AnnotationPanel {
         popButton.text = 'Pop out'; qupath.analysisTabPane.selectionModel.select(tab)
     }
     void log(String text) { status.text = text; history.appendText('Assistant: ' + text + '\n') }
+    /** A submission or a review decision is on the server. "… and next" goes on from here. */
+    void saved(String text) { log(text); aids.outdated(); next.saved() }
     void background(Closure work, Closure done) {
         busy = true; controls()
         executor.submit {
@@ -199,20 +251,55 @@ class AnnotationPanel {
                 def value = work()
                 Platform.runLater {
                     busy = false
-                    try { done(value) } catch (Exception error) { log(error.message ?: error.toString()) }
-                    finally { controls() }
+                    boolean applied = false
+                    try { done(value); applied = true } catch (Exception error) { log(error.message ?: error.toString()) }
+                    finally { controls(); next.settled(applied) }
                 }
             } catch (Exception error) {
-                Platform.runLater { busy = false; jobId = null; controls(); log(error.message ?: error.toString()) }
+                Platform.runLater { busy = false; jobId = null; controls(); log(error.message ?: error.toString()); next.settled(false) }
             }
         }
+    }
+    ListCell<Map> versionCell() {
+        new ListCell<Map>() {
+            @Override
+            protected void updateItem(Map item, boolean empty) {
+                super.updateItem(item, empty)
+                text = empty || item == null ? null : ModelMenu.versionDay(ModelMenu.versions(models, item), item)
+            }
+        }
+    }
+    /** Select a model by its id: the entry of its training setup then stands for this version. */
+    boolean chooseModel(String id) {
+        def model = models.find { it.id == id }
+        if (!model) return false
+        def versions = ModelMenu.versions(models, model)
+        int index = modelChoice.items.findIndexOf { entry -> !entry.heading && versions.any { it.id == entry.id } }
+        if (index < 0) return false
+        chosenVersions[ModelMenu.key(model)] = id
+        if (modelChoice.items[index].id != id) modelChoice.items.set(index, model)
+        modelChoice.selectionModel.select(index)
+        showVersions()
+        return true
+    }
+    /** List the versions of the chosen model, newest first, when it has several. */
+    void showVersions() {
+        def model = modelChoice.value
+        List<Map> versions = model && !model.heading ? ModelMenu.versions(models, model) : []
+        if (versions.size() < 2) versions = []
+        listingVersions = true
+        versionChoice.items.setAll(versions.reverse())
+        if (versions) versionChoice.selectionModel.select(model) else versionChoice.selectionModel.clearSelection()
+        listingVersions = false
+        versionChoice.visible = !versions.empty; versionLabel.visible = versionChoice.visible
     }
     void configureModel() {
         hints.navigate(); inputTools.children.clear()
         def model = modelChoice.value
         def kinds = model?.interaction?.inputs ?: [:]
-        updateScope = model?.interaction ? 'full' : 'selected_region'
-        updateButton.text = model?.interaction ? '▶ Update image' : '▶ Update region'
+        // A whole slide is never sent to a model, so its button updates the selected region.
+        updateScope = model?.interaction && !asset?.slide ? 'full' : 'selected_region'
+        updateButton.text = updateScope == 'full' ? '▶ Update image' : '▶ Update region'
         [['positive', 'positive_point', '+ Point', 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M8 12h8 M12 8v8'], ['negative', 'negative_point', '− Point', 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M8 12h8'], ['box', 'box', 'Box', 'M5 3H3v2 M8 3h8 M19 3h2v2 M21 8v8 M21 19v2h-2 M16 21H8 M5 21H3v-2 M3 16V8']].each { mode, kind, title, path ->
             if (!kinds.containsKey(kind)) return
             def icon = new javafx.scene.shape.SVGPath(); icon.content = path
@@ -231,27 +318,49 @@ class AnnotationPanel {
     }
     void controls() {
         modelChoice.disable = busy
+        versionChoice.disable = busy
         targetChoice.disable = busy || !(canAnnotate || canReview)
+        String targetColor = ModelMenu.color(targetChoice.editor.text, project?.labels, modelChoice.value)
+        ModelMenu.fill(targetSwatch, targetColor); targetSwatch.visible = targetColor != null
         updateButton.disable = busy || !imageData || !targetChoice.editor.text.trim() || !(canAnnotate || canReview)
         inputTools.children.each { button -> button.disable = updateButton.disable; button.selected = hints.mode == button.userData }
         sendButton.disable = busy || !imageData
-        submitButton.disable = busy || !canAnnotate || !imageData
+        submitButton.disable = busy || !canAnnotate || !imageData || stale
         submitButton.visible = canAnnotate && !reviewMode; submitButton.managed = submitButton.visible
-        preparedButton.visible = canAnnotate && !reviewMode && preparedDraft != null && preparedDraft.base_revision == asset.revision && proposalId != preparedDraft.proposal_id
-        preparedButton.managed = preparedButton.visible
-        preparedButton.disable = busy || !imageData
+        // The two buttons that load keep their place: each is disabled, not removed, while it has nothing to load.
+        boolean prepared = preparedDraft != null && preparedDraft.base_revision == asset.revision && proposalId != preparedDraft.proposal_id
+        preparedButton.visible = canAnnotate && !reviewMode; preparedButton.managed = preparedButton.visible
+        preparedButton.disable = busy || !imageData || !prepared
+        preparedButton.tooltip.text = prepared ? PanelLayout.PREPARED : PanelLayout.NOT_PREPARED
         draftButton.disable = busy || !imageData
+        serverButton.disable = busy || !imageData || !(stale || asset?.slide)
+        serverButton.tooltip.text = asset?.slide ? PanelLayout.REGIONS : stale ? PanelLayout.SERVER : PanelLayout.NOT_STALE
         autosave.disable = busy || !imageData || !(canAnnotate || canReview)
         cancelButton.disable = !jobId
-        reviewButtons.visible = canReview; reviewButtons.managed = canReview
-        reviewComment.visible = canReview; reviewComment.managed = canReview
-        [goodButton, badButton, correctedButton].each { it.disable = busy || !canReview || !asset?.annotation_id }
+        // An annotation session shows nothing of review, whatever the roles of the account.
+        boolean reviewing = ReviewDecisions.offered(reviewMode, canReview)
+        reviewButtons.visible = reviewing; reviewButtons.managed = reviewing
+        reviewComment.visible = reviewing; reviewComment.managed = reviewing
+        [goodButton, badButton, correctedButton].each { it.disable = busy || !reviewing || !(asset?.annotation_id || (asset?.slide && slideRegions.revisions)) || stale }
+        next.controls(); aids.controls()
+        // JavaFX passes the keyboard of a control that is disabled to the next one: after a button is clicked, often
+        // a text field nobody chose. The image takes it instead, or in a window without the image that window's own pane.
+        def keyboard = { Scene scene, home -> if (scene?.focusOwner?.disabled) home?.requestFocus() }
+        keyboard(pane.scene, floating ? pane : qupath.viewer?.view)
+        keyboard(aids.window?.scene, aids.window?.scene?.root)
     }
     Map connect() {
         backend = new Backend()
+        // Every mask of an ordinary image that is saved goes with the cell types of the objects on screen.
+        backend.cellTypes = { byte[] mask -> CellTypes.shown(this, mask) }
+        // And with the time and the edits it took.
+        backend.effort = time
+        SlideServerBuilder.backend = backend
         reviewMode = backend.settings.mode == 'review'
-        def pid = backend.settings.project_id
-        def aid = backend.settings.asset_id
+        read((String)backend.settings.project_id, (String)backend.settings.asset_id)
+    }
+    /** What the server holds for one sample of a project. Nothing in the panel changes here. */
+    Map read(String pid, String aid) {
         def project = backend.request('/api/projects/' + pid)
         def asset = backend.request('/api/assets/' + aid)
         if (asset.project_id != pid || asset.kind != 'image2d') throw new IllegalArgumentException('Select a 2D pathology image for QuPath.')
@@ -260,16 +369,30 @@ class AnnotationPanel {
         def prepared = !reviewMode && permissions.roles.any { it in ['manager', 'annotator'] } ?
             backend.request('/api/assets/' + aid + '/mask-draft?mode=annotation')?.draft : null
         def units = backend.request('/api/projects/' + pid + '/review-units')
+        // Read, and told when the sample opens, in a review session only: a sample opened to annotate shows nothing of review.
+        def decision = ReviewDecisions.offered(reviewMode, permissions.roles.any { it in ['manager', 'reviewer'] }) ?
+            ReviewDecisions.latest((List)backend.request('/api/projects/' + pid + '/decisions'), asset.annotation_id) : null
         def root = Path.of(System.getenv('MONAILABEL_QUPATH_DATA'), pid, aid)
         Files.createDirectories(root)
         def suffix = asset.name.lastIndexOf('.') >= 0 ? asset.name.substring(asset.name.lastIndexOf('.')) : '.png'
-        def image = root.resolve('source' + suffix)
-        if (!Files.exists(image)) Files.write(image, (byte[])backend.request('/api/assets/' + aid + '/image', null, true))
+        // A whole slide is shown from tiles the service sends; its file is not downloaded.
+        def image = asset.slide ? null : root.resolve('source' + suffix)
+        if (image && !Files.exists(image)) Files.write(image, (byte[])backend.request('/api/assets/' + aid + '/image', null, true))
         return [project: project, asset: asset, models: models, permissions: permissions,
-            root: root, image: image, prepared: prepared, units: units.findAll { it.asset_id == aid }]
+            root: root, image: image, prepared: prepared, units: units.findAll { it.asset_id == aid }, decision: decision]
     }
     void opened(Map data) {
-        project = data.project; asset = data.asset; models = data.models
+        // QuPath may keep the image that is open. Then nothing of the panel has changed either.
+        def shown = SampleProject.open(qupath, data)
+        entry = shown.entry; draftGuard = shown.guard; imageData = qupath.imageData
+        boolean restoring = shown.restoring
+        project = data.project; asset = data.asset; models = data.models; root = data.root
+        decision = (Map)data.decision; decisionRead = true
+        // What belonged to a sample that was open before is forgotten.
+        stale = false; proposalId = null; undo.clear(); redo.clear(); draftTimer.stop()
+        draftButton.text = 'Save QuPath draft'; serverButton.text = 'Load server revision'; slideRegions.forget(); aids.sample()
+        // A draft goes on from the time and the edits it was saved with, and from its labels.
+        time.begin(restoring ? imageData.getProperty(CorrectionTime.KEPT) : null); looked(false)
         def guidance = [project.instructions]
         project.labels.each { label ->
             def note = project.structure_guide?.get(label.id.toString())
@@ -281,16 +404,13 @@ class AnnotationPanel {
         savedRegions = data.units.findAll { it.scope.kind == 'region' }.collect { it.scope.region }
         canAnnotate = data.permissions.roles.any { it in ['manager', 'annotator'] }
         canReview = data.permissions.roles.any { it in ['manager', 'reviewer'] }
-        List choices = []
-        models.groupBy { it.catalog_group ?: 'Other models' }.each { group, members ->
-            choices.add([name: group, heading: true, divider: !choices.empty])
-            choices.addAll(members)
-        }
+        chosenVersions.keySet().retainAll(models.collect { ModelMenu.key(it) })
+        List choices = ModelMenu.entries(models, chosenVersions)
         modelChoice.cellFactory = { ignored -> new ListCell<Map>() {
             @Override
             protected void updateItem(Map item, boolean empty) {
                 super.updateItem(item, empty)
-                text = empty || item == null ? null : item.name
+                text = empty || item == null ? null : item.heading ? item.name : ModelMenu.name(models, item)
                 disable = !empty && item?.heading == true
                 style = item?.heading ? ('-fx-font-weight: bold;' + (item.divider ? '-fx-border-color: #b8c5d0; -fx-border-width: 1 0 0 0;' : '')) : ''
             }
@@ -299,32 +419,15 @@ class AnnotationPanel {
             @Override
             protected void updateItem(Map item, boolean empty) {
                 super.updateItem(item, empty)
-                text = empty || item == null ? null : item.name
+                text = empty || item == null ? null : item.heading ? item.name : ModelMenu.name(models, item)
             }
         }
         modelChoice.items.setAll(choices)
-        def selected = choices.find { it.id && it.id == project.annotation_model_id } ?: choices.find { it.id }
-        modelChoice.selectionModel.select(selected)
-        def projectFile = data.root.resolve('project.qpproj').toFile()
-        def nativeProject
-        boolean restoring = projectFile.exists()
-        if (restoring) nativeProject = ProjectIO.loadProject(projectFile, BufferedImage)
-        else {
-            nativeProject = Projects.createProject(data.root.toFile(), BufferedImage)
-            def server = ImageServerProvider.buildServer(data.image.toString(), BufferedImage)
-            entry = nativeProject.addImage(server.builder); entry.setImageName(asset.name)
-            entry.saveImageData(new ImageData(server, ImageData.ImageType.BRIGHTFIELD_H_E))
-            server.close(); nativeProject.syncChanges()
-        }
-        nativeProject.setPathClasses(project.labels.findAll { it.id != 0 }.collect { PathClass.fromString(it.name) })
-        entry = nativeProject.imageList[0]
-        draftGuard = new DraftGuard(entry.entryPath)
-        qupath.setProject(nativeProject)
-        qupath.openImageEntry(entry)
-        imageData = qupath.imageData
+        if (!chooseModel((String)project.annotation_model_id)) modelChoice.selectionModel.select(choices.find { it.id })
+        showVersions()
         hints.install()
         imageData.hierarchy.addListener({ event ->
-            if (!event.isChanging()) Platform.runLater { scheduleDraft() }
+            if (!event.isChanging()) Platform.runLater { looked(true); scheduleDraft() }
         } as PathObjectHierarchyListener)
         if (project.labels.findAll { it.id }.size() == 1) targetChoice.editor.text = project.labels.find { it.id }.name
         configureModel()
@@ -336,22 +439,68 @@ class AnnotationPanel {
         imageData.setImageType(ImageData.ImageType.BRIGHTFIELD_H_E)
         controls()
         log('Connected to ' + project.name + ' · ' + asset.name + '. ' +
-            (reviewMode ? 'Review the annotation, make corrections and submit Good or Needs changes.' : 'Ask me to annotate a region or the full image. You can name a model in your message.') + ' Ctrl+Enter sends.')
-        if (restoring && imageData.getProperty('MONAILabel.BaseRevision') != null) {
-            int savedRevision = (int)imageData.getProperty('MONAILabel.BaseRevision')
-            if (savedRevision != asset.revision) {
-                asset = new HashMap(asset); asset.revision = savedRevision
-                log('This draft is based on an older backend revision. Submission will require resolving that conflict.')
-            }
-            proposalId = (String)imageData.getProperty('MONAILabel.ProposalID')
-        }
-        if (restoring) log('Restored the saved QuPath draft; backend revision is ' + asset.revision + '.')
-        else if (asset.annotation_id) {
-            background({ backend.request('/api/annotations/' + asset.annotation_id + '/mask.bin', null, true) },
-                { mask -> applyMask((byte[])mask); saveDraft(); log('Loaded submitted annotation revision ' + asset.revision + '.') })
+            (asset.slide ? 'This whole slide is shown by region from the server. ' + (reviewMode ?
+                'Select the outline of a submitted region, then choose Good or Needs changes; a slide is reviewed one region at a time.' :
+                'Draw and select a box or area, then ask me to annotate it; a slide is annotated, submitted and reviewed one region at a time.') :
+                reviewMode ? 'Review the annotation, make corrections and submit Good or Needs changes.' : 'Ask me to annotate a region or the full image. You can name a model in your message.') + ' Ctrl+Enter sends.')
+        if (ReviewDecisions.offered(reviewMode, canReview) && decision) log('Latest review decision: ' + ReviewDecisions.describe(decision) + '.')
+        def saved = restoring ? imageData.getProperty('MONAILabel.BaseRevision') : null
+        if (saved != null) proposalId = (String)imageData.getProperty('MONAILabel.ProposalID')
+        // Regions and whole-image results waiting for submission are work even without objects.
+        boolean content = wholeImageDraft || !submissionRegions.isEmpty() ||
+            imageData.hierarchy.annotationObjects.any { !SelectionRegion.guide(it) }
+        // A slide's revision only counts submitted regions; a draft here is not based on it.
+        String basis = asset.slide ? 'current' : DraftGuard.basis(saved, asset, content)
+        if (basis == 'stale') {
+            stale = true; controls()
+            log((saved != null ? 'This QuPath draft is based on revision ' + saved + '. ' : '') + staleMessage())
+        } else if (basis == 'current') {
+            if (restoring) log('Restored the saved QuPath draft; backend revision is ' + asset.revision + '.')
+        } else if (asset.annotation_id) {
+            // Nothing is reviewed or submitted until the submitted annotation is shown.
+            stale = true; loadServer()
         } else if (preparedDraft?.prepared && imageData.hierarchy.annotationObjects.isEmpty()) {
             loadPrepared()
         }
+        prompt.promptText = 'Annotate the selected region for nuclei\n' + (asset.slide ? SlideRegions.PROMPT : 'Or: annotate the full image for nuclei')
+        if (asset.slide) slideRegions.opened((List)data.units)
+    }
+    String staleMessage() {
+        'Server revision ' + asset.revision + ' is not shown here, so submitting and review decisions are paused. Choose Load server revision to continue. Objects drawn here are first kept in a file.'
+    }
+    /** Show the server's revision. The objects it replaces are kept in a file. */
+    void loadServer() {
+        if (asset?.slide) { slideRegions.load(); return }
+        if (busy || !stale) return
+        String identifier = asset.id
+        background({
+            def latest = backend.request('/api/assets/' + identifier)
+            [asset: latest,
+                mask: latest.annotation_id ? backend.request('/api/annotations/' + latest.annotation_id + '/mask.bin', null, true) : null,
+                cells: latest.annotation_id ? CellTypes.read(backend, identifier, (String)latest.annotation_id) : [],
+                decision: ReviewDecisions.offered(reviewMode, canReview) ? ReviewDecisions.latest((List)backend.request('/api/projects/' + latest.project_id + '/decisions'), latest.annotation_id) : null]
+        }, { result ->
+            checkImage()
+            def objects = new ArrayList(imageData.hierarchy.annotationObjects)
+            def drawn = objects.findAll { !SelectionRegion.guide(it) }
+            def kept = null
+            if (drawn) {
+                kept = Files.createTempFile(root, 'replaced-objects-', '.geojson')
+                PathIO.exportObjectsAsGeoJSON(kept.toFile(), drawn)
+            }
+            if (result.mask != null) applyMask((byte[])result.mask, (List)result.cells)
+            else { remember(); replaceObjects(objects.findAll { SelectionRegion.guide(it) }) }
+            // Nothing was done to the server's revision yet: the time and the edits of its correction start here.
+            time.begin(); looked(false)
+            asset = result.asset; decision = (Map)result.decision; decisionRead = true
+            proposalId = null; wholeImageDraft = false; submissionRegions.clear()
+            stale = false
+            log('Loaded server revision ' + asset.revision + '.' + (result.cells ? ' It has ' + CellTypes.summary((List)result.cells) + '.' : '') +
+                (kept ? ' The objects it replaced are kept in ' + kept + ', which QuPath can import.' : '') +
+                (ReviewDecisions.offered(reviewMode, canReview) && decision ? ' Latest review decision: ' + ReviewDecisions.describe(decision) + '.' : ''))
+            try { saveDraft() }
+            catch (Exception error) { log('The local draft could not be updated. ' + error.message) }
+        })
     }
     void loadPrepared() {
         def version = preparedDraft
@@ -363,39 +512,85 @@ class AnnotationPanel {
             if (asset.revision != version.base_revision || !imageData.hierarchy.annotationObjects.isEmpty() || proposalId || wholeImageDraft || !submissionRegions.isEmpty())
                 throw new IllegalStateException('Prepared masks require an empty image. Your QuPath draft is unchanged.')
             applyMask((byte[])bytes)
+            // A generated mask is what the person corrects: loading it is not an edit of theirs.
+            looked(false)
             wholeImageDraft = true
             proposalId = version.proposal_id
             saveDraft()
-            log('Loaded editable objects from the prepared mask. Check each structure before submitting.')
+            log('Loaded editable objects from the prepared mask. Check each label before submitting.')
         })
     }
     void checkImage() {
         if (qupath.imageData != imageData) throw new IllegalStateException('Return to the connected sample before using this assistant.')
     }
+    Map snapshot() {
+        [objects: new ArrayList(imageData.hierarchy.annotationObjects), proposal: proposalId,
+            // What Submit would send belongs to the objects it was made with.
+            regions: new ArrayList(submissionRegions), proposals: new HashMap(slideRegions.proposals)]
+    }
     void remember() {
-        undo.add(new ArrayList(imageData.hierarchy.annotationObjects)); if (undo.size() > 20) undo.remove(0)
+        undo.add(snapshot()); if (undo.size() > 20) undo.remove(0)
         redo.clear()
     }
     void replaceObjects(Collection objects) {
         imageData.hierarchy.removeObjects(new ArrayList(imageData.hierarchy.annotationObjects), false)
         imageData.hierarchy.addObjects(objects)
     }
-    void applyMask(byte[] mask) {
+    void applyMask(byte[] mask, List cellTypes = []) {
         checkImage(); remember()
         def guides = imageData.hierarchy.annotationObjects.findAll { SelectionRegion.guide(it) }
-        replaceObjects(guides + MaskObjects.decode(mask, imageData.server.width, imageData.server.height, project.labels))
+        replaceObjects(guides + CellTypes.apply(MaskObjects.decode(mask, imageData.server.width, imageData.server.height, project.labels), cellTypes, project.labels))
     }
     void scheduleDraft() {
         draftButton.text = 'Save QuPath draft'
+        // QuPath also offers to save when the image or its window closes, without this assistant.
+        if (imageData) stampDraft()
         if (autosave.selected && draftGuard) draftTimer.playFromStart()
     }
-    void saveDraft() {
-        draftTimer.stop()
-        checkImage(); imageData.setProperty('MONAILabel.BaseRevision', asset.revision)
+    /** What a reopened draft needs besides its objects. */
+    void stampDraft() {
+        // A stale draft keeps the revision it was based on, so reopening it stays guarded.
+        if (!stale) imageData.setProperty('MONAILabel.BaseRevision', asset.revision)
         imageData.setProperty('MONAILabel.ProposalID', proposalId)
         imageData.setProperty('MONAILabel.SubmissionRegions', new ArrayList(submissionRegions))
         imageData.setProperty('MONAILabel.WholeImageDraft', wholeImageDraft)
+        imageData.setProperty(CorrectionTime.KEPT, time.kept())
+    }
+    /** See the labels on screen. With `count`, it is one edit when they are not the ones seen last. */
+    void looked(boolean count) { time.look(imageData.hierarchy.annotationObjects, count) }
+    void saveDraft() {
+        draftTimer.stop()
+        checkImage()
+        stampDraft()
         draftGuard.save { entry.saveImageData(imageData); qupath.project.syncChanges() }
+    }
+    /** Save the draft as the person's own Save does. Says whether it was saved, and what to tell them. */
+    Map keepDraft() {
+        draftGuard.request({
+            // Replacing a copy saved elsewhere is always the user's own decision.
+            def dialog = new Alert(Alert.AlertType.CONFIRMATION, 'This QuPath project was saved outside this assistant, by QuPath itself or another window. Replace that saved copy with the objects shown here?', ButtonType.OK, ButtonType.CANCEL)
+            dialog.initOwner(qupath.stage); dialog.headerText = 'Replace the saved QuPath draft?'
+            def answer = dialog.showAndWait()
+            answer.isPresent() && answer.get() == ButtonType.OK
+        }) { saveDraft() }
+    }
+    /**
+     * Save the draft because the person asked, with the panel's button or QuPath's own Save.
+     * False leaves QuPath to save an image that is not the connected sample.
+     */
+    boolean saveByUser(boolean fromQuPath) {
+        if (!draftGuard || !imageData || (fromQuPath && qupath.imageData != imageData)) return false
+        def outcome = keepDraft()
+        log(outcome.message)
+        if (fromQuPath && !outcome.saved) {
+            // They are looking at the image, not at this panel.
+            show()
+            if (!outcome.declined) {
+                def notice = new Alert(Alert.AlertType.WARNING, outcome.message, ButtonType.OK)
+                notice.initOwner(qupath.stage); notice.headerText = 'QuPath draft not saved'; notice.showAndWait()
+            }
+        }
+        true
     }
     void saveAfterSubmission() {
         if (preparedDraft && imageData.getProperty('MONAILabel.ProposalID') == preparedDraft.proposal_id) {
@@ -416,6 +611,12 @@ class AnnotationPanel {
         if (busy) return
         try {
             checkImage()
+            // A selection larger than one region of a slide is annotated in tiles, as several regions.
+            Map large = areas.selected()
+            if (large != null) {
+                if (prepared?.viewer_scope == 'selected_region') areas.begin(large) else log(AreaAnnotation.TYPED)
+                return
+            }
             String message = prepared?.viewer_scope ? "Update " + targetChoice.editor.text.trim() : continuedMessage ?: prompt.text.trim(); if (!message) return
             history.appendText('You: ' + message + '\n'); prompt.clear()
             Map classificationPlan = prepared?.plan
@@ -429,7 +630,8 @@ class AnnotationPanel {
             try { currentMask = MaskObjects.encode(SelectionRegion.labels(imageData), imageData.server.width, imageData.server.height, project.labels) }
             catch (IllegalArgumentException error) { maskError = error.message }
             def context = [asset_id: asset.id, base_revision: asset.revision,
-                viewer_actions: ['set_interaction_mode', 'edit_spatial_prompts', 'clear_segments', 'classify_objects', 'undo', 'redo', 'save_draft'] + (canAnnotate && !reviewMode ? ['submit'] : []) + (canReview ? ['review_annotation'] : [])]
+                viewer_actions: ['set_interaction_mode', 'edit_spatial_prompts', 'clear_segments', 'classify_objects', 'undo', 'redo', 'save_draft'] + (canAnnotate && !reviewMode ? ['submit'] : []) + (ReviewDecisions.offered(reviewMode, canReview) ? ['review_annotation'] : [])]
+            if (asset.slide) slideRegions.base(context, region)
             if (prepared?.plan) context.classification = [base_revision: asset.revision, categories: classificationCategories, objects: classificationPlan.requests]
             if (region) context.image_region = region.scope
             context.image_tiling = [tile_size: 256, overlap: 32]
@@ -444,12 +646,15 @@ class AnnotationPanel {
                 if (reply.conversation_id) conversationId = reply.conversation_id
                 Platform.runLater {
                     if (reply.data?.model_id) {
-                        def model = modelChoice.items.find { it.id == reply.data.model_id }
-                        if (model) modelChoice.selectionModel.select(model)
+                        chooseModel((String)reply.data.model_id)
                     }
                     if (reply.data?.project && reply.data.project.id == project.id) {
                         project = reply.data.project
-                        qupath.project.setPathClasses(project.labels.findAll { (it.id as int) != 0 }.collect { PathClass.fromString(it.name) })
+                        // QuPath's class list saves itself in its project. Setting it lists a new label and shows a
+                        // changed color at once, and keeps the classes the user added to it.
+                        qupath.availablePathClasses.setAll((qupath.availablePathClasses + MaskObjects.classes(project.labels)).unique())
+                        // Objects already drawn take a changed color only when the viewer paints again.
+                        qupath.viewerManager.repaintAllViewers()
                     }
                     log(reply.message)
                 }
@@ -473,10 +678,13 @@ class AnnotationPanel {
                 return [proposal: proposal, mask: mask]
             }, { result ->
                 checkImage()
+                if (asset.slide) slideRegions.adopt(result.reply?.data)
                 if (result.reply?.data?.client_action in ['set_interaction_mode', 'edit_spatial_prompts']) {
                     hints.apply(result.reply.data); return
                 }
                 if (result.reply?.data?.client_action == 'review_annotation') {
+                    // This session did not offer the action. Nothing of review is recorded here.
+                    if (!reviewMode) { log(ReviewDecisions.NOT_REVIEWING); return }
                     def action = result.reply.data
                     if (action.asset_id != asset.id || action.base_revision != asset.revision ||
                         MaskObjects.signature(imageData.hierarchy.annotationObjects) != signature)
@@ -511,11 +719,11 @@ class AnnotationPanel {
                             throw new IllegalStateException('Viewer action belongs to another sample or revision.')
                         switch (data.operation) {
                             case 'undo': case 'redo':
-                                def source = data.operation == 'undo' ? undo : redo
-                                def destination = data.operation == 'undo' ? redo : undo
-                                if (!source) { log('No assistant change to ' + data.operation + '.'); return }
-                                destination.add(new ArrayList(imageData.hierarchy.annotationObjects))
-                                replaceObjects(source.remove(source.size() - 1)); log('Restored the previous annotation objects.'); break
+                                def previous = data.operation == 'undo' ? SegmentationEdits.step(undo, redo, snapshot()) : SegmentationEdits.step(redo, undo, snapshot())
+                                if (previous == null) { log('No assistant change to ' + data.operation + '.'); return }
+                                replaceObjects(previous.objects); proposalId = previous.proposal
+                                submissionRegions = new ArrayList((List)previous.regions); slideRegions.proposals = new HashMap((Map)previous.proposals)
+                                log('Restored the previous annotation objects.'); break
                             case 'save_draft': saveDraft(); log('Saved QuPath draft.'); break
                             case 'submit': submit(); break
                             default: throw new IllegalArgumentException('Unsupported viewer action.')
@@ -530,7 +738,7 @@ class AnnotationPanel {
                     remember(); replaceObjects(objects)
                     def counts = result.classification.results.countBy { it.category ?: 'Unclassified' }
                     log('Candidate classifications: ' + counts.collect { name, count -> name + ': ' + count }.join(', ') +
-                        '. Inspect and edit native object classes. Say "undo" to restore, or save your QuPath draft. Classification review/training is not yet supported by the backend.')
+                        '. Inspect and edit native object classes. Say "undo" to restore, or save your QuPath draft. Submitting saves these cell types with the annotation.')
                     return
                 }
                 if (result.reply?.data?.client_action == 'clear_segments') {
@@ -552,6 +760,7 @@ class AnnotationPanel {
                     if (backend.json.toJson(hints.objects) != inputSignature) throw new IllegalStateException('Input hints changed. Run Update again; your draft is preserved.')
                     if (MaskObjects.signature(imageData.hierarchy.annotationObjects) != signature)
                         throw new IllegalStateException('Your objects changed during inference. The proposal was not applied.')
+                    if (asset.slide) { slideRegions.apply((Map)result.proposal, (byte[])result.mask, region); return }
                     if (result.proposal.asset_id != asset.id || result.proposal.base_revision != asset.revision)
                         throw new IllegalStateException('Proposal belongs to another sample or revision.')
                     def selected = result.proposal.label_ids.collect { it as int }
@@ -567,7 +776,7 @@ class AnnotationPanel {
                         imageData.hierarchy.selectionModel.setSelectedObject(region.object)
                         if (!submissionRegions.any { backend.json.toJsonTree(it).equals(backend.json.toJsonTree(region.scope)) })
                             submissionRegions.add(new HashMap(region.scope))
-                        log('Applied nuclei/structure labels inside the selected region. The selection guide and outside annotations are preserved.')
+                        log('Applied the labels inside the selected region. The selection guide and outside annotations are preserved.')
                     } else {
                         applyMask(merged)
                         wholeImageDraft = true; submissionRegions.clear()
@@ -578,25 +787,64 @@ class AnnotationPanel {
             })
         } catch (Exception error) { log(error.message ?: error.toString()) }
     }
-    void reviewDecision(String verdict, String suppliedComment = null) {
-        if (busy || !canReview || !asset?.annotation_id) return
+    void reviewDecision(String verdict, String suppliedComment = null, boolean corrected = false) {
+        if (!ReviewDecisions.offered(reviewMode, canReview)) return
+        // A region has its own revision and decisions: on a slide, and where one was opened for review.
+        if (asset?.slide || slideRegions.chosen()) {
+            if (busy) return
+            try {
+                checkImage()
+                if (stale) throw new IllegalStateException(staleMessage())
+                // Good is about the submitted labels. Corrections make the next revision of a slide's region.
+                if (corrected && asset?.slide) corrections.accept(suppliedComment)
+                else slideRegions.decide(verdict, suppliedComment)
+            } catch (Exception error) { log(error.message ?: error.toString()) }
+            return
+        }
+        if (busy || !asset?.annotation_id) return
         try {
             checkImage()
+            if (stale) throw new IllegalStateException(staleMessage())
+            String decisions = '/api/projects/' + project.id + '/decisions'
+            String annotationId = asset.annotation_id
+            if (!decisionRead) {
+                // It could not be read after the last review.
+                background({ ReviewDecisions.latest((List)backend.request(decisions), annotationId) }, { latest ->
+                    decision = (Map)latest; decisionRead = true
+                    log('The latest review decision was read again: ' + ReviewDecisions.describe(decision) + '. Check it, then decide again.')
+                })
+                return
+            }
             String comment = suppliedComment == null ? reviewComment.text : suppliedComment
+            Map seen = decision
+            // A colleague's newer decision is shown here. It is never answered automatically.
+            def guarded = { Closure request ->
+                try { return ReviewDecisions.send(seen, request, { ReviewDecisions.latest((List)backend.request(decisions), annotationId) }) }
+                catch (DecisionChanged changed) { decision = changed.decision; throw changed }
+            }
             if (verdict == 'accepted') {
                 byte[] mask = MaskObjects.encode(SelectionRegion.labels(imageData), imageData.server.width, imageData.server.height, project.labels)
-                def metadata = [base_revision: asset.revision, covered_labels: project.labels.collect { it.id }, comment: comment]
-                String header = backend.json.toJson(metadata)
+                def metadata = [base_revision: asset.revision, covered_labels: project.labels.collect { it.id }, comment: comment, decision_id: seen?.id]
+                String header = ReviewDecisions.json.toJson(metadata)
                 // JSON header values must be ASCII even for non-English comments.
                 header = header.toCharArray().collect { ch -> ((int)ch) > 127 ? String.format('\\u%04x', (int)ch) : ch.toString() }.join('')
-                background({ backend.request('/api/assets/' + asset.id + '/review-complete', mask, false, ['X-MONAILABEL-REVIEW': header]) }, { annotation ->
+                background({
+                    def annotation = guarded { backend.request('/api/assets/' + asset.id + '/review-complete', mask, false, ['X-MONAILABEL-REVIEW': header]) }
+                    // Good is now the latest decision, on a new annotation if the mask changed.
+                    try { return [annotation: annotation, read: true, decision: ReviewDecisions.latest((List)backend.request(decisions), annotation.id)] }
+                    catch (Exception ignored) { return [annotation: annotation, read: false] }
+                }, { result ->
+                    def annotation = result.annotation
                     asset = asset + [revision: annotation.revision, annotation_id: annotation.id]
+                    decision = (Map)result.decision; decisionRead = result.read
                     proposalId = null; saveAfterSubmission(); reviewComment.clear(); controls()
-                    log('Review saved: Good · revision ' + annotation.revision + '. Open the next pending case in the web review queue.')
+                    saved('Review saved: Good · revision ' + annotation.revision + (annotation.cell_types ? ' with ' + CellTypes.summary((List)annotation.cell_types) : '') + '.')
                 })
             } else {
-                background({ backend.request('/api/annotations/' + asset.annotation_id + '/decision', [verdict: 'changes_requested', comment: comment]) }, { decision ->
-                    reviewComment.clear(); log('Review saved: Needs changes · revision ' + decision.revision + '. Open the next pending case in the web review queue.')
+                byte[] body = ReviewDecisions.json.toJson([verdict: 'changes_requested', comment: comment, decision_id: seen?.id]).getBytes('UTF-8')
+                background({ guarded { backend.request('/api/annotations/' + annotationId + '/decision', body, false, ['Content-Type': 'application/json']) } }, { recorded ->
+                    decision = (Map)recorded
+                    reviewComment.clear(); saved('Review saved: Needs changes · revision ' + recorded.revision + '.')
                 })
             }
         } catch (Exception error) { log(error.message ?: error.toString()) }
@@ -606,6 +854,8 @@ class AnnotationPanel {
         if (busy || !canAnnotate) return
         try {
             checkImage()
+            if (stale) throw new IllegalStateException(staleMessage())
+            if (asset.slide) { slideRegions.submit(); return }
             byte[] mask = MaskObjects.encode(SelectionRegion.labels(imageData),
                 imageData.server.width, imageData.server.height, project.labels)
             List regions = new ArrayList(submissionRegions)
@@ -619,21 +869,31 @@ class AnnotationPanel {
             if (!wholeImageDraft && regions) {
                 def metadata = [base_revision: asset.revision, regions: regions,
                     covered_labels: project.labels.collect { it.id }]
-                if (proposalId) metadata.proposal_id = proposalId
-                background({ backend.submitRegions(asset.id, metadata, mask) }, { annotation ->
+                String remembered = proposalId; Map sample = asset
+                background({
+                    // A proposal that came back with a draft may no longer stand. The regions are then submitted as ones that began as none.
+                    String named = backend.standingProposal(remembered, sample)
+                    backend.submitRegions((String)sample.id, named ? metadata + [proposal_id: named] : metadata, mask)
+                }, { annotation ->
                     asset = asset + [revision: annotation.revision, annotation_id: annotation.id]
                     savedRegions = (savedRegions + regions).unique { backend.json.toJson(it) }
-                    proposalId = null; submissionRegions.clear(); saveAfterSubmission()
-                    log('Submitted ' + regions.size() + ' region(s) for independent review. Unrelated regions are preserved.')
+                    decision = null; proposalId = null; submissionRegions.clear(); saveAfterSubmission()
+                    saved('Submitted ' + regions.size() + ' region(s) for independent review. Unrelated regions are preserved.')
                 })
                 return
             }
             def params = 'base_revision=' + asset.revision + project.labels.collect { '&covered_labels=' + it.id }.join('')
-            if (proposalId) params += '&proposal_id=' + proposalId
-            background({ backend.request('/api/assets/' + asset.id + '/review-mask?' + params, mask) }, { annotation ->
+            String remembered = proposalId; Map sample = asset
+            background({
+                // A proposal that came back with a draft may no longer stand. The mask is then submitted as one that began as none.
+                String named = backend.standingProposal(remembered, sample)
+                backend.request('/api/assets/' + sample.id + '/review-mask?' + params + (named ? '&proposal_id=' + named : ''), mask)
+            }, { annotation ->
                 asset = new HashMap(asset); asset.revision = annotation.revision; asset.annotation_id = annotation.id
-                proposalId = null; submissionRegions.clear(); wholeImageDraft = false
-                saveAfterSubmission(); log('Submitted revision ' + annotation.revision + ' for reviewer approval.')
+                // A new revision starts without a review decision.
+                decision = null; proposalId = null; submissionRegions.clear(); wholeImageDraft = false
+                saveAfterSubmission(); saved('Submitted revision ' + annotation.revision + ' for reviewer approval' +
+                    (annotation.cell_types ? ' with ' + CellTypes.summary((List)annotation.cell_types) : '') + '.')
             })
         } catch (Exception error) { log(error.message ?: error.toString()) }
     }

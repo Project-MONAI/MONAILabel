@@ -13,6 +13,7 @@ import threading
 from uuid import uuid4
 
 import pytest
+from volume_fixture import reference_mask, small_project
 
 from monailabel.core.chat import ChatMessage, ToolCall
 from monailabel.core.errors import NotFound
@@ -30,7 +31,7 @@ def delete_project(http, project):
 
 
 def submit(client, asset):
-    mask = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
+    mask = reference_mask(asset["id"])
     annotation = client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "mask": mask, "covered_labels": [0, 1, 2]},
@@ -165,7 +166,7 @@ def test_confirmation_scope_and_active_job_guards(http, client, seeded):
     setup, assets = seeded
     project = client.get(f"/api/projects/{setup['project_id']}")
     assert delete_project(http, dict(project, name="wrong")).status_code == 422
-    other = client.post("/api/demo")
+    other = small_project(client)
     foreign = client.get(f"/api/projects/{other['project_id']}/assets")[0]
     assert (
         http.request(
@@ -245,47 +246,6 @@ def imported_image(service, project_id, name, labels=()):
     return service.datasets.import_content(
         project_id, ImageMetadata(name=name), stream.getvalue(), source_labels=list(labels)
     )
-
-
-def test_imported_viewer_mask_and_last_synthetic_sample_cleanup(http, client):
-    project_id = client.post("/api/demo")["project_id"]
-    prefix = f"/api/projects/{project_id}"
-    fixtures = [a["id"] for a in client.get(prefix + "/assets")]
-    service = http.app.state.services
-    service.dataset_templates.ensure_labels(project_id, {1: "Spleen", 2: "Liver"})
-    asset = imported_image(service, project_id, "scan.png")
-    labels = {label["name"]: label["id"] for label in client.get(prefix)["labels"]}
-    spleen, liver = labels["Spleen"], labels["Liver"]
-    path = f"/api/assets/{asset.id}/review-mask"
-    response = http.post(
-        path,
-        params={"base_revision": 0, "covered_labels": [0, 1, 2, spleen, liver]},
-        content=bytes([spleen]) + bytes(15),
-    )
-    assert response.status_code == 201, response.text
-    assert response.json()["covered_labels"] == [0, spleen, liver]
-    report = client.get(f"/api/annotations/{response.json()['id']}/quality")
-    assert [row["name"] for row in report["structures"]] == ["Spleen", "Liver"]
-    assert report["structures"][1]["flags"] == ["Empty"]
-    response = http.request("DELETE", prefix + "/assets", json={"asset_ids": fixtures[:-1]})
-    assert response.status_code == 200
-    assert len(client.get(prefix)["labels"]) == 5
-    assert http.delete(f"/api/assets/{fixtures[-1]}").status_code == 200
-    assert [label["id"] for label in client.get(prefix)["labels"]] == [0, spleen, liver]
-
-
-def test_imported_viewer_mask_keeps_painted_and_declared_demo_labels(http, client):
-    project_id = client.post("/api/demo")["project_id"]
-    service = http.app.state.services
-    spleen = service.dataset_templates.ensure_labels(project_id, {1: "Spleen"})[1]
-    asset = imported_image(service, project_id, "scan.png", ["Structure B"])
-    response = http.post(
-        f"/api/assets/{asset.id}/review-mask",
-        params={"base_revision": 0, "covered_labels": [0, 1, 2, spleen]},
-        content=bytes([1, spleen]) + bytes(14),
-    )
-    assert response.status_code == 201, response.text
-    assert response.json()["covered_labels"] == [0, 1, 2, spleen]
 
 
 def test_delete_cleans_imported_structures_defaults_and_never_reuses_ids(

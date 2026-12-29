@@ -16,9 +16,10 @@ import numpy as np
 import pydicom
 import pytest
 from conftest import VideoStack
+from volume_fixture import learning_cycle, reference_mask, small_project
 
 from monailabel.client.client import Client
-from monailabel.client.demo import run_demo
+from monailabel.core.colors import default_color
 from monailabel.dicom.series import derived_ct_series
 from monailabel.server.dicom.imports import prepare_series
 
@@ -66,7 +67,7 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
             credentials = {"username": stack.username, "password": stack.password}
             client.post("/api/auth/setup", credentials)
             user = client.get("/api/auth/me")
-            project = client.post("/api/demo")["project_id"]
+            project = small_project(client)["project_id"]
             prefix = f"/api/projects/{project}"
             member = client.request(
                 "PUT", prefix + "/members", {"user_id": user["id"], "roles": ["manager"]}
@@ -83,7 +84,7 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                     {
                         "base_revision": 0,
                         "covered_labels": [0, 1, 2],
-                        "mask": client.get(path + "/fixture")["mask"],
+                        "mask": reference_mask(path),
                     },
                 )
             browser = playwright.chromium.launch()
@@ -98,6 +99,21 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                 page.locator('[data-action="quality-all"]').click()
                 expect(page.locator("[data-quality-status]")).to_contain_text("Finished checking 2")
                 expect(page.locator("[data-quality-results] details")).to_have_count(2)
+                # Each saved mask names its whole-image figures and its shape flags apart.
+                summary = page.locator("[data-quality-results] summary").first
+                expect(summary).to_contain_text("Whole image:")
+                expect(summary).to_contain_text("Slice by slice:")
+                page.locator("#close-dialog").click()
+                # Reviews → Check mask shows one mask, open, with both parts.
+                page.locator('nav [data-page="review"]').click()
+                page.locator('[data-action="quality-mask"]').first.click()
+                expect(page.locator("[data-quality-status]")).to_contain_text("Finished checking 1")
+                report = page.locator("[data-quality-results] details")
+                expect(report).to_have_count(1)
+                expect(report.locator("h3")).to_have_text(["Whole image", "Slice by slice"])
+                expect(report.locator(".mask-flags")).to_be_visible()
+                expect(report.locator(".mask-flags")).to_contain_text("shape flag")
+                page.screenshot(path=tmp_path / "check-mask.png")
                 page.locator("#close-dialog").click()
                 page.locator('nav [data-page="datasets"]').click()
                 for case in assets[:2]:
@@ -120,14 +136,16 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                 form.locator('[name="decision"]').select_option("accepted")
                 form.locator('[type="submit"]').click()
                 expect(page.get_by_text("Ready for me · 0")).to_be_visible()
-                page.locator('[data-action="work-rank"]').click()
+                # Cases are ranked on the Agents page, which then shows the ranking.
+                expect(page.locator('[data-action="work-rank"]')).to_have_count(0)
+                page.locator('nav [data-page="agents"]').click()
+                page.locator('.agent-card[data-agent="select"] [data-action="agent-rank"]').click()
                 form.locator('[type="submit"]').click()
                 ranking = page.locator(".case-ranking")
                 expect(ranking).to_be_visible(timeout=15000)
+                expect(page.locator("#page-title")).to_contain_text("Case selection")
                 expect(ranking).to_contain_text("Representative + diverse")
-                expect(page.get_by_text("Ready for me · 0")).to_have_count(0)
                 assignments = page.locator(".case-assignments")
-                expect(assignments.locator("summary")).to_have_text("Manage assignments")
                 rows = ranking.locator("tbody tr")
                 expect(rows.first).to_contain_text("Start here")
                 expect(rows.first.locator(".rank-number")).to_have_text("1")
@@ -153,7 +171,11 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                 expect(rows.first).to_contain_text(second)
                 expect(rows.first).to_contain_text("Up next")
                 expect(rows.first.locator(".rank-number")).to_have_text("2")
+                # The assignment is in My Work, which holds no ranking.
+                page.locator('nav [data-page="work"]').click()
                 expect(page.get_by_text("Ready for me · 1")).to_be_visible()
+                expect(ranking).to_have_count(0)
+                expect(assignments.locator("summary")).to_have_text("Manage assignments")
                 assigned = page.locator(".case-assignments tr").filter(has_text=first)
                 assignments.locator("summary").click()
                 expect(assigned).to_contain_text("Not submitted")
@@ -164,7 +186,7 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                     {
                         "base_revision": 0,
                         "covered_labels": [0, 1, 2],
-                        "mask": client.get(path + "/fixture")["mask"],
+                        "mask": reference_mask(path),
                     },
                 )
                 page.locator("#refresh").click()
@@ -172,8 +194,14 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                 expect(assigned).to_contain_text("Revision 1")
                 expect(assigned).to_contain_text("Annotator")
                 expect(page.get_by_text("Ready for me · 1")).to_have_count(0)
+                # The ranking stays with Case selection, which the Agents page lists.
+                page.locator('nav [data-page="agents"]').click()
+                page.locator('.agent-card[data-agent="select"] h4 button').click()
                 expect(rows.first).to_contain_text(second)
                 expect(rows).to_have_count(total - 1)
+                page.locator('nav [data-page="work"]').click()
+                # A page that is opened again starts with its sections closed.
+                assignments.locator("summary").click()
                 # The second case is submitted without an assignment.
                 other = next(s for s in assets if s["name"] == second)
                 other_path = f"/api/assets/{other['id']}"
@@ -182,7 +210,7 @@ def test_my_work_quality_ranking_and_readiness(tmp_path):
                     {
                         "base_revision": 0,
                         "covered_labels": [0, 1, 2],
-                        "mask": client.get(other_path + "/fixture")["mask"],
+                        "mask": reference_mask(other_path),
                     },
                 )
                 page.locator("#refresh").click()
@@ -294,13 +322,13 @@ def test_comparison_from_dashboard_shows_matching_error_maps(tmp_path):
             client = Client(http=http)
             credentials = {"username": stack.username, "password": stack.password}
             client.post("/api/auth/setup", credentials)
-            demo = run_demo(client, report=lambda _: None)
-            report = client.get("/api/evaluations/" + demo["evaluation_id"])
+            cycle = learning_cycle(client)
+            report = client.get("/api/evaluations/" + cycle["evaluation_id"])
             browser = playwright.chromium.launch()
             try:
                 page = browser.new_page()
                 assert page.request.post(stack.url + "/api/auth/login", data=credentials).ok
-                page.goto(stack.url + "/?project=" + demo["project_id"])
+                page.goto(stack.url + "/?project=" + cycle["project_id"])
                 page.get_by_text("Recent model comparisons").click()
                 page.locator('.work-summary [data-action="job-details"]').click()
                 comparisons = page.locator(".case-comparison")
@@ -405,6 +433,159 @@ def test_comparison_checks_held_out_data_before_starting(tmp_path, install_test_
                 assert len(evaluated["validation_assets"]) == 1
                 version = client.get(prefix + "/evaluation-set-versions")[0]
                 assert evaluated["evaluation_version_id"] == version["id"]
+            finally:
+                browser.close()
+    finally:
+        stack.stop_workspace()
+
+
+def test_a_manager_edits_labels_and_the_annotator_reads_what_the_reviewer_wrote(tmp_path):
+    """The overview lists the project's labels, a manager gives one its color there, and
+    My Work shows the reviewer's comment on a case that came back."""
+    from playwright.sync_api import expect, sync_playwright
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with httpx.Client(base_url=stack.url, timeout=30) as http, sync_playwright() as playwright:
+            client = Client(http=http)
+            credentials = {"username": stack.username, "password": stack.password}
+            client.post("/api/auth/setup", credentials)
+            user = client.get("/api/auth/me")
+            project = small_project(client)["project_id"]
+            prefix = f"/api/projects/{project}"
+            member = client.request(
+                "PUT", prefix + "/members", {"user_id": user["id"], "roles": ["manager"]}
+            )
+            before = client.get(prefix)["labels"]
+            first = before[1]
+            case = client.get(prefix + "/assets")[0]
+            path = f"/api/assets/{case['id']}"
+            revision = client.post(
+                path + "/review",
+                {
+                    "base_revision": 0,
+                    "covered_labels": [label["id"] for label in before],
+                    "mask": reference_mask(path),
+                },
+            )
+            client.request(
+                "PUT",
+                prefix + "/assignments",
+                {
+                    "task": "annotate",
+                    "membership_id": member["id"],
+                    "targets": [{"asset_id": case["id"], "previous_id": None}],
+                },
+            )
+            comment = (
+                "The upper pole is cut off on slices 20 to 24, and the hilum is included "
+                "on slice 31. <b>Redraw</b> both before you submit again."
+            )
+            client.post(
+                f"/api/annotations/{revision['id']}/decision",
+                {"verdict": "changes_requested", "comment": comment},
+            )
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 980})
+                errors = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                assert page.request.post(stack.url + "/api/auth/login", data=credentials).ok
+                page.goto(stack.url + f"/?project={project}")
+                form = page.locator("#action-form")
+                # Edit project is the project's name and instructions, and no label part.
+                page.locator("#edit-project").click()
+                expect(form.locator('[name="name"]')).to_be_visible()
+                expect(form.locator('input[type="color"], [name="guide"]')).to_have_count(0)
+                page.locator("#close-dialog").click()
+                # The overview lists each label behind its color, with the cases that
+                # have a mask of it.
+                card = page.locator(".labels-card")
+                rows = card.locator("tbody tr")
+                expect(rows).to_have_count(len(before) - 1)
+                expect(rows.first.locator("th")).to_have_text(first["name"])
+                expect(rows.first.locator("th svg.label-dot rect")).to_have_attribute(
+                    "fill", first["color"]
+                )
+                expect(rows.first).to_contain_text("0 of 1 case accepted")
+                expect(card).not_to_contain_text("Background")
+                rows.first.get_by_role("button", name="Edit " + first["name"]).click()
+                expect(page.locator("#dialog-title")).to_have_text(first["name"])
+                color = form.locator('[name="color"]')
+                expect(color).to_have_value(first["color"].lower())
+                color.fill("#0000ff")
+                # A label keeps its name: labels are named where masks are made.
+                expect(form.locator('input[type="text"]')).to_have_count(0)
+                page.screenshot(path=tmp_path / "edit-label.png")
+                form.locator('[type="submit"]').click()
+                expect(page.locator("#notice")).to_have_text(first["name"] + " saved.")
+                expect(rows.first.locator("th svg.label-dot rect")).to_have_attribute(
+                    "fill", "#0000ff"
+                )
+                labels = client.get(prefix)["labels"]
+                assert labels[1]["color"] == "#0000ff"
+                # Nothing else moved: the other labels keep their names, IDs and colors.
+                assert labels[2:] == before[2:]
+
+                rows.first.get_by_role("button", name="Edit " + first["name"]).click()
+                form.locator('[name="standard-color"]').check()
+                form.locator('[type="submit"]').click()
+                expect(page.locator("#notice")).to_have_text(first["name"] + " saved.")
+                # The label is back at its standard color, and the others are as they were.
+                labels = client.get(prefix)["labels"]
+                assert labels[1]["color"] == default_color(first["name"], first["id"])
+                assert labels[2:] == before[2:]
+
+                # The case came back from review: its annotator reads why in My Work.
+                page.locator('nav [data-page="work"]').click()
+                expect(page.get_by_text("Ready for me · 1")).to_be_visible()
+                note = page.locator(".reviewer-note")
+                expect(note).to_have_text("Reviewer: " + comment)
+                expect(note.locator("b")).to_have_count(0)
+                assert note.evaluate("node => node.scrollWidth <= node.clientWidth")
+                page.screenshot(path=tmp_path / "work-returned.png")
+
+                # A file the project already has is not reported as imported again.
+                from PIL import Image
+
+                picture = tmp_path / "photo.png"
+                Image.fromarray(np.arange(64 * 48, dtype=np.uint8).reshape(48, 64)).save(picture)
+                total = len(client.get(prefix + "/assets"))
+                replies = page.locator("#messages .assistant-message")
+                page.locator('nav [data-page="datasets"]').click()
+                for sentence in (
+                    "Imported 1 image.",
+                    "Nothing new was imported: 1 image was already in this project.",
+                ):
+                    page.locator('[data-action="dataset"]').first.click()
+                    form.locator('[name="images"]').set_input_files(picture)
+                    form.locator('[type="submit"]').click()
+                    expect(form).not_to_be_visible()
+                    expect(replies.last).to_have_text(sentence)
+                assert len(client.get(prefix + "/assets")) == total + 1
+
+                # Assign roles replaces a member's roles: it opens on the ones they have.
+                other = client.post(
+                    "/api/auth/users", {"username": "second", "password": "a-long-password-2"}
+                )
+                page.reload()
+                page.locator('nav [data-page="team"]').click()
+                page.locator('[data-action="member"]').first.click()
+                roles = {
+                    name: form.locator(f'[name="roles"][value="{name}"]')
+                    for name in ("manager", "annotator", "reviewer")
+                }
+                expect(form.locator('[name="user"]')).to_have_value(user["id"])
+                expect(roles["manager"]).to_be_checked()
+                expect(roles["annotator"]).not_to_be_checked()
+                form.locator('[name="user"]').select_option(other["id"])
+                for box in roles.values():
+                    expect(box).not_to_be_checked()
+                form.locator('[name="user"]').select_option(user["id"])
+                expect(roles["manager"]).to_be_checked()
+                page.locator("#close-dialog").click()
+                assert not errors
             finally:
                 browser.close()
     finally:

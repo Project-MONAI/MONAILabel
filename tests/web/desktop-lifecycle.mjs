@@ -15,6 +15,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import {
+  endPrompt,
+  sessionDetails,
+} from "../../packages/server/src/monailabel/server/static/desktop-sessions.js";
 
 const source = readFileSync(
   new URL(
@@ -127,4 +131,21 @@ test("foreign messages and lost access cannot close another viewer", async () =>
   await view.tick(2000);
   assert.equal(requests, 1);
   assert.equal(view.result.closed, 0);
+});
+
+test("desktop rows name their owner, and ending another account's desktop says what is lost", () => {
+  const own = { viewer: "slicer", mode: "annotation", owner: "ana" };
+  const other = { viewer: "qupath", mode: "review", owner: "ben", url: null };
+  assert.equal(sessionDetails(own), "3D Slicer · annotation · ana");
+  assert.equal(sessionDetails(other), "QuPath · review · ben");
+  assert.equal(
+    sessionDetails({ viewer: "slicer", mode: "annotation" }),
+    "3D Slicer · annotation",
+  );
+  assert.match(endPrompt(own, "ana"), /^End this desktop session\? Submit/);
+  assert.match(endPrompt({ viewer: "slicer" }, "ana"), /^End this desktop/);
+  assert.equal(
+    endPrompt(other, "ana"),
+    "End ben's desktop session? Their unsaved viewer edits are discarded.",
+  );
 });

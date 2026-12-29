@@ -11,11 +11,14 @@
 
 """Account discovery, conservative filtering, credential isolation and safe import."""
 
+import io
+
 import httpx
 import pytest
+from PIL import Image
 
 from monailabel.core.errors import DomainError
-from monailabel.core.models import ModelRecord, Project
+from monailabel.core.models import Asset, ModelRecord, Project
 from monailabel.providers.catalog import SERVICES, discover
 from monailabel.providers.catalog.compatibility import compatible
 from monailabel.providers.catalog.discovery import Catalog, CatalogModel
@@ -254,6 +257,92 @@ def test_newest_compatible_presets_use_account_catalogs_only(catalog_http, monke
     assert resolved["gemini-flash"] == gateway["gemini-flash"]
 
 
+DIRECT = {
+    "openai": ("OPENAI_API_KEY", "api.openai.com", "nvidia-astra", "GPT-6.3 Astra"),
+    "anthropic": ("ANTHROPIC_API_KEY", "api.anthropic.com", "claude-fable", "Claude Fable 5.2"),
+    "gemini": (
+        "GEMINI_API_KEY",
+        "generativelanguage.googleapis.com",
+        "gemini-flash",
+        "Gemini 3.8 Flash",
+    ),
+}
+
+
+@pytest.mark.parametrize("provider", [None, "openai", "anthropic", "gemini"])
+def test_a_project_starts_on_the_hosted_preset_of_whichever_key_the_server_has(
+    client, http, catalog_http, monkeypatch, provider
+):
+    """The NVIDIA gateway is one way among four: a key of one provider, or none, is enough."""
+    for name in ("NV_INFERENCE_API_KEY", *(row[0] for row in DIRECT.values())):
+        monkeypatch.delenv(name, raising=False)
+    asked = []
+
+    def models(request):
+        asked.append(request.url.host)
+        if request.url.host == "api.openai.com":
+            return httpx.Response(200, json={"data": [{"id": "gpt-6.3-astra"}]})
+        if request.url.host == "api.anthropic.com":
+            return httpx.Response(200, json={"data": [{"id": "claude-fable-5-2"}]})
+        row = {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]}
+        return httpx.Response(200, json={"models": [row]})
+
+    catalog_http(models)
+    env, host, preset, name = DIRECT[provider] if provider else (None, None, None, None)
+    if env:
+        monkeypatch.setenv(env, "test-key-never-sent")
+    service = http.app.state.services
+    service.presets.enabled = True
+    service.presets.hosted = resolve_presets()
+    # Only the provider whose key the server has is asked for its models.
+    assert asked == ([host] if provider else [])
+
+    project = client.post(
+        "/api/projects",
+        {
+            "name": "One key",
+            "labels": [
+                {"id": 0, "name": "Background", "color": "#000000"},
+                {"id": 1, "name": "Nuclei", "color": "#ff0000"},
+            ],
+        },
+    )
+    listed = client.get(f"/api/projects/{project['id']}/models")
+    hosted = [m for m in listed if m["preset"] in {row[2] for row in DIRECT.values()}]
+    assert [(m["preset"], m["name"]) for m in hosted] == ([(preset, name)] if provider else [])
+    assert len(listed) == (7 if provider else 6)
+    assert "test-key-never-sent" not in str(listed)
+    local = next(m for m in listed if m["preset"] == "vista3d")
+    # A new project starts on the connected hosted preset, and on VISTA3D without one.
+    assert project["annotation_model_id"] == (hosted[0] if provider else local)["id"]
+    if provider:
+        assert hosted[0]["config"]["token_env"] == env
+        assert httpx.URL(hosted[0]["config"]["url"]).host == host
+
+    # With no model chosen in the project, a request that names none takes the same one.
+    source = io.BytesIO()
+    Image.new("RGB", (32, 24), (220, 170, 190)).save(source, format="PNG")
+    uploaded = http.post(
+        f"/api/projects/{project['id']}/assets/upload",
+        params={"name": "slide.png", "group_id": "slide"},
+        content=source.getvalue(),
+    ).json()
+    image = service.store.get(Asset, uploaded["id"])
+    volume = image.model_copy(update={"kind": "volume3d"})
+    unset = service.store.get(Project, project["id"]).model_copy(
+        update={"annotation_model_id": None}
+    )
+    choose = service.models.select_for_targets
+    if provider:
+        assert choose(unset, image, ["Nuclei"], None) == hosted[0]["id"]
+        assert choose(unset, volume, ["Spleen"], None) == hosted[0]["id"]
+    else:
+        # No local preset draws nuclei on an image by itself; VISTA3D segments the spleen.
+        with pytest.raises(DomainError, match="No configured model"):
+            choose(unset, image, ["Nuclei"], None)
+        assert choose(unset, volume, ["Spleen"], None) == local["id"]
+
+
 def test_opus_and_specialized_variants_cannot_substitute_for_fable(catalog_http, monkeypatch):
     monkeypatch.setenv("NV_INFERENCE_API_KEY", "disposable-key")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -263,70 +352,6 @@ def test_opus_and_specialized_variants_cannot_substitute_for_fable(catalog_http,
     ]
     catalog_http(lambda request: httpx.Response(200, json={"data": rows}))
     assert not resolve_presets(tuple(s for s in HOSTED_PRESETS if s.key == "claude-fable"))
-
-
-def test_demo_includes_only_standard_presets_and_starts_local(client, hosted_presets):
-    setup = client.post("/api/demo")
-    prefix = f"/api/projects/{setup['project_id']}"
-    project = client.get(prefix)
-    models = client.get(prefix + "/models")
-    assert {m["preset"] for m in models if m["preset"]} == {
-        "vista3d",
-        "totalsegmentator-ct",
-        "totalsegmentator-mr",
-        "sam2",
-        "medsam2",
-        "nninteractive",
-        "nvidia-astra",
-        "claude-fable",
-        "gemini-flash",
-    }
-    assert len(models) == 9
-    assert project["defaults"] == {}
-    assert project["annotation_model_id"] == next(
-        m["id"] for m in models if m["preset"] == "vista3d"
-    )
-    hosted_presets.ensure(setup["project_id"])
-    assert client.get(prefix + "/models") == models
-    assert client.get(prefix) == project
-
-
-@pytest.mark.parametrize("preload", [False, True])
-def test_legacy_demo_retires_only_the_old_rule(client, http, hosted_presets, preload, monkeypatch):
-    project_id = client.post("/api/demo")["project_id"]
-    service = http.app.state.services
-    original = service.store.get(Project, project_id)
-    legacy = ModelRecord(
-        project_id=project_id, name="Legacy rule", provider="threshold", label_ids=[0, 1, 2]
-    )
-    with service.store.transaction() as session:
-        session.insert(legacy)
-        if not preload:
-            hosted = next(
-                m for m in session.list(ModelRecord, project_id) if m.preset == "nvidia-astra"
-            )
-            session.update(hosted.model_copy(update={"connection_mode": "manual"}))
-            monkeypatch.setattr(
-                hosted_presets, "manual_available", lambda _: pytest.fail("Preloading is disabled")
-            )
-        session.update(
-            original.model_copy(
-                update={
-                    "annotation_model_id": legacy.id,
-                    "defaults": {1: legacy.id, 2: original.annotation_model_id},
-                }
-            )
-        )
-    hosted_presets.enabled = preload
-    hosted_presets.ensure(project_id)
-    saved = service.store.get(Project, project_id)
-    assert saved.defaults == {2: original.annotation_model_id}
-    assert saved.annotation_model_id is None
-    assert saved.version > original.version
-    assert service.store.get(ModelRecord, legacy.id).archived
-    assert all(model.id != legacy.id for model in service.models.available(project_id))
-    hosted_presets.ensure(project_id)
-    assert saved == service.store.get(Project, project_id)
 
 
 @pytest.mark.parametrize("manual", [False, True])

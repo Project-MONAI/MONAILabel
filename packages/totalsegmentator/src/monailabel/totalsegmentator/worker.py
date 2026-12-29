@@ -24,6 +24,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from monailabel.core import gpu
+from monailabel.core.errors import DomainError
 from monailabel.totalsegmentator.catalog import MODELS
 from monailabel.totalsegmentator.config import TotalConfig
 
@@ -46,7 +48,7 @@ def project_loss(logits: torch.Tensor, target: torch.Tensor, selected: list[int]
         mapped[target == original] = index
     valid = mapped >= 0
     if not valid.any():
-        raise ValueError("Training patch contains no reviewed voxels.")
+        raise DomainError("Training patch contains no reviewed voxels.")
     ce = F.cross_entropy(scores, mapped, ignore_index=-1)
     probabilities = scores.softmax(dim=1)
     one_hot = F.one_hot(mapped.clamp_min(0), len(selected) + 1).movedim(-1, 1)
@@ -141,7 +143,7 @@ def train(root: Path, request: dict[str, Any], folder: Path, device: torch.devic
             if not len(positions):
                 positions = np.flatnonzero(seg >= 0)
             if not len(positions):
-                raise ValueError("No reviewed voxels remain after resampling.")
+                raise DomainError("No reviewed voxels remain after resampling.")
             center = np.unravel_index(int(rng.choice(positions)), seg.shape)
             starts = [
                 max(0, min(c - p // 2, n - p))
@@ -156,11 +158,11 @@ def train(root: Path, request: dict[str, Any], folder: Path, device: torch.devic
             y = np.pad(y, padding, constant_values=-1)
             inputs = torch.from_numpy(x.copy())[None].to(device)
             target = torch.from_numpy(y.copy()).long()[None].to(device)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with torch.autocast(device.type, dtype=torch.bfloat16):
                 logits = network(inputs)
                 loss = project_loss(logits.float(), target, selected)
             if not torch.isfinite(loss):
-                raise ValueError("TotalSegmentator training produced a non-finite loss.")
+                raise DomainError("TotalSegmentator training produced a non-finite loss.")
             (loss / config.batch_size).backward()  # type: ignore[no-untyped-call]
             total_loss += float(loss.detach()) / config.batch_size
         torch.nn.utils.clip_grad_norm_(network.parameters(), 12)
@@ -187,10 +189,7 @@ def train(root: Path, request: dict[str, Any], folder: Path, device: torch.devic
 def main() -> None:
     root = Path(sys.argv[1])
     request = json.loads((root / "request.json").read_text())
-    config = TotalConfig.model_validate(request["config"])
-    if config.device == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA was selected but PyTorch cannot access a GPU.")
-    device = torch.device("cuda" if config.device != "cpu" and torch.cuda.is_available() else "cpu")
+    device = gpu.device()
     torch.set_num_threads(4)
     home = Path(os.environ["TOTALSEG_HOME_DIR"])
     home.mkdir()
@@ -207,7 +206,7 @@ def main() -> None:
     base = Path(request["base"])
     folders = list(base.glob("*__nnUNetPlans__3d_fullres"))
     if len(folders) != 1:
-        raise ValueError("Expected one pinned TotalSegmentator network.")
+        raise DomainError("Expected one pinned TotalSegmentator network.")
     if request["operation"] == "train":
         train(root, request, folders[0], device)
     else:
@@ -233,7 +232,7 @@ def main() -> None:
             ml=True,
             task=MODELS[request["provider"]][1],
             fast=True,
-            device="gpu" if device.type == "cuda" else "cpu",
+            device="gpu",
             nr_thr_resamp=1,
             nr_thr_saving=1,
             quiet=True,
@@ -243,4 +242,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except DomainError as error:
+        # A stated reason reaches the job log as one line, without a traceback.
+        sys.exit(str(error))

@@ -13,7 +13,16 @@ limitations under the License.
 
 import { samples, viewerButtons } from "./workspace-lists.js";
 import { trainingSettingLabel } from "./training-settings.js";
-import { escapeHTML as esc, badge, jobFinished, modelTitle } from "./ui.js";
+import { promptProtocolNote } from "./learning-controls.js";
+import { readingOf, scoreCell } from "./model-library.js";
+import {
+  escapeHTML as esc,
+  badge,
+  batchSegmented,
+  jobFinished,
+  labelTagOf,
+  modelTitle,
+} from "./ui.js";
 
 function download(content, name, type) {
   const url = URL.createObjectURL(new Blob([content], { type }));
@@ -23,7 +32,7 @@ function download(content, name, type) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-function resultHTML(report, state) {
+export function resultHTML(report, state) {
   if (!report) return "";
   const version = state.evaluationVersions.find(
     (v) => v.id === report.evaluation_version_id,
@@ -42,7 +51,7 @@ function resultHTML(report, state) {
       : `<p class="muted">Training loss: ${Number(report.initial_loss).toFixed(4)} → ${Number(report.final_loss).toFixed(4)}</p>`;
   if (!report.metrics)
     return `<p role="status">${esc(report.evaluation_requested === false ? "Trained without evaluation. No held-out score is available." : report.error || "Evaluation is unavailable.")}</p>${loss}`;
-  return `<h3>Mean Dice: ${Number(report.metrics.mean_dice).toFixed(3)}</h3><p class="muted">${report.validation_assets.length} validation case${report.validation_assets.length === 1 ? "" : "s"} · ${esc(reference)}</p><table><thead><tr><th>Structure</th><th>Dice</th><th>IoU</th></tr></thead><tbody>${report.labels.map((l) => `<tr><td>${esc(l.name)}</td><td>${Number(report.metrics.per_class[l.id]).toFixed(3)}</td><td>${Number(report.per_class_iou[l.id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Each structure’s score combines its voxels or pixels across the evaluation cases. Mean Dice averages the foreground structures.</p>${loss}<button type="button" data-download-report>Download report</button>`;
+  return `<h3>Mean Dice: ${Number(report.metrics.mean_dice).toFixed(3)}</h3><p class="muted">${report.validation_assets.length} validation case${report.validation_assets.length === 1 ? "" : "s"} · ${esc(reference)}</p><table><thead><tr><th>Label</th><th>Dice</th><th>IoU</th></tr></thead><tbody>${report.labels.map((l) => `<tr><td>${labelTagOf(state.project, l.id, l.name)}</td><td>${Number(report.metrics.per_class[l.id]).toFixed(3)}</td><td>${Number(report.per_class_iou[l.id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Each label’s score combines its voxels or pixels across the evaluation cases. Mean Dice averages the labels other than the background.</p>${promptProtocolNote(report)}${loss}<button type="button" data-download-report>Download report</button>`;
 }
 
 function caseComparisons(report, state, name) {
@@ -79,11 +88,20 @@ function caseComparisons(report, state, name) {
     ${cases.join("")}</section>`;
 }
 
-function comparisonHTML(report, state) {
+export function comparisonHTML(report, state) {
   const name = (id) => modelTitle(state.models, id);
   const count = new Set(report.validation_assets).size;
   const structures = Object.keys(report.candidate.per_class);
-  return `<h3>Model comparison</h3><p class="muted">${count} held-out evaluation ${count === 1 ? "case" : "cases"} · Dice scores</p><table><thead><tr><th>Structure</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${Number(report.candidate.mean_dice).toFixed(3)}</td><td>${Number(report.baseline.mean_dice).toFixed(3)}</td></tr>${structures.map((id) => `<tr><td>${esc(state.project.labels.find((l) => l.id === Number(id))?.name || "Structure " + id)}</td><td>${Number(report.candidate.per_class[id]).toFixed(3)}</td><td>${Number(report.baseline.per_class[id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p>${caseComparisons(report, state, name)}<button type="button" data-download-report>Download report</button>`;
+  // A model's Dice on a mask that began as its own is agreement with itself. The table
+  // gives each side's Dice where it counts, as the Models page does.
+  const reading = readingOf(state, report);
+  const mean = (side) =>
+    !reading
+      ? Number(report[side].mean_dice).toFixed(3)
+      : reading[`${side}_mean`] == null
+        ? "Not scored"
+        : Number(reading[`${side}_mean`]).toFixed(3);
+  return `<h3>Model comparison</h3><p class="muted">${count} held-out evaluation ${count === 1 ? "case" : "cases"} · Dice scores</p><table><thead><tr><th>Label</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${mean("candidate")}</td><td>${mean("baseline")}</td></tr>${structures.map((id) => `<tr><td>${labelTagOf(state.project, id)}</td><td>${scoreCell(report.candidate.per_class[id], reading?.candidate[id], reading?.cases)}</td><td>${scoreCell(report.baseline.per_class[id], reading?.baseline[id], reading?.cases)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p>${promptProtocolNote(report)}${caseComparisons(report, state, name)}<button type="button" data-download-report>Download report</button>`;
 }
 
 export function trainingResults(initial, { state, api, modal, canManage }) {
@@ -97,7 +115,7 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
       : "Evaluation";
   const modelName = (id) => modelTitle(state.models, id);
   const settings = batch
-    ? `<dt>Model</dt><dd>${esc(modelName(initial.request.model_id))}</dd><dt>Images</dt><dd>${initial.request.asset_ids.length}</dd><dt>Structures</dt><dd>${esc((initial.request.label_ids || []).map((id) => state.project.labels.find((l) => l.id === id)?.name || id).join(", "))}</dd><dt>After segmentation</dt><dd>${initial.request.submit_for_review ? "Submit for pending review" : "Save proposals"}</dd>`
+    ? `<dt>Model</dt><dd>${esc(modelName(initial.request.model_id))}</dd><dt>Images</dt><dd>${initial.request.asset_ids.length}</dd><dt>Labels</dt><dd>${(initial.request.label_ids || []).map((id) => labelTagOf(state.project, id, id)).join("")}</dd><dt>After segmentation</dt><dd>${initial.request.submit_for_review ? "Submit for pending review" : "Save proposals"}</dd>`
     : comparing
       ? `<dt>Model to evaluate</dt><dd>${esc(modelName(initial.request.candidate_id))}</dd><dt>Compare against</dt><dd>${esc(modelName(initial.request.baseline_id))}</dd>`
       : training
@@ -142,6 +160,8 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
   };
   const stop = () => clearTimeout(timer);
   dialog.addEventListener("close", stop, { once: true });
+  // Consecutive reads without an answer from the server.
+  let lost = 0;
   async function poll() {
     if (!alive() || busy) return;
     busy = true;
@@ -153,6 +173,8 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
         reportJob ? api(`/jobs/${reportJob}`) : null,
       ]);
       if (!alive()) return;
+      if (lost) error.textContent = "";
+      lost = 0;
       let report = batch
         ? null
         : comparing
@@ -186,7 +208,7 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
           output.scrollTop = output.scrollHeight;
       }
       host.querySelector("[data-log-note]").textContent = logs.total_lines
-        ? `Showing ${Math.min(entries.length, limit).toLocaleString()} of ${logs.total_lines.toLocaleString()} lines. Download includes the full log.`
+        ? `Showing ${Math.min(entries.length, limit).toLocaleString()} of ${logs.total_lines.toLocaleString()} ${logs.total_lines === 1 ? "line" : "lines"}. Download includes the full log.`
         : "";
       if (!entries.length)
         output.value = jobFinished(job)
@@ -195,7 +217,7 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
       if (batch) {
         const result = job.result || {};
         host.querySelector("[data-report]").innerHTML =
-          `<p>${result.asset_ids?.length || 0} images segmented · ${result.annotation_ids?.length || 0} pending reviews · ${result.failed?.length || 0} failed</p>`;
+          `<p>${batchSegmented(result).line}</p>`;
       }
       if (report && report.id !== reportId) {
         reportId = report.id;
@@ -229,7 +251,13 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
           : "";
       if (!jobFinished(job) || reportJob) timer = setTimeout(poll, 1000);
     } catch (failure) {
-      if (alive()) error.textContent = failure.message;
+      if (!alive()) return;
+      error.textContent = failure.message;
+      // A dropped connection must not freeze a running job's status. An answer
+      // from the server (no access, job removed) is final, and so are repeated
+      // failures: Refresh or reopening the dialog reads again.
+      lost = failure.status < 500 ? 0 : lost + 1;
+      if (lost && lost <= 5) timer = setTimeout(poll, 5000);
     } finally {
       busy = false;
       if (refreshPending && alive()) {

@@ -20,6 +20,16 @@ export function desktopTarget(url = new URL(location.href)) {
     : "browser";
 }
 
+// The server needs review access for review mode and annotation access to save
+// an annotation draft, so the role decides the mode, not the page.
+export function viewerMode(roles = [], requested, annotated = false) {
+  const review = roles.some((r) => r === "manager" || r === "reviewer");
+  if (requested === "review" && review) return "review";
+  if (roles.some((r) => r === "manager" || r === "annotator"))
+    return "annotation";
+  return review && annotated ? "review" : null;
+}
+
 export function reserveViewerTab() {
   const tab = window.open("/static/viewer-launch.html", "_blank");
   if (tab) tab.opener = null;

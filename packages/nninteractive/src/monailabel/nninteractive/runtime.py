@@ -24,6 +24,7 @@ import numpy as np
 from monailabel.core.errors import DomainError
 from monailabel.core.models import ModelRecord, SliceScope, SpatialPrompt
 from monailabel.core.ports import Image, Prediction, Progress
+from monailabel.core.strokes import stroke_pixels
 from monailabel.nninteractive.weights import cache_root, weights
 
 
@@ -93,6 +94,13 @@ def run_worker(root: Path, progress: Progress) -> None:
             stop_worker(process)
 
 
+def scribble_thickness(base: Path) -> float:
+    """The scribble width in voxels that the verified checkpoint asks its clients to draw."""
+    declared = json.loads((base / "inference_session_class.json").read_text())
+    width = declared.get("preferred_scribble_thickness", 2)
+    return float(max(width) if isinstance(width, list) else width)
+
+
 class NNInteractiveSegmenter:
     def predict_prompted(
         self,
@@ -114,11 +122,33 @@ class NNInteractiveSegmenter:
         with tempfile.TemporaryDirectory(prefix="monailabel-nninteractive-") as temporary:
             root = Path(temporary)
             np.save(root / "image.npy", image, allow_pickle=False)
+            # The worker runs without this package, so each stroke reaches it as the pixels
+            # of its own slice: regions first, then lines, in the order they were drawn.
+            thickness = scribble_thickness(base) if spatial.scribbles else 1
+            strokes, drawn = [], []
+            for lasso, items in ((True, spatial.lassos), (False, spatial.scribbles)):
+                for stroke in items:
+                    where, pixels = stroke_pixels(
+                        stroke,
+                        image.shape[:-1],
+                        filled=lasso,
+                        thickness=thickness,
+                        preferred=plane.axis,
+                    )
+                    assert where
+                    axis, index = where
+                    strokes.append(
+                        {"lasso": lasso, "positive": stroke.positive, "axis": axis, "index": index}
+                    )
+                    drawn.append(pixels)
+            if drawn:
+                np.savez_compressed(root / "strokes.npz", *drawn)
             (root / "request.json").write_text(
                 json.dumps(
                     {
                         "weights": str(base),
                         "spatial": spatial.model_dump(mode="json"),
+                        "strokes": strokes,
                     }
                 )
             )

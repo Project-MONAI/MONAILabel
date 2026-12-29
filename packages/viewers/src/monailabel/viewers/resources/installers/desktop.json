@@ -45,6 +45,28 @@
       "algorithm": "sha256",
       "archive": "zip",
       "executable": "QuPath-0.7.1.exe"
+    },
+    {
+      "name": "node",
+      "version": "24.24.0",
+      "system": "Linux",
+      "machine": "x86_64",
+      "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz",
+      "executable": "*/bin/node",
+      "checksum": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
+      "algorithm": "sha256",
+      "archive": "tar"
+    },
+    {
+      "name": "node",
+      "version": "24.24.0",
+      "system": "Linux",
+      "machine": "arm64",
+      "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.xz",
+      "executable": "*/bin/node",
+      "checksum": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31",
+      "algorithm": "sha256",
+      "archive": "tar"
     }
   ],
   "discovery": {

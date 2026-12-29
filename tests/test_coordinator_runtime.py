@@ -11,6 +11,7 @@
 
 """Managed serving budgets and cache safety without starting a GPU runtime."""
 
+import argparse
 import json
 import runpy
 import subprocess
@@ -301,8 +302,11 @@ def test_managed_model_retries_generation_during_startup_without_executing_tools
     assert runtime.http.config.thinking is None
 
 
-def test_lightning_startup_repr_does_not_log_the_runtime_key(tmp_path, monkeypatch):
-    key = "test-only-key-that-must-not-be-logged"
+# A generated key can begin with a dash, which an argument parser reads as an option.
+@pytest.mark.parametrize(
+    "key", ["test-only-key-that-must-not-be-logged", "-test-only-key-with-a-leading-dash"]
+)
+def test_lightning_startup_repr_does_not_log_the_runtime_key(tmp_path, monkeypatch, key):
     monkeypatch.setenv("VLLM_API_KEY", key)
 
     @dataclass
@@ -323,4 +327,99 @@ def test_lightning_startup_repr_does_not_log_the_runtime_key(tmp_path, monkeypat
     assert len(observed) == 1
     assert "api_key='<redacted>'" in observed[0]
     assert key not in observed[0]
-    assert sys.argv[-2:] == ["--api-key", key]
+    # The key is the value of its option in one argument, whatever its first character.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port")
+    parser.add_argument("--api-key")
+    assert parser.parse_args(sys.argv[1:]).api_key == key
+
+
+def stopped_runtime(runtime, monkeypatch, tmp_path, command):
+    """A stopped container of this configuration, made with `command` after its image."""
+    monkeypatch.setattr(runtime, "_hub", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "_download", lambda *args: None)
+    monkeypatch.setattr(runtime, "local_key", lambda: "test-runtime-key")
+    monkeypatch.setattr(runtime, "_ready", lambda: True)
+    calls = []
+    labels = {}
+
+    def run(command_line, **kwargs):
+        calls.append(command_line)
+        if command_line[:2] == ["docker", "run"]:
+            labels["made"] = command_line[command_line.index("--label") + 1].split("=", 1)[1]
+        return ""
+
+    monkeypatch.setattr(runtime, "_run", run)
+    # The label of this configuration is the one a first start gives its container.
+    monkeypatch.setattr(
+        subprocess, "run", lambda line, **kwargs: subprocess.CompletedProcess(line, 1)
+    )
+    runtime._provision()
+    calls.clear()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda line, **kwargs: subprocess.CompletedProcess(
+            line,
+            0,
+            json.dumps(
+                [
+                    {
+                        "Config": {
+                            "Labels": {"monailabel.coordinator": labels["made"]},
+                            "Entrypoint": command[:1],
+                            "Cmd": command[1:],
+                        },
+                        "State": {"Running": False},
+                    }
+                ]
+            ),
+        ),
+    )
+    return calls
+
+
+@pytest.mark.parametrize("variant", ["lightning", "4b"])
+def test_a_stopped_runtime_with_this_builds_command_is_started_again(
+    tmp_path, monkeypatch, variant
+):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant=variant))
+    snapshot = (
+        "/cache/hub/models--"
+        + runtime.profile.repository.replace("/", "--")
+        + "/snapshots/"
+        + runtime.profile.revision
+    )
+    executable, args = runtime._engine(snapshot, tmp_path)
+    calls = stopped_runtime(runtime, monkeypatch, tmp_path, [executable, *args])
+    runtime._provision()
+    assert calls == [["docker", "start", runtime.name]]
+
+
+@pytest.mark.parametrize("difference", ["arguments", "program"])
+def test_a_stopped_runtime_made_with_another_start_command_is_replaced(
+    tmp_path, monkeypatch, difference
+):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant="lightning"))
+    snapshot = (
+        "/cache/hub/models--"
+        + runtime.profile.repository.replace("/", "--")
+        + "/snapshots/"
+        + runtime.profile.revision
+    )
+    executable, args = runtime._engine(snapshot, tmp_path)
+    # As an earlier build made it: the key as an argument of its own, or another program.
+    earlier = (
+        [executable, "-c", "earlier launcher", "--port", "8000"]
+        if difference == "arguments"
+        else ["python3", *args]
+    )
+    calls = stopped_runtime(runtime, monkeypatch, tmp_path, earlier)
+    runtime._provision()
+    assert calls[0] == ["docker", "rm", runtime.name]
+    assert calls[1][:3] == ["docker", "run", "--detach"]
+    assert calls[1][calls[1].index("--name") + 1] == runtime.name
+    assert "'--api-key='+os.environ['VLLM_API_KEY']" in calls[1][calls[1].index("-c") + 1]
+    assert len(calls) == 2

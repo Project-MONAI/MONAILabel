@@ -17,6 +17,7 @@ from collections import Counter, defaultdict
 
 from monailabel.core.models import Annotation, Contract, Project, ReviewDecision, Split
 from monailabel.core.review_units import ReviewUnit, UnitAnnotation
+from monailabel.core.text import counted
 from monailabel.server.evaluation_sets import components, reserved
 from monailabel.server.learning_data.cases import cases
 from monailabel.server.storage import Session
@@ -32,7 +33,6 @@ class Release(Contract):
     excluded: dict[str, int]
     provenance: dict[str, int]
     protocol_version: int
-    synthetic: bool
 
 
 def release(session: Session, project: Project) -> Release:
@@ -139,7 +139,6 @@ def release(session: Session, project: Project) -> Release:
         excluded=dict(excluded),
         provenance=dict(sources),
         protocol_version=project.protocol_version,
-        synthetic=project.is_demo,
     )
 
 
@@ -152,19 +151,18 @@ def dataset_card(report: Release) -> str:
         f"Annotation protocol version {report.protocol_version}.",
         "",
     ]
-    if report.synthetic:
-        lines += ["Synthetic practice data.", ""]
     lines += [
-        f"Includes {len(report.asset_ids)} samples in {report.groups} source groups "
-        f"and {report.references} accepted references.",
+        f"Includes {counted(len(report.asset_ids), 'sample')} in "
+        f"{counted(report.groups, 'source group')} "
+        f"and {counted(report.references, 'accepted reference')}.",
         "",
         "Coverage is limited to reviewed regions or frame ranges for "
-        f"{report.scoped_samples} samples. See `manifest.json` for source geometry, "
+        f"{counted(report.scoped_samples, 'sample')}. See `manifest.json` for source geometry, "
         "review decisions, class names, scope, revisions and file checksums.",
         "",
         "## References by label ID",
         "",
-        "Counts indicate reviewed coverage. A covered structure may be absent.",
+        "Counts indicate reviewed coverage. A covered label may be absent.",
         "",
     ]
     lines.extend(f"- Label {key} — {n}" for key, n in sorted(report.structures.items()))

@@ -162,7 +162,11 @@ def run_workflow(
         directory = workspace or Path(temporary) / "workspace"
         if directory.exists() and any(directory.iterdir()):
             raise ValueError("Verification requires an empty workspace, never the live workspace.")
-        with TestClient(create_app(directory, chat_provider=provider)) as http:
+        with TestClient(
+            create_app(directory, chat_provider=provider),
+            base_url="http://127.0.0.1",
+            client=("127.0.0.1", 50000),
+        ) as http:
             client = Client(http=http)
             client.post(
                 "/api/auth/setup", {"username": "demo", "password": "disposable-demo-password"}

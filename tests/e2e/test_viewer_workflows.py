@@ -24,6 +24,7 @@ import pytest
 import test_dicom_connections
 from conftest import VideoStack
 from PIL import Image
+from volume_fixture import reference_mask, small_project
 
 from monailabel.client.client import Client
 from monailabel.core.models import ModelRecord
@@ -44,7 +45,7 @@ def workspace(tmp_path, install_test_model):
             credentials = {"username": stack.username, "password": stack.password}
             client.post("/api/auth/setup", credentials)
             user = client.get("/api/auth/me")
-            pid = client.post("/api/demo")["project_id"]
+            pid = small_project(client)["project_id"]
             install_test_model(stack.app.state.services, pid)
             prefix = f"/api/projects/{pid}"
             member = client.request(
@@ -108,7 +109,7 @@ def test_annotator_can_generate_and_send_one_mask(workspace):
         {
             "base_revision": 0,
             "covered_labels": [0, 1, 2],
-            "mask": client.get(existing + "/fixture")["mask"],
+            "mask": reference_mask(existing),
         },
     )
     mine = available[-1]
@@ -122,9 +123,11 @@ def test_annotator_can_generate_and_send_one_mask(workspace):
         },
     )
     assert page.request.post(url + "/api/auth/login", data=account).ok
-    page.goto(url + "/work?project=" + pid)
+    page.goto(url + "/agents?agent=prepare&project=" + pid)
+    # An annotator generates masks, and is offered nothing that is a manager's to start.
+    expect(page.locator("#page-title")).to_contain_text("Batch segmentation")
+    expect(page.locator('[data-action="agent-rank"]')).to_have_count(0)
     page.get_by_role("button", name="Generate masks").click()
-    expect(page.locator('[data-action="work-rank"]')).to_have_count(0)
     form = page.locator("#action-form")
     form.locator('[name="limit"]').fill("2")
     expect(form).to_contain_text("2 predictions")
@@ -168,7 +171,7 @@ def test_annotator_can_generate_and_send_one_mask(workspace):
     expect(page.get_by_role("heading", name="Continue editing")).to_have_count(0)
     rows.get_by_role("button", name="More options").click()
     expect(form.get_by_role("button", name="Suggest edits on nearby slices")).to_be_visible()
-    expect(form.get_by_role("button", name="Record checked structures")).to_be_visible()
+    expect(form.get_by_role("button", name="Record checked labels")).to_be_visible()
 
 
 def test_viewer_draft_coverage_and_pins(workspace, tmp_path):
@@ -196,11 +199,11 @@ def test_viewer_draft_coverage_and_pins(workspace, tmp_path):
     expect(form).to_contain_text("1, 2, 3")
     form.locator('[type="submit"]').click()
     expect(page.locator('[data-action="case-pin"]')).to_have_count(0)
-    mask = np.asarray(client.get(base + "/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(base), dtype=np.uint8)
     draft = save_draft(client, asset, mask)
     page.reload()
     page.get_by_role("button", name="More options").click()
-    page.get_by_role("button", name="Record checked structures").click()
+    page.get_by_role("button", name="Record checked labels").click()
     form.locator('[name="label1"]').select_option("present")
     form.locator('[name="label2"]').select_option("uncertain")
     page.screenshot(path=tmp_path / "coverage.png")
@@ -215,7 +218,7 @@ def test_viewer_draft_coverage_and_pins(workspace, tmp_path):
     page.locator("tr").filter(has_text="Review · Revision").get_by_role(
         "button", name="More options"
     ).click()
-    page.get_by_role("button", name="Record checked structures").click()
+    page.get_by_role("button", name="Record checked labels").click()
     for label in [1, 2]:
         form.locator(f'[name="label{label}"]').select_option("present")
     form.locator('[type="submit"]').click()
@@ -229,7 +232,7 @@ def test_viewer_proposal_correction_analytics(workspace, tmp_path):
     url, client, pid, _, assets, page = workspace
     path = "/api/assets/" + assets[0]["id"]
     proposal = client.wait(client.post(path + "/annotate", {})["id"])
-    mask = np.asarray(client.get(path + "/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(path), dtype=np.uint8)
     response = client.http.post(
         path + "/review-mask",
         params={
@@ -265,7 +268,7 @@ def test_blind_reader_and_reconciliation(workspace, tmp_path):
         "PUT", prefix + "/members", {"user_id": user["id"], "roles": ["annotator"]}
     )
     asset = assets[0]
-    mask = np.asarray(client.get("/api/assets/" + asset["id"] + "/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(asset["id"]), dtype=np.uint8)
     page.goto(url + f"/datasets?project={pid}")
     page.locator(f'[data-action="sample-details"][data-id="{asset["id"]}"]').click()
     page.locator('[data-action="case-pair"]').click()
@@ -340,7 +343,7 @@ def test_2d_label_map_import_and_stale_draft_recovery(workspace):
     save_draft(client, asset, mask)
     page.goto(url + f"/work?project={pid}")
     page.get_by_role("button", name="More options").click()
-    page.get_by_role("button", name="Record checked structures").click()
+    page.get_by_role("button", name="Record checked labels").click()
     form = page.locator("#action-form")
     form.locator('[name="label1"]').select_option("present")
     client.post(
@@ -474,12 +477,13 @@ def test_correction_agent_updates_only_selected_slice_and_undoes(workspace):
     assert np.array_equal(draft(), mask)
     form.locator('[name="selected"][value="3"]').check()
     submit.click()
-    undo = form.get_by_role("button", name="Undo changes")
+    undo = form.get_by_label("Undo this update")
     expect(undo).to_be_visible()
     changed = mask.copy()
     changed[3, 4:9, 3] = 1
     assert np.array_equal(draft(), changed)
-    undo.click()
+    undo.check()
+    form.get_by_role("button", name="Done").click()
     expect(form).not_to_be_visible()
     assert np.array_equal(draft(), mask)
     assert client.get(path)["revision"] == 1

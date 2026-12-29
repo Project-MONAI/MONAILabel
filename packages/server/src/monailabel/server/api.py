@@ -11,16 +11,19 @@
 
 """Versioned HTTP transport. Business rules live in application services."""
 
+import asyncio
 import gzip
+import re
 import time
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated
 
 import numpy as np
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import JsonValue, ValidationError
+from pydantic import Field, JsonValue, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from monailabel.core import __version__
@@ -36,7 +39,7 @@ from monailabel.core.models import (
     BatchReviewRequest,
     ClassificationProposal,
     CompleteReview,
-    DecisionRequest,
+    Contract,
     DeleteAssetsRequest,
     DeleteProjectRequest,
     DeletionResult,
@@ -59,11 +62,14 @@ from monailabel.core.models import (
 from monailabel.server.access import Idempotency, Principal, Service, authorize, request_token
 from monailabel.server.assistant_tools.base import ToolContext
 from monailabel.server.assistant_tools.interaction import update as update_viewer
+from monailabel.server.cell_type_uploads import read_classified_grid
 from monailabel.server.data import decode_image, nifti_bytes
 from monailabel.server.dataset_exports import ExportRequest
 from monailabel.server.dataset_release import Release
-from monailabel.server.demo import create_demo
-from monailabel.server.uploads import read_grid, read_upload
+from monailabel.server.review_units.decisions import ViewerDecision
+from monailabel.server.slides.upload import receive as receive_slide
+from monailabel.server.slides.upload import streamed
+from monailabel.server.uploads import read_upload
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 
@@ -80,6 +86,7 @@ def health() -> dict[str, str]:
 
 @router.post("/projects", status_code=201)
 def create_project(body: ProjectCreate, service: Service, user: Principal) -> Project:
+    service.auth.require_project_creation(user)
     project = service.datasets.create(body)
     service.auth.add_member(project.id, user.id, [Role.MANAGER])
     service.presets.ensure(project.id)
@@ -107,6 +114,18 @@ def update_project(project_id: str, body: ProjectUpdate, service: Service) -> Pr
     return service.datasets.update(project_id, body)
 
 
+class ReviewPolicy(Contract):
+    different_reviewer_required: bool
+    base_version: int = Field(ge=0)
+
+
+@router.put("/projects/{project_id}/review-policy")
+def review_policy(project_id: str, body: ReviewPolicy, service: Service) -> Project:
+    return service.reviews.set_policy(
+        project_id, body.different_reviewer_required, body.base_version
+    )
+
+
 @router.delete("/projects/{project_id}")
 def delete_project(project_id: str, body: DeleteProjectRequest, service: Service) -> DeletionResult:
     return service.deletion.project(project_id, body.confirmation_name)
@@ -123,14 +142,6 @@ def delete_asset(asset_id: str, service: Service) -> DeletionResult:
     return service.deletion.assets(asset.project_id, [asset_id])
 
 
-@router.post("/demo", status_code=201)
-def demo(service: Service, user: Principal) -> dict[str, str]:
-    result = create_demo(service.store, service.artifacts, service.datasets)
-    service.presets.ensure(result["project_id"])
-    service.auth.add_member(result["project_id"], user.id, [Role.MANAGER])
-    return result
-
-
 @router.post("/projects/{project_id}/assets", status_code=201)
 def import_image(project_id: str, body: ImageImport, service: Service) -> Asset:
     return service.datasets.import_image(project_id, body)
@@ -142,7 +153,11 @@ async def upload_image(
     request: Request,
     metadata: Annotated[ImageMetadata, Query()],
     service: Service,
+    user: Principal,
 ) -> Asset:
+    if service.slides.max_bytes and streamed(metadata.name):
+        # A whole slide can be many gigabytes: it is received on disk, not in memory.
+        return await receive_slide(request, service, user, project_id, metadata)
     content = await read_upload(request)
     return await run_in_threadpool(service.datasets.import_content, project_id, metadata, content)
 
@@ -170,8 +185,17 @@ def image(asset_id: str, service: Service) -> Response:
             content = nifti_bytes(service.artifacts.array(asset.image_key)[..., 0], asset.affine)
         filename = f"{asset.id}.nii"
     elif asset.source_key:
+        # The stored name is user input; only a plain extension may reach the header.
+        suffix = Path(asset.name).suffix.lower()
+        filename = asset.id + (suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else "")
+        if asset.slide:
+            # Sent from disk: a slide must never be held in memory as a whole.
+            return FileResponse(
+                service.artifacts.path(asset.source_key),
+                media_type="application/octet-stream",
+                filename=filename,
+            )
         content = service.artifacts.read(asset.source_key)
-        filename = f"{asset.id}{Path(asset.name).suffix.lower()}"
     else:
         raise DomainError("No source image is available.")
     return Response(
@@ -179,18 +203,6 @@ def image(asset_id: str, service: Service) -> Response:
         media_type="application/octet-stream",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-@router.get("/assets/{asset_id}/fixture")
-def fixture(asset_id: str, service: Service) -> dict[str, JsonValue]:
-    asset = service.store.get(Asset, asset_id)
-    project = service.store.get(Project, asset.project_id)
-    if not project.is_demo or not asset.fixture_key:
-        raise DomainError("Only synthetic demo assets have fixture reference masks.", status=404)
-    return {
-        "mask": service.artifacts.array(asset.fixture_key).tolist(),
-        "synthetic_reference": True,
-    }
 
 
 @router.post("/assets/{asset_id}/assign-train")
@@ -248,16 +260,28 @@ async def review_binary(
     base_revision: Annotated[int, Query(ge=0)],
     covered_labels: Annotated[list[int], Query(min_length=1, max_length=32)],
     proposal_id: str | None = None,
+    active_seconds: Annotated[int, Query(ge=0, le=604800)] = 0,
+    edits: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
 ) -> Annotation:
-    asset, content = await read_grid(request, service, user, asset_id, base_revision, "annotate")
+    asset, content, cell_types = await read_classified_grid(
+        request, service, user, asset_id, base_revision, "annotate"
+    )
     mask = np.frombuffer(content, dtype=np.uint8).reshape(asset.spatial_shape)
     body = ReviewRequest(
         base_revision=base_revision,
         proposal_id=proposal_id,
         covered_labels=covered_labels,
         reviewer=user.id,
+        cell_types=cell_types,
+        active_seconds=active_seconds,
+        edits=edits,
     )
     return await run_in_threadpool(service.annotations.review, asset_id, body, mask)
+
+
+class CompleteViewerReview(CompleteReview):
+    # The decision the reviewer last saw for this annotation. Older viewer builds omit it.
+    decision_id: str | None = None
 
 
 @router.post("/assets/{asset_id}/review-complete", status_code=201)
@@ -266,12 +290,12 @@ async def complete_review(
 ) -> Annotation:
     # JSON metadata in a header keeps free-text comments out of request URLs/access logs.
     try:
-        metadata = CompleteReview.model_validate_json(
+        metadata = CompleteViewerReview.model_validate_json(
             request.headers.get("X-MONAILABEL-REVIEW", "")
         )
     except ValidationError:
         raise DomainError("Provide valid review revision, coverage and comment metadata.") from None
-    asset, content = await read_grid(
+    asset, content, cell_types = await read_classified_grid(
         request, service, user, asset_id, metadata.base_revision, "review"
     )
     mask = np.frombuffer(content, dtype=np.uint8).reshape(asset.spatial_shape)
@@ -279,13 +303,19 @@ async def complete_review(
         base_revision=metadata.base_revision,
         covered_labels=metadata.covered_labels,
         reviewer=user.id,
+        cell_types=cell_types,
+        active_seconds=metadata.active_seconds,
+        edits=metadata.edits,
     )
     return await run_in_threadpool(
         service.annotations.review,
         asset_id,
         body,
         mask,
-        DecisionRequest(verdict="accepted", comment=metadata.comment),
+        ViewerDecision.model_validate(
+            {"verdict": "accepted"}
+            | metadata.model_dump(include={"comment", "decision_id"}, exclude_unset=True)
+        ),
     )
 
 
@@ -422,7 +452,7 @@ def job(job_id: str, service: Service) -> Job:
 def job_logs(
     job_id: str,
     service: Service,
-    after: int = Query(default=0, ge=0),
+    after: int = Query(default=0, ge=0, le=2**63 - 1),
     limit: int = Query(default=1000, ge=1, le=1000),
 ) -> JobLogPage:
     return service.jobs.logs(job_id, after, limit)
@@ -451,28 +481,55 @@ def cancel(job_id: str, service: Service, user: Principal) -> Job:
     return service.jobs.cancel(job_id)
 
 
-@router.get("/jobs/{job_id}/events")
-def events(job_id: str, request: Request, service: Service) -> StreamingResponse:
-    token = request_token(request)
+EVENT_STREAMS = 8
 
-    def stream() -> Iterator[str]:
+
+@router.get("/jobs/{job_id}/events")
+async def events(
+    job_id: str, request: Request, service: Service, user: Principal
+) -> StreamingResponse:
+    token = request_token(request)
+    streams: Counter[str] = request.app.state.event_streams
+    if streams[user.id] >= EVENT_STREAMS:
+        raise DomainError("Too many open job streams. Close one and retry.", status=429)
+
+    def read(recheck: bool, previous: str) -> tuple[Job, str, bool]:
+        item = service.store.get(Job, job_id)
+        data = item.model_dump_json()
+        if recheck or data != previous:
+            service.auth.require(service.auth.authenticate(token), item.project_id)
+            recheck = True
+        return item, data, recheck
+
+    async def stream() -> AsyncIterator[str]:
+        # Wait on the event loop: a quiet stream must not hold a worker thread,
+        # or a few idle streams would stall every other request.
+        streams[user.id] += 1
         previous = ""
-        next_check = 0.0
-        while True:
-            try:
-                item = service.store.get(Job, job_id)
-                data = item.model_dump_json()
-                if data != previous or time.monotonic() >= next_check:
-                    service.auth.require(service.auth.authenticate(token), item.project_id)
-                    next_check = time.monotonic() + 5
-            except DomainError:
-                return
-            if data != previous:
-                yield f"event: job\ndata: {data}\n\n"
-                previous = data
-            if item.status in TERMINAL_STATUSES:
-                return
-            time.sleep(0.25)
+        next_check = idle = 0.0
+        try:
+            while True:
+                now = time.monotonic()
+                try:
+                    item, data, checked = await run_in_threadpool(read, now >= next_check, previous)
+                except DomainError:
+                    return
+                if checked:
+                    next_check = now + 5
+                if data != previous:
+                    yield f"event: job\ndata: {data}\n\n"
+                    previous, idle = data, now
+                elif now - idle >= 15:
+                    # A comment lets the server notice a client that went away.
+                    yield ": keep-alive\n\n"
+                    idle = now
+                if item.status in TERMINAL_STATUSES:
+                    return
+                await asyncio.sleep(0.25)
+        finally:
+            streams[user.id] -= 1
+            if streams[user.id] <= 0:
+                del streams[user.id]
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

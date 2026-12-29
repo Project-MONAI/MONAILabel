@@ -2,9 +2,9 @@
 
 MONAI Label helps teams annotate medical images and video, review each submission and train models on approved labels. This branch contains the 1.0 release candidate.
 
-[Quickstart](#quickstart) · [System architecture](docs/design.md) · [Project agents](docs/agents.md) · [Annotation guide](docs/annotation.md) · [Demo video and credits](docs/demo.md)
+[Quickstart](#quickstart) · [Watch the demo](docs/assets/README.md#demo-video) · [Guides](#documentation)
 
-[![Project overview showing annotation progress and available agents](docs/assets/overview.png)](docs/assets/overview.png)
+[![Project overview showing annotation progress, the project's labels and a run of New label under Project agents](docs/assets/overview.png)](docs/assets/overview.png)
 
 ## Quickstart
 
@@ -17,7 +17,9 @@ uv run monailabel
 
 Open [localhost:8000](http://localhost:8000). Sign in to the workspace. An empty workspace asks you to create its first administrator. If you expected an existing account, check the server address and data directory.
 
-1. Choose **New** to create a project. Choose **Import files** for local data, **Sample datasets** for public examples or **Find series** for DICOMweb. **Explore synthetic demo** creates a separate practice project.
+Choose a project in the sidebar. On a narrow screen, open **Menu** to switch projects or pages. The **Assistant** button opens and closes the conversation. On small screens, press Escape or tap outside the assistant to return to your page.
+
+1. Choose **New** to create a project. Choose **Import files** for local data, **Sample datasets** for public examples or **Find series** for DICOMweb.
 2. Use **Overview** to pick the next task. **Rank cases** can suggest a diverse batch before a model is trained. **Generate masks** runs a model on eligible cases.
 3. Open a sample from **Datasets** or **My Work**. Edit and submit it in a viewer. You can also select unchanged [generated masks](docs/assets/generated-masks.png) in **My Work** and confirm **Send to pending review**.
 4. In **Reviews**, inspect the submitted revision and record **Good** or **Needs changes**. Regions and video ranges have separate decisions.
@@ -40,21 +42,22 @@ The controls work without chat. To use the [assistant prompts](docs/prompts.md),
 - [Docker](https://docs.docker.com/engine/install/) for [local chat](docs/coordinator.md#setup). CVAT also uses Docker Compose and [FFmpeg](https://ffmpeg.org/).
 - Internet access and approximately **100 GB of free disk space** for installation and the default local assistant. Allow more for datasets, additional models and training checkpoints.
 - Modern browser. Slicer and QuPath run natively on localhost. Remote clients use a browser desktop hosted by the Linux server with Docker. No viewer installation is needed on remote clients.
-- [Node.js 24](https://nodejs.org/en/download) and [Corepack](https://github.com/nodejs/corepack) to build OHIF from source.
+- [Git](https://git-scm.com/downloads/) to build OHIF on first use. The build uses an installed [Node.js 24](https://nodejs.org/en/download) or later with [Corepack](https://github.com/nodejs/corepack), and otherwise [downloads a pinned Node.js release](docs/viewers.md#provisioning-and-platforms).
 
 ## Workspace
 
 The default directory is `workspace/`. To use another directory, start the server with `uv run monailabel --data-dir /path/to/workspace`. Run one server per directory. To test with a clean workspace, select a new empty directory. A separate project is enough to start a new dataset with your existing account.
 
-Read the [security guide](docs/security.md) before connecting other devices. Use [HTTPS](docs/viewers.md#https) for remote access.
+Read the [security guide](docs/security.md) before connecting other devices. Use [HTTPS](docs/security.md#https) for remote access.
 
 ## Documentation
 
 | Topic | Guides |
 | --- | --- |
-| Setup | [Install](docs/installation.md) · [Docker](docs/docker.md) · [DGX Spark](docs/spark.md) · [Chat](docs/coordinator.md) |
-| Annotation | [Datasets](docs/datasets.md) · [Viewer controls](docs/viewers.md) · [Video](docs/video.md) · [Review and learning](docs/workflows.md) |
-| Development | [Architecture](docs/design.md) · [Packages](docs/implementation.md) · [Verification](docs/testing.md) · [Release](docs/releasing.md) · [Limitations](docs/roadmap.md) |
+| Setup | [Install](docs/installation.md) · [Docker](docs/docker.md) · [DGX Spark](docs/spark.md) · [Chat assistant](docs/coordinator.md) · [Security and remote access](docs/security.md) |
+| Use | [Datasets](docs/datasets.md) · [Annotate and review](docs/annotation.md) · [Viewers](docs/viewers.md) · [Video](docs/video.md) · [Project agents](docs/agents.md) · [Models and learning](docs/workflows.md) · [Example prompts](docs/prompts.md) |
+| Extend | [Model providers and training recipes](docs/providers.md) · [Training workers](docs/workflows.md#training-workers) |
+| Development | [Architecture and packages](docs/implementation.md) · [Verification](docs/testing.md) · [Release](docs/releasing.md) · [Limitations](docs/roadmap.md) |
 
 MONAI Label uses Apache-2.0. See [third-party notices](THIRD_PARTY_NOTICES.md) and [screenshot credits](docs/assets/README.md) for separate terms.
 

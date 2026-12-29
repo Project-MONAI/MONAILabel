@@ -9,13 +9,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Start the workspace by default, retaining the existing client subcommands."""
+"""Start the workspace by default; `worker` and the client subcommands run their own tools."""
 
 import sys
 
 CLIENT_COMMANDS = {
-    "demo",
-    "seed",
     "projects",
     "login",
     "chat",
@@ -23,12 +21,19 @@ CLIENT_COMMANDS = {
     "request",
     "wait",
     "viewer",
+    "verify-export",
 }
 
 
 def main() -> None:
     args = sys.argv[1:]
-    if args and (
+    if args and args[0] == "worker":
+        # A training worker runs a server's training on this machine; it starts no server.
+        del sys.argv[1]
+        from monailabel.providers.worker.cli import main as worker_main
+
+        worker_main()
+    elif args and (
         args[0] in CLIENT_COMMANDS or args[0] in {"client", "--url"} or args[0].startswith("--url=")
     ):
         if args[0] == "client":

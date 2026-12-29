@@ -11,7 +11,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { annotationGuide, button, escapeHTML as esc } from "./ui.js";
+import {
+  annotationGuide,
+  button,
+  escapeHTML as esc,
+  labelOption,
+  labelTag,
+} from "./ui.js";
 import { viewerButtons } from "./workspace-lists.js";
 
 export function collaboration(state, byId, table) {
@@ -175,17 +181,15 @@ function imagePin(ui, asset, pin) {
     `<p><strong>${esc(asset.name)}</strong> · Revision ${asset.revision}</p>` +
       (pin
         ? `<p>${pin.help_requested ? "<strong>Help requested</strong> · " : ""}${esc(pin.message)}</p>
-      <p>${structure ? esc(structure.name) + " · " : ""}${axes.join(", ")} (zero-based) · <strong>${pin.position.join(", ")}</strong></p>
+      <p>${structure ? labelTag(structure) + " · " : ""}${axes.join(", ")} (zero-based) · <strong>${pin.position.join(", ")}</strong></p>
       ${pin.base_revision !== asset.revision ? `<p>This pin refers to earlier revision ${pin.base_revision}.</p>` : ""}
       <div data-work-mode="${review ? "review" : "annotation"}">${viewerButtons(state, asset)}</div>`
         : `<p>Enter zero-based source indices from your viewer. Source dimensions are ${asset.spatial_shape.join(" × ")}.</p><div class="pin-coordinates">${site}</div>` +
           selectField(
-            "Structure",
+            "Label",
             "structure",
             '<option value="">Whole sample</option>' +
-              labels
-                .map((l) => `<option value="${l.id}">${esc(l.name)}</option>`)
-                .join(""),
+              labels.map((l) => labelOption(l)).join(""),
           ) +
           field("Comment", "note", "text", 'maxlength="1000" required') +
           '<label class="checkbox-row"><input name="help" type="checkbox">Request help</label>'),
@@ -257,7 +261,7 @@ async function inspect(ui, asset, { draft, pair, reconcile = false } = {}) {
     '</option><option value="present">Present</option><option value="absent">Confirmed absent</option>' +
     (pair ? "" : '<option value="uncertain">Uncertain</option>');
   const coverage = labels
-    .map((l) => selectField(esc(l.name), "label" + l.id, options))
+    .map((l) => selectField(labelTag(l), "label" + l.id, options))
     .join("");
   const saved = draft
     ? `<p>Private ${review ? "review" : "annotation"} draft saved ${esc(new Date(draft.created_at).toLocaleString())}.</p>`
@@ -279,14 +283,14 @@ async function inspect(ui, asset, { draft, pair, reconcile = false } = {}) {
       ? "Independent reading"
       : reconcile
         ? "Reconcile readings"
-        : "Record checked structures",
+        : "Record checked labels",
     intro +
       annotationGuide(state.project) +
       saved +
       upload +
-      `<h3>Structure coverage</h3><p>${pair ? "Confirm every structure before submitting." : "Only present and confirmed absent structures count as inspected."}</p><div class="coverage-fields">${coverage}</div>` +
+      `<h3>Label coverage</h3><p>${pair ? "Confirm every label before submitting." : "Only present and confirmed absent labels count as inspected."}</p><div class="coverage-fields">${coverage}</div>` +
       (review
-        ? "<p>Accepting records a Good decision for the inspected structures.</p>"
+        ? "<p>Accepting records a Good decision for the inspected labels.</p>"
         : ""),
     async (form) => {
       const meta = {
@@ -299,10 +303,10 @@ async function inspect(ui, asset, { draft, pair, reconcile = false } = {}) {
         const status = form.get("label" + l.id);
         if (status) meta[status].push(l.id);
         else if (pair)
-          throw Error("Confirm every structure before submitting.");
+          throw Error("Confirm every label before submitting.");
       }
       if (!meta.present.length && !meta.absent.length)
-        throw Error("Inspect at least one structure.");
+        throw Error("Inspect at least one label.");
       if (review) Object.assign(meta, { accept: true, decision_id: decision });
       if (reconcile) meta.pair_id = pair.id;
       const file = form.get("mask");
@@ -376,7 +380,7 @@ export async function caseAction(name, id, ui) {
         .join("");
     return modal(
       "Independent readings",
-      `<p>${esc(sample.name)} · Ordinary submission pauses while both readers independently inspect every structure. A reviewer reconciles the masks after both readings are sealed.</p>` +
+      `<p>${esc(sample.name)} · Ordinary submission pauses while both readers independently inspect every label. A reviewer reconciles the masks after both readings are sealed.</p>` +
         selectField("First reader", "reader1", options) +
         selectField("Second reader", "reader2", options),
       async (form) => {

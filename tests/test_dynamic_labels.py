@@ -14,6 +14,7 @@ import gzip
 import nibabel as nib
 import numpy as np
 import pytest
+from volume_fixture import reference_mask
 
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Project, Snapshot
@@ -49,7 +50,13 @@ def test_empty_project_adds_targets_without_changing_existing_masks_or_models(cl
             return Prediction(mask)
 
     http.app.state.services.models.providers[model["provider"]] = Segmenter()
-    context = {"asset_id": asset["id"], "slice": {"axis": 2, "index": 1, "window": [0, 1]}}
+    # The model is the one selected in the viewer: a hosted model is never chosen for
+    # the person.
+    context = {
+        "asset_id": asset["id"],
+        "model_id": model["id"],
+        "slice": {"axis": 2, "index": 1, "window": [0, 1]},
+    }
     reply = client.post(
         prefix + "/assistant", {"message": "annotate spleen on this slice", "context": context}
     )
@@ -107,7 +114,7 @@ def test_label_scoped_snapshot_keeps_existing_accepted_work_eligible(client, htt
     service = http.app.state.services
     project_id = setup["project_id"]
     asset = next(a for a in assets if a["split"] == "train")
-    reference = client.get(f"/api/assets/{asset['id']}/fixture")["mask"]
+    reference = reference_mask(asset["id"])
     annotation = client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "mask": reference, "covered_labels": [0, 1, 2]},
@@ -147,6 +154,6 @@ def test_duplicate_new_targets_preserve_unique_project_labels(client, http):
     assert identifiers == [1, 2]
     assert [label.name for label in updated.labels] == ["Background", "Kidney", "Liver"]
     assert store.get(Project, project["id"]) == updated
-    with pytest.raises(DomainError, match="Structure names"):
+    with pytest.raises(DomainError, match="1 to 80 characters"):
         resolve_labels(store, project["id"], ["Spleen", " "], model["id"])
     assert store.get(Project, project["id"]) == updated

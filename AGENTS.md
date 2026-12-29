@@ -16,7 +16,7 @@ Read [README.md](README.md) for setup and [docs/implementation.md](docs/implemen
 - Use the uv workspace. Providers and clients must not import server code.
 - Protect user annotations and viewer drafts. Use disposable workspaces for mutation tests; never run a second server against an active workspace.
 - Keep credentials out of code, chat and docs. Use environment references or the credential store. Do not invoke paid models without a specific authorized need.
-- Keep README commands runnable and the synthetic demo clearly identified.
+- Keep README commands runnable.
 - Do not hard-wrap Markdown prose; let the reader or editor wrap it. Keep a blank line between example prompts.
 - Update the relevant guide when behavior changes. Avoid session handoffs, process IDs, machine-specific state and dated test-count summaries in project docs.
 

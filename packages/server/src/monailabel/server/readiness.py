@@ -56,7 +56,9 @@ def describe_run(
         if source.group_id in groups or source.image_key in keys:
             return "Reserved for evaluation"
         if not source.annotation_id:
-            return "No submission"
+            # A whole slide is submitted by region and never has a submission of its own.
+            slide = isinstance(source.source, Asset) and source.source.slide is not None
+            return "No accepted region covers the selected labels" if slide else "No submission"
         if isinstance(source.source, Asset):
             annotation = session.get(Annotation, source.annotation_id)
             if not annotation.regions:

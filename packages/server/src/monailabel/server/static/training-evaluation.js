@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc } from "./ui.js";
+import { counted, groupName, escapeHTML as esc } from "./ui.js";
 
 export function trainingEvaluation(form, { state, learner }) {
   const record = state.modelSplits.find((s) => s.learner_id === learner.id);
@@ -74,7 +74,7 @@ export function showModelSplit({ state, modal }, learnerId) {
     ? sources.filter((a) => fixed.member_groups.includes(a.group_id))
     : rows(record.validation_groups, record.validation_image_keys);
   const list = (name, assets) =>
-    `<details ${name === "Evaluation" ? "open" : ""}><summary>${name} · ${assets.length} source cases</summary><ul>${assets.map((a) => `<li>${esc(a.name)} <small>${esc(a.group_id)}</small></li>`).join("")}</ul></details>`;
+    `<details ${name === "Evaluation" ? "open" : ""}><summary>${name} · ${counted(assets.length, "source case")}</summary><ul>${assets.map((a) => `<li>${esc(a.name)} <small>${esc(groupName(a.group_id))}</small></li>`).join("")}</ul></details>`;
   modal(
     `${learner.name} · Evaluation set`,
     `<p>${fixed ? `${esc(fixed.name)} · Fixed` : record.validation_mode === "none" ? "Training without evaluation · Existing held-out cases stay excluded" : `Percentage-based · ${record.validation_percentage}% · Only for this model`}</p>${list("Evaluation", validation)}${list("Training", training)}`,

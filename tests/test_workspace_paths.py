@@ -71,20 +71,24 @@ def test_explicit_workspace_and_cache_overrides(isolated_paths, monkeypatch):
 
 def test_clearing_stopped_workspace_returns_to_first_setup(isolated_paths):
     workspace = configure_workspace(None)
-    with TestClient(create_app(chat_provider=ScriptedChat())) as client:
+    with TestClient(
+        create_app(chat_provider=ScriptedChat()), client=("127.0.0.1", 50000)
+    ) as client:
         assert (
             client.post(
                 "/api/auth/setup", json={"username": "before", "password": "before-reset-password"}
             ).status_code
             == 201
         )
-        assert client.post("/api/demo").status_code == 201
+        assert client.post("/api/projects", json={"name": "Before"}).status_code == 201
         assert client.get("/api/projects").json()
     cache = workspace / ".cache" / "datasets"
     cache.mkdir(parents=True)
     (cache / "download.zip").write_bytes(b"cached fixture")
     shutil.rmtree(workspace)
-    with TestClient(create_app(chat_provider=ScriptedChat())) as client:
+    with TestClient(
+        create_app(chat_provider=ScriptedChat()), client=("127.0.0.1", 50000)
+    ) as client:
         assert (
             client.post(
                 "/api/auth/setup", json={"username": "after", "password": "after-reset-password"}

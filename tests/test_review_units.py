@@ -148,7 +148,6 @@ def train_small_unet(client, http, project_id):
                 "steps_per_epoch": 2,
                 "patch_size": 16,
                 "channels": [4, 8, 16, 32],
-                "device": "cpu",
             },
         },
     )

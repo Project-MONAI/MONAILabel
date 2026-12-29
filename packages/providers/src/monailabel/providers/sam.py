@@ -9,9 +9,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pinned local SAM capabilities and provenance; no tensor-framework imports."""
+"""Pinned local SAM capabilities and provenance; no tensor-framework imports.
 
+Scoring a prompted model needs prompts. `box-v1` derives them from the accepted
+reference so that a fine-tuned version and its base are measured identically.
+"""
+
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from monailabel.core.errors import DomainError
+
+# One inclusive box around each reference structure on each 2D image or K slice.
+# No points and no jitter; the box is the only thing taken from the reference.
+PROMPT_PROTOCOL = "box-v1"
+# Volumes without a fixed window are displayed between these percentiles of all voxels.
+WINDOW_PERCENTILES = (0.5, 99.5)
 
 
 @dataclass(frozen=True)
@@ -45,3 +61,65 @@ MODELS = {
         True,
     ),
 }
+
+
+def propagation_refusal(provider: str, name: str) -> str:
+    """Why a fine-tuned version does not propagate, and which model does."""
+    return (
+        f"{name} is a fine-tuned version and segments one image, region, frame or slice "
+        f"at a time. Use {MODELS[provider].name} to propagate through a volume or video."
+    )
+
+
+# Said before a run is queued and again by the trainer, which sees the arrays themselves.
+VOLUME_TRAINING_ONLY = (
+    "This model reads medical volumes. Fine-tune SAM 2.1 on 2D images, regions and video frames."
+)
+
+
+def volume_scoring_only(name: str) -> str:
+    """Why a volume-only model cannot be scored on 2D references."""
+    return f"{name} reads medical volumes; these cases are 2D images."
+
+
+def display_window(
+    volume: np.ndarray[Any, Any], window: list[float] | tuple[float, float] | None
+) -> tuple[float, float]:
+    """The intensity range shown to the model: a fixed window, else the volume's percentiles."""
+    if window is not None:
+        return float(window[0]), float(window[1])
+    low, high = (float(value) for value in np.percentile(volume, WINDOW_PERCENTILES))
+    return low, high if high > low else low + 1
+
+
+def windowed(
+    plane: np.ndarray[Any, Any], low: float, high: float
+) -> np.ndarray[Any, np.dtype[np.float32]]:
+    """A slice in [0, 1] at a display window, as the viewer sends a selected slice."""
+    scaled = (plane.astype(np.float32) - low) / (high - low)
+    return np.asarray(np.clip(scaled, 0, 1), dtype=np.float32)
+
+
+def planes(
+    image: np.ndarray[Any, Any], window: list[float] | tuple[float, float] | None
+) -> Iterator[tuple[int | None, np.ndarray[Any, np.dtype[np.float32]]]]:
+    """Yield the 2D images a prompt applies to: the image itself, or a volume's K slices."""
+    if image.ndim == 3:
+        yield None, np.asarray(image, dtype=np.float32)
+        return
+    if image.ndim != 4 or image.shape[-1] != 1:
+        raise DomainError("Prompted models read 2D images or single-channel volumes.")
+    low, high = display_window(image, window)
+    for index in range(image.shape[2]):
+        yield index, windowed(image[:, :, index], low, high)
+
+
+def tight_box(target: np.ndarray[Any, np.dtype[np.bool_]]) -> list[list[float]] | None:
+    """Inclusive `[[row, column], [row, column]]` corners of a 2D structure; None when absent."""
+    rows, columns = np.nonzero(target)
+    if not len(rows):
+        return None
+    return [
+        [float(rows.min()), float(columns.min())],
+        [float(rows.max()), float(columns.max())],
+    ]

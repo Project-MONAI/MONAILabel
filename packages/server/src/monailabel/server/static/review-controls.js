@@ -17,6 +17,14 @@ import { reviewItems } from "./review-items.js";
 export const mayReview = (state) =>
   state.roles.includes("manager") || state.roles.includes("reviewer");
 
+// A project can require that nobody reviews a revision they submitted. The
+// server refuses such a decision; the page says why instead of offering it.
+export const DIFFERENT_REVIEWER =
+  "You submitted this revision. This project requires a different reviewer.";
+export const ownSubmission = (state, item) =>
+  Boolean(state.project?.different_reviewer_required) &&
+  Boolean(state.ownSubmissions?.has(item.annotation_id));
+
 const decisions = {
   accepted: "Good",
   changes_requested: "Needs changes",
@@ -43,6 +51,17 @@ export async function reviewAction(verdict, ui, preview = null) {
     : state.selectedReviews;
   const assets = reviewItems(state).filter((a) => targets.has(a.annotation_id));
   if (!assets.length) throw new Error("Select saved annotations to review.");
+  const own = assets.filter((a) => ownSubmission(state, a));
+  if (own.length) {
+    const names = own
+      .slice(0, 3)
+      .map((a) => a.name)
+      .join(", ");
+    const more = own.length > 3 ? ` and ${own.length - 3} more` : "";
+    throw new Error(
+      `This project requires a different reviewer. You submitted ${own.length} of the ${assets.length} selected: ${names}${more}. Leave ${own.length === 1 ? "it" : "them"} for another reviewer.`,
+    );
+  }
   const items = assets.map((a) => ({
     annotation_id: a.annotation_id,
     decision_id: latestDecision(a)?.id || null,
@@ -68,9 +87,13 @@ export async function reviewAction(verdict, ui, preview = null) {
       `${result.length} review${result.length === 1 ? "" : "s"} marked ${label}.`,
     );
   };
-  if (preview || verdict === "changes_requested") {
-    const summary = preview
-      ? `<p>Check each saved revision before applying this decision. Close to leave all reviews unchanged.</p>
+  // The selection persists across pages and filters. Only one row that is on
+  // screen, chosen with the pointer, is decided without showing its targets.
+  const hidden = assets.filter((a) => !ui.visible?.has(a.annotation_id)).length;
+  const listed = preview || assets.length > 1 || hidden;
+  if (listed || ui.confirm || verdict === "changes_requested") {
+    const summary = listed
+      ? `<p>${preview ? "Check each saved revision before applying this decision." : hidden ? `This decision applies to every selected review, including ${hidden} not shown on this page.` : "This decision applies to every selected review."} Close to leave all reviews unchanged.</p>${preview?.note ? `<p class="muted" data-review-note>${esc(preview.note)}</p>` : ""}
         <ul class="review-targets">${assets.map((a) => `<li>${esc(a.name)} · Revision ${a.revision} · ${decisions[latestDecision(a)?.verdict || "pending"]}</li>`).join("")}</ul>`
       : "";
     return modal(
@@ -78,7 +101,11 @@ export async function reviewAction(verdict, ui, preview = null) {
       summary +
         `<label>Review comment (optional)<textarea name="comment" maxlength="4000" rows="3">${esc(preview?.comment || "")}</textarea></label>`,
       (form) => apply(form.get("comment") || ""),
-      preview ? `Confirm ${label}` : "Mark needs changes",
+      preview
+        ? `Confirm ${label}`
+        : verdict === "changes_requested"
+          ? "Mark needs changes"
+          : `Mark as ${label}`,
     );
   }
   await apply("");

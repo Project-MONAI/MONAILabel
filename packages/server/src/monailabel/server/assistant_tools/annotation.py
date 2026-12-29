@@ -11,6 +11,7 @@
 
 """Annotation tools accept structured intent; geometry comes only from the viewer."""
 
+import re
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -27,12 +28,30 @@ from monailabel.core.models import (
     LabelColorsUpdate,
     RoiRequest,
 )
+from monailabel.core.text import counted
 from monailabel.core.tiling import image_tiles
 from monailabel.providers.spatial import capabilities
 from monailabel.server.labels import resolve_labels, update_colors
+from monailabel.server.selection import remote_model
 
-from .base import ToolContext, ToolRegistry, require_clear
+from .base import (
+    ToolContext,
+    ToolRegistry,
+    asks_preview,
+    asks_submission,
+    mentions_model,
+    require_clear,
+)
 from .spatial import prompt_for
+from .workspace import generate_masks
+
+# The words with which a person asks for more than the slice in view.
+WHOLE_VOLUME = re.compile(
+    r"\b(?:volumes?|whole|entire|full|3-?d|every slice|each slice|throughout|"
+    r"all (?:the |of the |\d+ )?slices)\b",
+    re.IGNORECASE,
+)
+NAMED_SLICE = re.compile(r"\bslice\b", re.IGNORECASE)
 
 
 class AnnotationArgs(Contract):
@@ -66,10 +85,15 @@ class BatchAnnotationArgs(Contract):
     limit: int = Field(
         default=5, ge=1, le=100, description="Number of unannotated images, in dataset order."
     )
-    targets: list[str] = Field(default_factory=list, max_length=31)
+    targets: list[str] = Field(
+        default_factory=list,
+        max_length=31,
+        description="Label names the user said. They need not be labels of the project yet.",
+    )
     model_id: str | None = None
     model_name: str | None = Field(
-        default=None, description="Exact available name of the explicitly requested model."
+        default=None,
+        description="Exact available name of the model the user named. Omit when none was named.",
     )
     submit_for_review: bool = Field(
         default=False,
@@ -150,7 +174,7 @@ def register(registry: ToolRegistry) -> None:
     registry.add(
         "annotate",
         (
-            "Segment structures in the current sample with an annotation "
+            "Segment labels in the current sample with an annotation "
             "model. Full means all slices/whole image. Uses exact viewer "
             "crop for selected_region, no tiling. Current_slice needs a "
             "viewer slice."
@@ -167,7 +191,12 @@ def register(registry: ToolRegistry) -> None:
             "evaluation-only data and existing annotations/proposals. Use for 'run segmentation "
             "for first 5 images and submit them for review', with submit_for_review=true. "
             "Runs full images/volumes without opening a viewer; needs no current sample. "
-            "This job performs inference and optional submission together, never accepts reviews.",
+            "This job performs inference and optional submission together, never accepts reviews. "
+            "targets are the label names the user said; a name that is new to the project "
+            "becomes a label. Never ask which images: the count is enough. The job starts "
+            "only with a model the user named in model_name. With none named, never choose "
+            "one and never ask for one: call this tool without model_name, and it opens "
+            "Generate masks for the user to choose the model.",
             BatchAnnotationArgs,
             lambda a: annotate_batch(ctx, a),
             action="annotate",
@@ -245,6 +274,9 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
         if label.id and (not context.label_ids or label.id in context.label_ids)
     ]
     model_id = ctx.model_id(args.model_id, args.model_name, targets=targets)
+    if model_id:
+        # Before a named target can become a label of the project.
+        ctx.require_chosen(service.models.get(project.id, model_id))
     scope = args.scope
     if scope == "auto":
         scope = (
@@ -271,7 +303,7 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
     else:
         labels = context.label_ids or [label.id for label in project.labels if label.id]
     if not labels:
-        raise DomainError("Name a structure to annotate, for example spleen or liver.")
+        raise DomainError("Name a label to annotate, for example spleen or liver.")
     model_ids = {
         model_id or project.defaults.get(label) or project.annotation_model_id for label in labels
     }
@@ -285,7 +317,20 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
             data={"form": "model"},
         )
     models = [service.models.get(project.id, str(identifier)) for identifier in model_ids]
+    ctx.require_chosen(*models)
     spatial = any(service.models.requires_spatial(m) for m in models)
+    # A model that reads one slice at a time annotates a volume with one request per
+    # slice. The planner's guess must not send them all: the slice in view is annotated
+    # unless the person asked for the volume in their own words.
+    slice_wise = not spatial and any(service.models.requires_2d(m) for m in models)
+    if (
+        scope == "full"
+        and asset.kind == "volume3d"
+        and context.slice is not None
+        and slice_wise
+        and not WHOLE_VOLUME.search(ctx.message)
+    ):
+        scope = "current_slice"
     is_slice = scope == "current_slice"
     slice_volume = (
         scope == "full"
@@ -326,12 +371,32 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
             spatial_prompt=spatial_prompt,
         ),
     )
+    slices = asset.spatial_shape[context.slice.axis] if slice_volume and context.slice else 0
+    # Said where one slice of several was annotated without the request naming a slice:
+    # how to get them all, and what that costs with a model that reads single slices.
+    others = (
+        asset.spatial_shape[context.slice.axis]
+        if is_slice
+        and context.slice
+        and asset.kind == "volume3d"
+        and not spatial
+        and not NAMED_SLICE.search(ctx.message)
+        else 0
+    )
+    whole = (
+        f" Ask for the whole volume to annotate all {others} slices"
+        + (", one request per slice." if slice_wise else ".")
+        if others > 1
+        else ""
+    )
     description = (
         f"the selected {region.width} × {region.height} pixel region as one crop, without tiling"
         if region
         else "the volume using your spatial prompts"
         if slice_volume and spatial
-        else f"all {asset.spatial_shape[context.slice.axis]} slices, one request per slice"
+        else "the only slice"
+        if slices == 1
+        else f"all {slices} slices, one request per slice"
         if slice_volume and context.slice
         else "the selected slice"
         if is_slice
@@ -340,7 +405,7 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
     if tiling:
         count = len(image_tiles(asset.spatial_shape[0], asset.spatial_shape[1], tiling))
         description += (
-            f" in {count} native-resolution tiles, up to {tiling.tile_size} "
+            f" in {counted(count, 'native-resolution tile')}, up to {tiling.tile_size} "
             f"× {tiling.tile_size} pixels"
         )
     return AssistantReply(
@@ -348,7 +413,7 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
         job_id=job.id,
         message=(
             f"Annotating {description} using {', '.join(m.name for m in models)}. "
-            f"You can cancel this job."
+            f"You can cancel this job.{whole}"
         ),
         data={"project": project.model_dump(mode="json")},
     )
@@ -356,22 +421,49 @@ def annotate(ctx: ToolContext, args: AnnotationArgs) -> AssistantReply:
 
 def annotate_batch(ctx: ToolContext, args: BatchAnnotationArgs) -> AssistantReply:
     project, service = ctx.project, ctx.service
-    if args.submit_for_review:
+    # Like a single submission, a batch is sent to review only on the user's own words.
+    submit = args.submit_for_review and asks_submission(ctx.message)
+    if submit:
         service.auth.require(ctx.user, project.id, "edit")
-    model_id = ctx.model_id(args.model_id, args.model_name)
+    # Chat starts a batch only with the model that the user's own words name. The
+    # project's default, a model that only the planner proposes and a name that no model
+    # here has are not that: the person chooses the model in Generate masks.
+    asked, missing = None, None
+    if args.model_id or args.model_name:
+        try:
+            proposed = ctx.model_id(args.model_id, args.model_name)
+        except DomainError as error:
+            if error.code != "invalid_model_selection":
+                raise
+            proposed, missing = None, args.model_name
+        candidate = service.models.get(project.id, proposed) if proposed else None
+        if candidate and mentions_model(ctx.message, candidate):
+            asked = candidate
+    if asked is None or remote_model(asked) or asks_preview(ctx.message):
+        # A hosted model that the user named waits for the approval the plan requires.
+        return generate_masks(
+            ctx,
+            args.targets,
+            args.limit,
+            model=asked,
+            missing=missing,
+            note="The masks appear in My Work, where you send them to review."
+            if asks_submission(ctx.message)
+            else "",
+        )
     if args.targets:
-        project, labels = resolve_labels(service.store, project.id, args.targets, model_id)
+        project, labels = resolve_labels(service.store, project.id, args.targets, asked.id)
     else:
         labels = ctx.context.label_ids or [label.id for label in project.labels if label.id]
     if not labels:
-        raise DomainError("Name a structure to annotate, for example spleen or liver.")
+        raise DomainError("Name a label to annotate, for example spleen or liver.")
     job = service.batch_annotations.start(
         project.id,
         BatchAnnotateRequest(
             limit=args.limit,
-            model_id=model_id,
+            model_id=asked.id,
             label_ids=labels,
-            submit_for_review=args.submit_for_review,
+            submit_for_review=submit,
             prompt=project.instructions + "\n" + ctx.message,
         ),
         ctx.user.id,
@@ -380,14 +472,20 @@ def annotate_batch(ctx: ToolContext, args: BatchAnnotationArgs) -> AssistantRepl
     assert isinstance(selected, list)
     destination = (
         "submit the results to Reviews as pending"
+        if submit
+        else "save proposals for viewer review; say “submit for review” to send results to Reviews"
         if args.submit_for_review
         else "save proposals for viewer review"
     )
     return AssistantReply(
         assistant="annotation",
         job_id=job.id,
-        message=f"Segmenting the first {len(selected)} eligible images in dataset order. "
-        f"I will {destination}. Evaluation-only cases and existing annotations are skipped. "
+        message=(
+            "Segmenting the first eligible image in dataset order. "
+            if len(selected) == 1
+            else f"Segmenting the first {len(selected)} eligible images in dataset order. "
+        )
+        + f"I will {destination}. Evaluation-only cases and existing annotations are skipped. "
         "You can follow progress or cancel in Activity.",
         data={"project": project.model_dump(mode="json")},
     )
@@ -395,6 +493,7 @@ def annotate_batch(ctx: ToolContext, args: BatchAnnotationArgs) -> AssistantRepl
 
 def locate(ctx: ToolContext, args: RegionArgs) -> AssistantReply:
     asset, context, model = ctx.asset, ctx.context, ctx.model(args.model_id)
+    ctx.require_chosen(model)
     if asset.kind != "volume3d" or context.slice is None:
         raise DomainError("Open the volume in Slicer or OHIF to send its slice context.")
     request: BoxRequest
@@ -411,9 +510,11 @@ def locate(ctx: ToolContext, args: RegionArgs) -> AssistantReply:
             slice=context.slice.model_copy(update={"index": args.first_slice - 1}),
             end_index=args.last_slice - 1,
         )
-        message = (
-            f"Locating {args.target} with {model.name} "
-            f"on each of {args.last_slice - args.first_slice + 1} "
+        # A range of one slice is that slice: there is no "each" and nothing to combine.
+        message = f"Locating {args.target} with {model.name} " + (
+            f"on slice {args.first_slice} (numbered from 1). Its bounds form an editable 3D ROI."
+            if args.first_slice == args.last_slice
+            else f"on each of {args.last_slice - args.first_slice + 1} "
             f"slices ({args.first_slice}–{args.last_slice}, numbered from "
             f"1, inclusive). Their combined bounds form an editable 3D ROI."
         )
@@ -563,12 +664,12 @@ def classify(ctx: ToolContext, args: ClassifyArgs) -> AssistantReply:
                 "client_action": "configure_classification",
                 "categories": list(args.categories),
                 "selected_only": args.selected_only,
-                "model_id": args.model_id,
+                "model_id": ctx.named_model(args.model_id),
             },
         )
     classification = ctx.context.classification.model_copy(
         update={
-            "model_id": args.model_id
+            "model_id": ctx.named_model(args.model_id)
             or ctx.context.model_id
             or ctx.context.classification.model_id,
             "prompt": ctx.message,
@@ -579,7 +680,7 @@ def classify(ctx: ToolContext, args: ClassifyArgs) -> AssistantReply:
         assistant="annotation",
         job_id=job.id,
         message=(
-            f"Classifying {len(classification.objects)} annotated objects "
+            f"Classifying {counted(len(classification.objects), 'annotated object')} "
             f"into {', '.join(classification.categories)}. Uncertain objects "
             f"may be left unclassified. This creates editable candidate "
             f"classifications; you can cancel the job."

@@ -11,6 +11,8 @@
 
 """Dataset choices expose labels, grouping and license terms in a real browser."""
 
+import re
+
 import pytest
 from conftest import VideoStack
 
@@ -47,7 +49,7 @@ def test_template_terms_and_import_choices(tmp_path):
                 expect(form).to_contain_text("CC BY 4.0")
                 expect(form).to_contain_text("Naylor")
                 expect(form).to_contain_text("11 published patient groups")
-                expect(form.get_by_role("link", name="Labels and structures")).to_have_attribute(
+                expect(form.get_by_role("link", name="List of labels")).to_have_attribute(
                     "href", "https://zenodo.org/records/1175282"
                 )
                 form.locator('[name="split"]').select_option("validation")
@@ -64,7 +66,7 @@ def test_template_terms_and_import_choices(tmp_path):
                 form.locator('[name="template_id"]').select_option("kvasir-instrument")
                 expect(form).to_contain_text("commercial use requires prior written permission")
                 expect(form).to_contain_text("no patient/procedure mapping")
-                expect(form.get_by_role("link", name="Labels and structures")).to_have_attribute(
+                expect(form.get_by_role("link", name="List of labels")).to_have_attribute(
                     "href", "https://datasets.simula.no/kvasir-instrument/"
                 )
                 expect(form.get_by_role("link", name="Usage terms")).to_have_attribute(
@@ -181,7 +183,9 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                 assert logo.evaluate(
                     "async image => { await image.decode(); return image.naturalWidth > 0; }"
                 )
-                expect(cards.filter(has_text="GPT-6 Astra")).to_contain_text("Default")
+                # No model is marked as a default.
+                expect(cards.filter(has_text="GPT-6 Astra")).to_have_count(1)
+                expect(page.locator("#content .badge.Default")).to_have_count(0)
                 for width in (1600, 1100, 390):
                     page.set_viewport_size({"width": width, "height": 1100})
                     if width == 390:
@@ -190,10 +194,18 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                         )
                         assert not page.locator("#workspace main").evaluate("main=>main.inert")
                     sizes = cards.evaluate_all(
-                        "cards => cards.map(card => ({w: card.offsetWidth, h: card.offsetHeight}))"
+                        """cards => cards.map(card => ({
+                          w: card.offsetWidth, h: card.offsetHeight,
+                          top: Math.round(card.getBoundingClientRect().top),
+                        }))"""
                     )
                     assert max(s["w"] for s in sizes) - min(s["w"] for s in sizes) <= 1
-                    assert max(s["h"] for s in sizes) - min(s["h"] for s in sizes) <= 1
+                    # A card is as tall as what it says, and as the tallest card of its row.
+                    rows: dict[int, list[int]] = {}
+                    for size in sizes:
+                        rows.setdefault(size["top"], []).append(size["h"])
+                    assert all(max(row) - min(row) <= 1 for row in rows.values()), rows
+                    assert min(s["h"] for s in sizes) >= 176
                     assert page.evaluate(
                         "document.documentElement.scrollWidth <= window.innerWidth"
                     )
@@ -203,14 +215,22 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                     card = page.locator("article[data-model-id]").filter(
                         has=page.get_by_role("heading", name=name, exact=True)
                     )
-                    expect(card).to_contain_text(f"{count} structures")
+                    expect(card).to_contain_text(f"{count} labels")
                     expect(card).to_contain_text("3 mm")
-                    card.locator("summary").click()
-                    expect(card).to_contain_text("Apache-2.0")
-                    card.get_by_role("button", name=f"Supported structures · {count}").click()
-                    page.locator("#target-search").fill("liver")
-                    expect(page.locator("#target-results")).to_contain_text("Liver")
-                    page.get_by_role("button", name="Done", exact=True).click()
+                    # The model's window has its terms and every label it segments.
+                    card.get_by_role("button", name=f"Details of {name}", exact=True).click()
+                    window = page.locator("#dialog.model-window")
+                    expect(window).to_contain_text("Apache-2.0")
+                    listed = window.locator(".catalog [data-label-count]")
+                    expect(listed).to_have_text(str(count))
+                    expect(window.locator(".label-catalog li")).to_have_count(count)
+                    window.get_by_role("searchbox", name="Find a label").fill("liver")
+                    expect(listed).to_have_text(re.compile(rf"^[1-9]\d* of {count}$"))
+                    expect(window.locator(".label-catalog li:not([hidden])").first).to_contain_text(
+                        "iver"
+                    )
+                    window.get_by_role("button", name="Done", exact=True).click()
+                    expect(page.locator("#dialog")).not_to_be_visible()
                 card.get_by_role("button", name="Create project model").click()
                 form = page.locator("#action-form")
                 form.get_by_label("Model name", exact=True).fill("MRI specialist")
@@ -229,7 +249,7 @@ def test_totalsegmentator_models_and_training_setup(tmp_path):
                 form.locator('[name="template_id"]').select_option("totalsegmentator-mr")
                 expect(form).to_contain_text("CC BY 4.0")
                 expect(form).to_contain_text("5.1 GB")
-                expect(form.get_by_role("link", name="Labels and structures")).to_have_attribute(
+                expect(form.get_by_role("link", name="List of labels")).to_have_attribute(
                     "href", "https://github.com/wasserth/TotalSegmentator#class-details"
                 )
                 form.locator('[name="include_masks"]').select_option("yes")

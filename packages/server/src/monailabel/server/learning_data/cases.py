@@ -22,7 +22,7 @@ from monailabel.core.models import (
     VideoFrameSource,
 )
 from monailabel.core.review_units import FrameScope, RegionScope, ReviewUnit, UnitAnnotation
-from monailabel.core.video import VideoAsset, VideoMetadata
+from monailabel.core.video import TrackDocument, VideoAsset, VideoMetadata
 from monailabel.server.storage import Artifacts, Session
 
 
@@ -110,6 +110,7 @@ def unit_samples(
     decisions: dict[str, ReviewDecision],
 ) -> list[Sample]:
     result = []
+    untracked: dict[str, set[int]] = {}
     for annotation, decision in accepted_units(session, case, required, decisions):
         sample = Sample(
             asset_id=case.id,
@@ -123,10 +124,21 @@ def unit_samples(
             unit_id=annotation.unit_id,
         )
         if isinstance(annotation.scope, RegionScope):
-            result.append(sample.model_copy(update={"image_region": annotation.scope.region}))
+            slide = isinstance(case.source, Asset) and case.source.slide is not None
+            result.append(
+                sample.model_copy(update={"image_region": annotation.scope.region, "slide": slide})
+            )
         elif isinstance(annotation.scope, FrameScope) and isinstance(case.source, VideoAsset):
             metadata = VideoMetadata.model_validate_json(artifacts.read(case.source.metadata_key))
+            if annotation.mask_key not in untracked:
+                untracked[annotation.mask_key] = TrackDocument.model_validate_json(
+                    artifacts.read(annotation.mask_key)
+                ).untracked()
             for frame in range(annotation.scope.start, annotation.scope.stop):
+                # Where a tracker lost a target the object is unknown, not background, so
+                # accepting the range around it does not make those frames training data.
+                if frame in untracked[annotation.mask_key]:
+                    continue
                 result.append(
                     sample.model_copy(
                         update={

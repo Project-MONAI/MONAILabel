@@ -28,9 +28,34 @@ import {
   checkSpatial,
 } from "./spatial-hints";
 import { mergeMask } from "./masks";
-import { clearMask } from "./segmentation-edits";
+import { showChange } from "./review-overlays";
+import ReviewAids from "./ReviewAids";
+import { coverageEdit, editHeader, heldLabels } from "./review-aids";
+import { acceptanceHeader, measured, submissionPath } from "./correction-time";
+import { settled, standingProposal } from "./drafts";
+import { openNextSample } from "./next-sample";
+import { STROKE_TOOL, STROKES, inputKey } from "./stroke-hints";
+import {
+  describeDecision,
+  loadDecision,
+  mayDecide,
+  sendDecision,
+} from "./review-decisions";
+import {
+  clearMask,
+  remember,
+  resultVoxels,
+  revert,
+} from "./segmentation-edits";
 import { initializeAnnotation } from "./initialize";
+import {
+  fieldShortcut,
+  runShortcut,
+  shortcutHint,
+  stepTarget,
+} from "./shortcuts";
 import SubmissionComplete from "./SubmissionComplete";
+import { modelEntries, targetColor, versionDay } from "./model-menu";
 
 function InteractionIcon({ name }) {
   return (
@@ -53,7 +78,7 @@ function InteractionIcon({ name }) {
   );
 }
 
-export default function Panel({ servicesManager }) {
+export default function Panel({ servicesManager, hotkeysManager }) {
   const assetId = new URLSearchParams(location.search).get("assetId");
   const reviewMode =
     new URLSearchParams(location.search).get("mode") === "review";
@@ -64,6 +89,7 @@ export default function Panel({ servicesManager }) {
   const [selected, setSelected] = usePanelState(session, "selected", "");
   const [busy, setBusy] = usePanelState(session, "busy", false);
   const [jobStatus, setJobStatus] = usePanelState(session, "jobStatus", "");
+  const [aidsStatus] = usePanelState(session, "aidsStatus", "");
   const [draft] = usePanelState(session, "draft", null);
   const [ready] = usePanelState(session, "ready", false);
   const [loadError] = usePanelState(session, "loadError", "");
@@ -75,6 +101,9 @@ export default function Panel({ servicesManager }) {
   );
   const [permission] = usePanelState(session, "permission", false);
   const [canReview] = usePanelState(session, "canReview", false);
+  const deciding = mayDecide(reviewMode, canReview);
+  // undefined: the latest review decision could not be read.
+  const [decision, setDecision] = usePanelState(session, "decision", null);
   const [reviewComment, setReviewComment] = usePanelState(
     session,
     "reviewComment",
@@ -89,6 +118,7 @@ export default function Panel({ servicesManager }) {
     "hintScope",
     "current_slice",
   );
+  const [maskVisible] = usePanelState(session, "maskVisible", true);
   const [voiceState, setVoiceState] = useState("idle");
   const [voiceNote, setVoiceNote] = useState("");
   const [voiceAvailable, setVoiceAvailable] = useState(false);
@@ -136,8 +166,11 @@ export default function Panel({ servicesManager }) {
     return () => window.removeEventListener("keydown", stop, true);
   }, [session, servicesManager]);
   const messagesEnd = useRef(null);
+  // The line that greets a sample leaves the body at its top, where the
+  // model is chosen. Every later message is brought into view.
   useEffect(() => {
-    messagesEnd.current?.scrollIntoView({ block: "nearest" });
+    if (messages.length > 1)
+      messagesEnd.current?.scrollIntoView({ block: "nearest" });
   }, [messages]);
   const state = session.state;
   const project = state.current?.project;
@@ -170,25 +203,37 @@ export default function Panel({ servicesManager }) {
     model?.annotation_scopes ||
     model?.interaction?.output_scopes || ["current_slice", "full"];
   const selectedModel = models.find((m) => m.id === selected);
+  // A trained model is listed once. Its entry stands for the version chosen in the
+  // Version menu beside it: the newest, until another is chosen.
+  const remembered = useRef({});
+  const entries = modelEntries(models, selected, remembered.current);
+  const entry = entries.find((item) => item.chosen.id === selected);
+  if (entry) remembered.current[entry.key] = selected;
+  const targetDot = targetColor(
+    interaction.target,
+    state.current.project?.labels,
+    selectedModel,
+  );
   const specification = selectedModel?.interaction;
   const activateMode = (
     mode,
     target = interaction.target,
     model = selectedModel,
   ) => {
-    const kind = mode === "box" ? "box" : mode + "_point";
+    const stroke = STROKES[mode];
     if (mode !== "navigate" && !target.trim())
       throw new Error("Choose or type a target label before placing hints.");
-    if (mode !== "navigate" && !model?.interaction?.inputs?.[kind])
+    if (mode !== "navigate" && !model?.interaction?.inputs?.[inputKey(mode)])
       throw new Error("The selected model does not accept this input.");
     if (mode === "navigate") navigateHints(servicesManager.services);
     else
       drawHint(
         servicesManager.services,
-        mode === "box" ? "RectangleROI" : "Probe",
+        stroke ? STROKE_TOOL : mode === "box" ? "RectangleROI" : "Probe",
         state.current.asset,
-        mode !== "negative",
+        stroke ? stroke.positive : mode !== "negative",
         target,
+        stroke ? mode : null,
       );
     showHintTarget(
       servicesManager.services,
@@ -197,19 +242,22 @@ export default function Panel({ servicesManager }) {
     );
     setInteraction({ mode, target });
   };
+  const targetNames =
+    selectedModel?.supported_targets ??
+    (state.current.project?.labels || [])
+      .filter((label) => label.id)
+      .map((label) => label.name);
+  const chooseTarget = (target) => {
+    navigateHints(servicesManager.services);
+    showHintTarget(servicesManager.services, state.current.asset, target);
+    setInteraction({ ...interaction, mode: "navigate", target });
+  };
+  // Tooltip, announced keys and the hook OHIF's hotkey presses.
+  const shortcut = (action, tooltip) =>
+    shortcutHint(hotkeysManager, action, tooltip);
   const initialize = async () => {
     if (!(await initializeAnnotation(state.current, api)))
       throw new Error("Wait for the source image to finish loading.");
-  };
-  const remember = (mask) => {
-    const s = state.current;
-    s.undo.push(mask);
-    s.redo = [];
-    while (
-      s.undo.length > 5 ||
-      s.undo.reduce((sum, item) => sum + item.length, 0) > 128 * 1024 ** 2
-    )
-      s.undo.shift();
   };
   const send = (spatial = false, outputScope = hintScope) =>
     run(async () => {
@@ -245,11 +293,13 @@ export default function Panel({ servicesManager }) {
           "box",
           "edit_spatial_prompts",
           "set_interaction_mode",
+          // This build draws scribbles and lassos.
+          "stroke_prompts",
           "clear_segments",
           "undo",
           "redo",
           ...(!reviewMode && permission ? ["submit"] : []),
-          ...(canReview ? ["review_annotation"] : []),
+          ...(deciding ? ["review_annotation"] : []),
         ],
       };
       context.spatial_objects = spatialObjects(
@@ -361,12 +411,8 @@ export default function Panel({ servicesManager }) {
         }
         if (!["undo", "redo"].includes(edit.operation))
           throw new Error("Unsupported viewer action.");
-        const from = edit.operation === "undo" ? s.undo : s.redo;
-        const to = edit.operation === "undo" ? s.redo : s.undo;
-        if (!from.length)
-          throw new Error("No assistant change to " + edit.operation + ".");
-        to.push(s.transfer.read());
-        s.transfer.write(from.pop());
+        s.transfer.write(revert(s, edit.operation, s.transfer.read()));
+        s.correction.edit();
         log("Restored the previous mask.");
         return;
       }
@@ -400,8 +446,9 @@ export default function Panel({ servicesManager }) {
           log("No matching annotations to clear.");
           return;
         }
-        remember(before);
+        remember(s, before);
         s.transfer.write(cleared);
+        s.correction.edit();
         log("Cleared the requested annotation. Say ‘undo’ to restore it.");
         return;
       }
@@ -488,14 +535,65 @@ export default function Panel({ servicesManager }) {
       )
         throw new Error("Proposal belongs to another sample or revision.");
       const merged = mergeMask(current, mask, proposal, s.asset.spatial_shape);
-      remember(current);
+      remember(s, current);
       s.transfer.write(merged);
       s.proposal = proposal.id;
+      // A model update that left the mask as it was is not an edit of it.
+      if (merged.some((value, index) => value !== current[index]))
+        s.correction.edit();
+      // A result with nothing in it is said to be one: on the first image of a volume,
+      // where a person often asks, the label may not be there at all.
       log(
-        "Applied the editable proposal. Inspect every required structure before submitting for review.",
+        resultVoxels(mask, proposal, s.asset.spatial_shape)
+          ? "Applied the editable proposal. Inspect every required label before submitting for review."
+          : proposal.slice
+            ? "The model found nothing on this image, so nothing was added. Move to an image that shows the label, or ask for all slices."
+            : "The model found nothing in this volume, so nothing was added. Check the label and the model.",
       );
+      // A result on other images than the one shown would go unseen.
+      showChange(servicesManager.services, s, current, merged);
     });
-  const submitAnnotation = async () => {
+  // Leave this sample for the next one the server offers, in this tab.
+  const openNext = () => {
+    const s = state.current;
+    return openNextSample({
+      request: api,
+      projectId: s.project.id,
+      mode: reviewMode ? "review" : "annotation",
+      current: s.asset.id,
+      here: location.href,
+      // Edits made since the last save go into the draft before leaving.
+      save: () => settled(s.recovery?.save(), 10000),
+      leave: (address) => location.assign(address),
+      started: (id) => {
+        s.job = id;
+      },
+      progress: setJobStatus,
+    }).finally(() => {
+      s.job = null;
+      setJobStatus("");
+    });
+  };
+  const nextSample = () =>
+    run(async () => {
+      const result = await openNext();
+      if (!result.opened) log(result.message);
+    });
+  // After a saved submission or decision: go on, or say why this sample stays.
+  const thenNext = async (done) => {
+    let outcome;
+    try {
+      const result = await openNext();
+      if (result.opened) return;
+      outcome = { exhausted: true, note: result.message };
+    } catch (error) {
+      outcome = {
+        note: "The next sample could not be opened. " + error.message,
+      };
+    }
+    setCompletion({ ...done, ...outcome });
+  };
+  const submitAnnotation = async (announce = true) => {
     if (reviewMode)
       throw new Error(
         "Use the review actions to submit your decision and corrections.",
@@ -503,15 +601,13 @@ export default function Panel({ servicesManager }) {
     if (!permission) throw new Error("Annotator permission is required.");
     await initialize();
     const s = state.current;
-    const query = new URLSearchParams({ base_revision: s.asset.revision });
-    s.project.labels.forEach((label) =>
-      query.append("covered_labels", label.id),
-    );
-    if (s.proposal) query.set("proposal_id", s.proposal);
     const mask = s.transfer.read();
-    const annotation = await api(
-      "/assets/" + s.asset.id + "/review-mask?" + query,
-      mask,
+    // A proposal that came back with a draft may no longer stand. The mask
+    // is then submitted as one that began as none, and is never refused
+    // over it.
+    s.proposal = await standingProposal(api, s.proposal, s.asset);
+    const annotation = await measured(s.correction, (effort) =>
+      api(submissionPath(s.asset, s.project.labels, s.proposal, effort), mask),
     );
     s.asset = {
       ...s.asset,
@@ -520,12 +616,14 @@ export default function Panel({ servicesManager }) {
     };
     s.proposal = null;
     await s.recovery?.submitted(annotation, mask);
+    // A new revision starts without a review decision.
+    setDecision(null);
     log(
       "Revision " +
         annotation.revision +
-        " saved and waiting for review. Return to Datasets to choose your next sample, or keep working here.",
+        " saved and waiting for review. Choose Next sample to go on, or keep working here.",
     );
-    setCompletion({
+    const done = {
       kind: "annotation",
       name: s.asset.name,
       revision: annotation.revision,
@@ -533,30 +631,63 @@ export default function Panel({ servicesManager }) {
       hasLocalEdits: s.transfer
         .read()
         .some((value, index) => value !== mask[index]),
-    });
+    };
+    if (announce) setCompletion(done);
+    return done;
   };
-  const submit = () => run(submitAnnotation);
-  const reviewDecision = async (verdict, comment = reviewComment) => {
+  const submit = () => run(() => submitAnnotation());
+  // `coverage` turns a Good decision into the one of the coverage form: it
+  // builds the answers for the mask that is being sent.
+  const reviewDecision = async (
+    verdict,
+    comment = reviewComment,
+    announce = true,
+    coverage = null,
+  ) => {
     const s = state.current;
-    if (!canReview || !s.asset?.annotation_id)
-      throw new Error("Open a submitted annotation with reviewer permission.");
+    if (!deciding || !s.asset?.annotation_id)
+      throw new Error(
+        "Open a submitted annotation for review, with reviewer permission.",
+      );
     await initialize();
+    const seen = session.get("decision", null);
+    if (seen === undefined) {
+      const latest = await loadDecision(api, s.asset);
+      setDecision(latest);
+      throw new Error(
+        "The latest review decision was read again: " +
+          describeDecision(latest) +
+          ". Check it, then decide again.",
+      );
+    }
+    const decide = (send) =>
+      sendDecision(api, s.asset, seen, send).catch((error) => {
+        if ("decision" in error) setDecision(error.decision);
+        throw error;
+      });
     let hasLocalEdits = false;
     if (verdict === "accepted") {
-      const metadata = JSON.stringify({
-        base_revision: s.asset.revision,
-        covered_labels: s.project.labels.map((l) => l.id),
-        comment,
-      }).replace(
-        /[\u007f-\uffff]/g,
-        (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"),
-      );
       const mask = s.transfer.read();
-      const annotation = await api(
-        "/assets/" + s.asset.id + "/review-complete",
-        mask,
-        false,
-        { "X-MONAILABEL-REVIEW": metadata },
+      // The coverage form names the proposal of a model's answer, if it stands.
+      s.proposal = await standingProposal(api, s.proposal, s.asset);
+      // Every Good sends the mask shown. The server keeps the numbers with
+      // it when the reviewer changed it.
+      const annotation = await measured(s.correction, (effort) =>
+        decide((decision_id) =>
+          coverage
+            ? api("/assets/" + s.asset.id + "/inspections", mask, false, {
+                "X-Edit": editHeader(coverage(mask, decision_id, effort)),
+              })
+            : api("/assets/" + s.asset.id + "/review-complete", mask, false, {
+                "X-MONAILABEL-REVIEW": acceptanceHeader(
+                  s.asset,
+                  s.project.labels,
+                  comment,
+                  decision_id,
+                  effort,
+                ),
+              }),
+        ),
       );
       s.asset = {
         ...s.asset,
@@ -565,130 +696,179 @@ export default function Panel({ servicesManager }) {
       };
       s.proposal = null;
       await s.recovery?.submitted(annotation, mask);
+      // Good is now the latest decision, on a new annotation if the mask changed.
+      setDecision(await loadDecision(api, s.asset).catch(() => undefined));
       hasLocalEdits = s.transfer
         .read()
         .some((value, index) => value !== mask[index]);
       log(
         "Review saved: Good · revision " +
           annotation.revision +
-          ". Return to Reviews to choose your next pending case, or keep working here.",
+          ". Choose Next sample to go on, or keep working here.",
       );
     } else {
-      const decision = await api(
-        "/annotations/" + s.asset.annotation_id + "/decision",
-        { verdict: "changes_requested", comment },
+      const saved = await decide((decision_id) =>
+        api("/annotations/" + s.asset.annotation_id + "/decision", {
+          verdict: "changes_requested",
+          comment,
+          decision_id,
+        }),
       );
+      setDecision(saved);
       log(
         "Review saved: Needs changes · revision " +
-          decision.revision +
-          ". Return to Reviews to choose your next pending case, or keep working here.",
+          saved.revision +
+          ". Choose Next sample to go on, or keep working here.",
       );
     }
     setReviewComment("");
-    setCompletion({
+    const done = {
       kind: verdict,
       name: s.asset.name,
       revision: s.asset.revision,
       projectId: s.asset.project_id,
       hasLocalEdits,
-    });
+    };
+    if (announce) setCompletion(done);
+    return done;
   };
-  return (
-    <div className="monailabel-assistant">
-      {completion && (
-        <SubmissionComplete
-          completion={completion}
-          onKeepWorking={() => setCompletion(null)}
-        />
-      )}
-      <div className="monailabel-panel-heading">
-        <h3>{reviewMode ? "Review" : "Annotation"}</h3>
-        <a href="/" target="_blank" rel="noreferrer">
-          Workspace ↗
-        </a>
-      </div>
-      {guidance && (
-        <details className="monailabel-guide">
-          <summary>Annotation guide</summary>
-          <div>{guidance}</div>
-        </details>
-      )}
+  const recordCoverage = (structures, answers) =>
+    run(() =>
+      reviewDecision(
+        "accepted",
+        reviewComment,
+        true,
+        (mask, decisionId, effort) =>
+          coverageEdit(structures, answers, heldLabels(mask), {
+            baseRevision: state.current.asset.revision,
+            proposalId: state.current.proposal,
+            accept: true,
+            decisionId,
+            comment: reviewComment,
+            effort,
+          }),
+      ),
+    );
+  // Model and Version both choose the model that annotates, by its id.
+  const chooseModel = (e) => {
+    const model = models.find((m) => m.id === e.target.value);
+    navigateHints(servicesManager.services);
+    setSelected(e.target.value);
+    showHintTarget(
+      servicesManager.services,
+      state.current.asset,
+      model?.interaction ? interaction.target : null,
+    );
+    setInteraction({
+      ...interaction,
+      mode: "navigate",
+    });
+    const scopes = updateScopes(model);
+    if (scopes.length)
+      setHintScope(model.interaction ? scopes[scopes.length - 1] : scopes[0]);
+  };
+  // The model and its tools stay in reach while annotating. In review the
+  // decision takes that place, and they scroll with the rest of the body.
+  const tools = (
+    <>
       <select
         aria-label="Annotation model"
         value={selected}
         disabled={busy || !ready}
-        onChange={(e) => {
-          const model = models.find((m) => m.id === e.target.value);
-          navigateHints(servicesManager.services);
-          setSelected(e.target.value);
-          showHintTarget(
-            servicesManager.services,
-            state.current.asset,
-            model?.interaction ? interaction.target : null,
-          );
-          setInteraction({
-            ...interaction,
-            mode: "navigate",
-          });
-          const scopes = updateScopes(model);
-          if (scopes.length)
-            setHintScope(
-              model.interaction ? scopes[scopes.length - 1] : scopes[0],
-            );
-        }}
+        onChange={chooseModel}
       >
-        {[
-          ...new Set(
-            models.map((model) => model.catalog_group || "Trained models"),
-          ),
-        ].map((group, index) => [
+        {[...new Set(entries.map((item) => item.group))].map((group, index) => [
           index > 0 ? <hr key={group + "-separator"} /> : null,
           <optgroup key={group} label={group}>
-            {models
-              .filter(
-                (model) => (model.catalog_group || "Trained models") === group,
-              )
-              .map((model) => (
-                <option key={model.id} value={model.id}>
-                  {model.name}
+            {entries
+              .filter((item) => item.group === group)
+              .map((item) => (
+                <option key={item.key} value={item.chosen.id}>
+                  {item.name}
                 </option>
               ))}
           </optgroup>,
         ])}
       </select>
+      {entry?.versions.length > 1 && (
+        <select
+          aria-label="Model version"
+          title="The version of this trained model that annotates"
+          value={selected}
+          disabled={busy || !ready}
+          onChange={chooseModel}
+        >
+          {[...entry.versions].reverse().map((model) => (
+            <option key={model.id} value={model.id}>
+              {versionDay(entry.versions, model)}
+            </option>
+          ))}
+        </select>
+      )}
       {selectedModel && (
         <section
           className="monailabel-interaction"
           aria-label="Interaction toolbar"
         >
-          <input
-            aria-label="Target label"
-            list="monailabel-interaction-labels"
-            placeholder="Choose or type a target label"
-            value={interaction.target}
-            disabled={busy || !ready || !(permission || canReview)}
-            maxLength={80}
-            onChange={(e) => {
-              navigateHints(servicesManager.services);
-              showHintTarget(
-                servicesManager.services,
-                state.current.asset,
-                e.target.value,
-              );
-              setInteraction({
-                ...interaction,
-                mode: "navigate",
-                target: e.target.value,
-              });
-            }}
-          />
+          <div className="monailabel-target">
+            {targetDot && (
+              <svg
+                className="monailabel-label-dot"
+                viewBox="0 0 12 12"
+                aria-hidden="true"
+                focusable="false"
+              >
+                <rect width="12" height="12" rx="3" fill={targetDot} />
+              </svg>
+            )}
+            <input
+              aria-label="Target label"
+              list="monailabel-interaction-labels"
+              placeholder="Choose or type a target label"
+              value={interaction.target}
+              disabled={busy || !ready || !(permission || canReview)}
+              maxLength={80}
+              onChange={(e) => chooseTarget(e.target.value)}
+            />
+            {[
+              ["previous-label", "Previous target label", -1, "m15 6-6 6 6 6"],
+              ["next-label", "Next target label", 1, "m9 6 6 6-6 6"],
+            ].map(([action, label, step, path]) => (
+              <button
+                key={action}
+                aria-label={label}
+                disabled={
+                  busy ||
+                  !ready ||
+                  !(permission || canReview) ||
+                  !targetNames.length
+                }
+                {...shortcut(action, label)}
+                onClick={() =>
+                  chooseTarget(
+                    stepTarget(targetNames, interaction.target, step),
+                  )
+                }
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path d={path} />
+                </svg>
+              </button>
+            ))}
+          </div>
           <datalist id="monailabel-interaction-labels">
-            {(
-              selectedModel.supported_targets ??
-              (state.current.project?.labels || [])
-                .filter((label) => label.id)
-                .map((label) => label.name)
-            ).map((name) => (
+            {targetNames.map((name) => (
               <option key={name} value={name} />
             ))}
           </datalist>
@@ -703,17 +883,25 @@ export default function Panel({ servicesManager }) {
             className="monailabel-interaction-tools"
           >
             {[
-              ["+ Point", "positive"],
-              ["− Point", "negative"],
-              ["Box", "box"],
+              [
+                "+ Point",
+                "positive",
+                "Positive point: click tissue to include",
+              ],
+              [
+                "− Point",
+                "negative",
+                "Negative point: click tissue to exclude",
+              ],
+              ["Box", "box", "Box: draw around the target"],
+              ...Object.entries(STROKES).map(([mode, stroke]) => [
+                stroke.name,
+                mode,
+                stroke.title,
+              ]),
             ]
-              .filter(
-                ([, mode]) =>
-                  specification?.inputs?.[
-                    mode === "box" ? "box" : mode + "_point"
-                  ],
-              )
-              .map(([label, mode]) => (
+              .filter(([, mode]) => specification?.inputs?.[inputKey(mode)])
+              .map(([label, mode, title]) => (
                 <button
                   key={label}
                   aria-label={label}
@@ -724,13 +912,7 @@ export default function Panel({ servicesManager }) {
                     !interaction.target.trim()
                   }
                   aria-pressed={interaction.mode === mode}
-                  title={
-                    mode === "box"
-                      ? "Box: draw around the target"
-                      : mode === "positive"
-                        ? "Positive point: click tissue to include"
-                        : "Negative point: click tissue to exclude"
-                  }
+                  title={title}
                   onClick={() =>
                     run(async () =>
                       activateMode(
@@ -744,7 +926,14 @@ export default function Panel({ servicesManager }) {
               ))}
             {Object.keys(specification?.inputs || {}).length > 0 && (
               <span
-                className="monailabel-interaction-divider"
+                // With the stroke tools the row is full: Update starts its own.
+                className={
+                  Object.keys(STROKES).some(
+                    (mode) => specification.inputs[mode],
+                  )
+                    ? "monailabel-interaction-break"
+                    : "monailabel-interaction-divider"
+                }
                 aria-hidden="true"
               />
             )}
@@ -752,7 +941,10 @@ export default function Panel({ servicesManager }) {
               <button
                 className="monailabel-interaction-primary"
                 aria-label="Update"
-                title="Run the selected model for the target label"
+                {...shortcut(
+                  "update",
+                  "Run the selected model for the target label",
+                )}
                 disabled={
                   busy ||
                   !ready ||
@@ -850,6 +1042,23 @@ export default function Panel({ servicesManager }) {
               Restore draft
             </button>
           )}
+          {draft.paused && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                // Deleting an earlier draft is always the user's own decision.
+                if (
+                  window.confirm(
+                    "Replace the earlier draft with the mask in this viewer? The earlier draft will be deleted.",
+                  )
+                )
+                  state.current.recovery.replace();
+              }}
+            >
+              Replace with current mask
+            </button>
+          )}
         </div>
       )}
       {!ready && (
@@ -867,21 +1076,85 @@ export default function Panel({ servicesManager }) {
           )}
         </div>
       )}
-      {canReview && (
-        <details className="monailabel-review" open={reviewMode || undefined}>
+    </>
+  );
+  return (
+    <div
+      className="monailabel-assistant"
+      onKeyDown={(event) => {
+        // OHIF leaves keys pressed in a text field alone, which would make a
+        // typed label or comment end the shortcuts until the focus moves.
+        const action = fieldShortcut(
+          event,
+          hotkeysManager,
+          /Mac|iPhone|iPad/.test(navigator.platform),
+        );
+        if (!action) return;
+        event.preventDefault();
+        runShortcut(document, action);
+      }}
+    >
+      {completion && (
+        <SubmissionComplete
+          completion={completion}
+          onKeepWorking={() => setCompletion(null)}
+          onNext={openNext}
+          beforeReturn={() => state.current.recovery?.save()}
+        />
+      )}
+      <div className="monailabel-panel-heading">
+        <h3>{reviewMode ? "Review" : "Annotation"}</h3>
+        <button
+          className="monailabel-mask-toggle"
+          aria-label="Show mask"
+          aria-pressed={maskVisible}
+          disabled={!ready}
+          {...shortcut("mask", maskVisible ? "Hide the mask" : "Show the mask")}
+          onClick={() => state.current.transfer.show(!maskVisible)}
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" />
+            <circle cx="12" cy="12" r="3" />
+            {!maskVisible && <path d="m4 4 16 16" />}
+          </svg>
+        </button>
+        <a href="/" target="_blank" rel="noreferrer">
+          Workspace ↗
+        </a>
+      </div>
+      {!reviewMode && tools}
+      {deciding && (
+        <details className="monailabel-review" open>
           <summary>Review annotation</summary>
+          {state.current.asset?.annotation_id && (
+            <div aria-live="polite" style={{ marginBottom: 8 }}>
+              {decision === undefined
+                ? "The latest decision could not be read."
+                : "Latest decision: " + describeDecision(decision)}
+            </div>
+          )}
           <input
             aria-label="Review comment"
             placeholder="Review comment (optional)"
             value={reviewComment}
             onChange={(e) => setReviewComment(e.target.value)}
           />
-          <div
-            style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}
-          >
+          <div className="monailabel-decisions">
             <button
               className="monailabel-button"
               disabled={!ready || busy || !state.current.asset?.annotation_id}
+              {...shortcut("good", "Accept the mask shown in this viewer")}
               onClick={() => run(() => reviewDecision("accepted"))}
             >
               Good
@@ -889,6 +1162,7 @@ export default function Panel({ servicesManager }) {
             <button
               className="monailabel-button"
               disabled={!ready || busy || !state.current.asset?.annotation_id}
+              {...shortcut("changes", "Return the annotation for changes")}
               onClick={() => run(() => reviewDecision("changes_requested"))}
             >
               Bad / needs changes
@@ -901,27 +1175,96 @@ export default function Panel({ servicesManager }) {
               Good with corrections
             </button>
           </div>
+          <div className="monailabel-next-actions">
+            <button
+              className="monailabel-button"
+              disabled={!ready || busy || !state.current.asset?.annotation_id}
+              {...shortcut(
+                "main-next",
+                "Accept the mask shown in this viewer and open the next sample",
+              )}
+              onClick={() =>
+                run(async () =>
+                  thenNext(
+                    await reviewDecision("accepted", reviewComment, false),
+                  ),
+                )
+              }
+            >
+              Good and next
+            </button>
+            <button
+              className="monailabel-button"
+              disabled={!ready || busy || !state.current.asset?.annotation_id}
+              title="Return the annotation for changes and open the next sample"
+              onClick={() =>
+                run(async () =>
+                  thenNext(
+                    await reviewDecision(
+                      "changes_requested",
+                      reviewComment,
+                      false,
+                    ),
+                  ),
+                )
+              }
+            >
+              Needs changes and next
+            </button>
+          </div>
         </details>
       )}
-      <div
-        role="log"
-        style={{
-          overflowY: "auto",
-          flex: 1,
-          minHeight: 80,
-          whiteSpace: "pre-wrap",
-        }}
-      >
-        {messages.map((message, i) => (
-          <p key={i} style={{ marginBottom: 10 }}>
-            {message}
-          </p>
-        ))}
-        <div ref={messagesEnd} />
+      {/* The one part that scrolls: what is above and below it stays put. */}
+      <div className="monailabel-panel-body">
+        {guidance && (
+          <details className="monailabel-guide">
+            <summary>Annotation guide</summary>
+            <div>{guidance}</div>
+          </details>
+        )}
+        {reviewMode && tools}
+        {/* The aids compare what was submitted: they belong to a review. */}
+        {reviewMode && (
+          <ReviewAids
+            session={session}
+            services={servicesManager.services}
+            mayEdit={canReview}
+            mayComment={permission || canReview}
+            ready={ready}
+            busy={busy}
+            run={run}
+            log={log}
+            onCoverage={recordCoverage}
+          />
+        )}
+        <div role="log">
+          {messages.map((message, i) => (
+            <p key={i} style={{ marginBottom: 10 }}>
+              {message}
+            </p>
+          ))}
+          <div ref={messagesEnd} />
+        </div>
+      </div>
+      {/* Outside the part that scrolls: a status covers nothing there. */}
+      <div className="monailabel-panel-status">
+        <small role="status" className="monailabel-aids-status">
+          {aidsStatus}
+        </small>
+        {jobStatus && <small role="status">{jobStatus}</small>}
+        <small id="monailabel-voice-status" role="status">
+          {voiceNote ||
+            (voiceState === "starting"
+              ? "Starting microphone…"
+              : voiceState === "listening"
+                ? "Listening… tap the stop button when finished."
+                : "")}
+        </small>
       </div>
       <div className="monailabel-composer">
         <textarea
           aria-label="Annotation prompt"
+          {...shortcut("prompt", "Focus the prompt box")}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={(e) => {
@@ -931,7 +1274,7 @@ export default function Panel({ servicesManager }) {
             }
           }}
           placeholder="Ask about this image…"
-          rows={3}
+          rows={2}
         />
         <div className="monailabel-composer-actions">
           <label>
@@ -949,6 +1292,22 @@ export default function Panel({ servicesManager }) {
             Read replies
           </label>
           <div className="monailabel-composer-buttons">
+            {/* Beside the buttons it stands in for, so that nothing moves. */}
+            {busy && (
+              <button
+                type="button"
+                className="monailabel-button monailabel-cancel"
+                onClick={() => {
+                  const job = state.current.job;
+                  if (job)
+                    api("/jobs/" + job + "/cancel", {}).catch((e) =>
+                      log(e.message),
+                    );
+                }}
+              >
+                Cancel job
+              </button>
+            )}
             <button
               type="button"
               className="monailabel-microphone"
@@ -998,7 +1357,8 @@ export default function Panel({ servicesManager }) {
               type="button"
               className="monailabel-send"
               aria-label="Send prompt"
-              title="Send prompt"
+              title="Send prompt (Ctrl+Enter)"
+              aria-keyshortcuts="Control+Enter"
               disabled={!ready || busy || (!permission && !canReview)}
               onClick={send}
             >
@@ -1019,35 +1379,45 @@ export default function Panel({ servicesManager }) {
           </div>
         </div>
       </div>
-      {jobStatus && <small role="status">{jobStatus}</small>}
-      <small id="monailabel-voice-status" role="status">
-        {voiceNote ||
-          (voiceState === "starting"
-            ? "Starting microphone…"
-            : voiceState === "listening"
-              ? "Listening… tap the stop button when finished."
-              : "")}
-      </small>
-      {busy && (
-        <button
-          className="monailabel-button"
-          onClick={() => {
-            const job = state.current.job;
-            if (job)
-              api("/jobs/" + job + "/cancel", {}).catch((e) => log(e.message));
-          }}
-        >
-          Cancel job
-        </button>
-      )}
-      {!reviewMode && permission && (
-        <button
-          className="monailabel-button"
-          disabled={!ready || busy || !permission}
-          onClick={submit}
-        >
-          Submit for review
-        </button>
+      {(reviewMode ? canReview : permission) && (
+        <div className="monailabel-next-actions">
+          {!reviewMode && (
+            <button
+              className="monailabel-button"
+              disabled={!ready || busy}
+              {...shortcut(
+                "submit",
+                "Submit the mask in this viewer for review",
+              )}
+              onClick={submit}
+            >
+              Submit for review
+            </button>
+          )}
+          {!reviewMode && (
+            <button
+              className="monailabel-button"
+              disabled={!ready || busy}
+              {...shortcut(
+                "main-next",
+                "Submit the mask in this viewer and open the next sample",
+              )}
+              onClick={() =>
+                run(async () => thenNext(await submitAnnotation(false)))
+              }
+            >
+              Submit and next
+            </button>
+          )}
+          <button
+            className="monailabel-button"
+            disabled={busy}
+            {...shortcut("next", "Open the next sample without submitting")}
+            onClick={nextSample}
+          >
+            Next sample
+          </button>
+        </div>
       )}
     </div>
   );

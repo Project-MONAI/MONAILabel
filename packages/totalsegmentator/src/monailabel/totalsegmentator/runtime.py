@@ -25,6 +25,7 @@ import nibabel as nib
 import numpy as np
 from pydantic import JsonValue
 
+from monailabel.core import gpu
 from monailabel.core.errors import DomainError
 from monailabel.core.models import Label, ModelRecord, TrainingMode
 from monailabel.core.ports import (
@@ -125,10 +126,12 @@ class TotalSegmenter:
     def predict_volume(
         self, volume: Volume, labels: list[Label], prompt: str, model: ModelRecord
     ) -> Prediction:
+        # The worker runs on it: refuse before weights are fetched and files are staged.
+        gpu.device()
         config = TotalConfig.model_validate(model.config)
         selected = mapping(self.provider, labels)
         if not selected:
-            raise DomainError("Choose at least one supported TotalSegmentator structure.")
+            raise DomainError("Choose at least one supported TotalSegmentator label.")
         base = pretrained_weights(self.provider)
         with tempfile.TemporaryDirectory(prefix="monailabel-totalseg-") as temporary:
             root = Path(temporary)
@@ -174,6 +177,7 @@ class TotalTrainer:
         parent_state: dict[str, JsonValue] | None,
         progress: Progress,
     ) -> dict[str, JsonValue]:
+        gpu.device()
         if mode == TrainingMode.SCRATCH or parent_state is None:
             raise DomainError("Fine-tune a TotalSegmentator base or continue a derived checkpoint.")
         base_parent = parent_state.get("format") == f"{self.provider}-base-v1"
@@ -224,7 +228,7 @@ class TotalTrainer:
                     root / f"mask-{count}.nii.gz",
                 )
             if not count or not set(label_ids[1:]) <= observed:
-                raise DomainError("Reviewed training data must contain every requested structure.")
+                raise DomainError("Reviewed training data must contain every requested label.")
             training_message(progress, "Fine-tuning TotalSegmentator on reviewed volume patches.")
             run_worker(
                 root,

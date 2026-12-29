@@ -40,9 +40,18 @@ export async function clearAnnotations(job, request, labelIDs) {
       frames.set(frame, await job.annotations.get(frame, true, []));
     return frames.get(frame);
   };
+  // A mask is a shape of its own frame. A selected mask stands for its object on
+  // every frame: the masks of its label and CVAT group, as a tracked result has them.
+  const mask = (draft.shapes || []).find(
+    (shape) => shape.clientID === clientID && shape.type === "mask",
+  );
   const selected = (object) =>
     labelIDs.includes(object.label_id) &&
-    (clientID === null || object.clientID === clientID);
+    (clientID === null ||
+      object.clientID === clientID ||
+      (mask !== undefined &&
+        object.type === "mask" &&
+        (object.group || 0) === (mask.group || 0)));
   const editable = async (object, frame) => {
     const state = (await states(frame)).find(
       (s) => s.clientID === object.clientID,

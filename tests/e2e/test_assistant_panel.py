@@ -108,3 +108,135 @@ def test_assistant_markdown_and_resizing(tmp_path):
                 browser.close()
     finally:
         stack.stop_workspace()
+
+
+def test_chat_opens_forms_without_a_project_and_says_where_a_job_ran(tmp_path):
+    """A reply to a request made with no project open still acts, and a job outcome that
+    arrives while another project is open names the project it ran in."""
+    from conftest import authenticated_api
+    from playwright.sync_api import expect, sync_playwright
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                errors = []
+                page.on("pageerror", lambda error: errors.append(error.stack))
+                page.route(
+                    "**/api/assistant/status",
+                    lambda route: route.fulfill(json={"state": "ready", "message": "Ready"}),
+                )
+                replies = [
+                    {
+                        "message": "Let's define your project.",
+                        "tools": ["open_form"],
+                        "data": {"form": "project"},
+                        "conversation_id": "c0",
+                        "job_id": None,
+                    }
+                ]
+                page.route("**/api/assistant", lambda route: route.fulfill(json=replies.pop(0)))
+                finished = {}
+
+                def job(route):
+                    name = route.request.url.rsplit("/", 1)[1]
+                    done = finished.get(name)
+                    route.fulfill(
+                        json={
+                            "id": name,
+                            "kind": "dataset_import",
+                            "status": "succeeded" if done else "running",
+                            "progress": 1 if done else 0.5,
+                            "progress_message": "",
+                            "request": {},
+                            "result": done,
+                            "error": None,
+                        }
+                    )
+
+                page.route("**/api/jobs/J*", job)
+                page.goto(stack.url)
+                page.get_by_label("Username", exact=True).fill(stack.username)
+                page.get_by_label("Password", exact=True).fill(stack.password)
+                page.locator("#login-button").click()
+                expect(page.locator("#workspace")).to_be_visible()
+
+                # No project exists yet: the first chip a newcomer sees opens the form.
+                expect(page.locator("#project-select")).to_have_value("")
+                page.locator(".suggestions button", has_text="Create a project").click()
+                dialog = page.locator("#dialog")
+                expect(dialog).to_be_visible()
+                expect(dialog.get_by_role("button", name="Create project")).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(dialog).not_to_be_visible()
+
+                with authenticated_api(stack) as http:
+                    projects = {}
+                    for name in ("Alpha", "Beta"):
+                        made = http.post(
+                            "/api/projects",
+                            json={"name": name, "labels": [{"id": 0, "name": "Background"}]},
+                        )
+                        made.raise_for_status()
+                        projects[name] = made.json()["id"]
+                page.reload()
+                expect(page.locator("#workspace")).to_be_visible()
+                select = page.locator("#project-select")
+                select.select_option(projects["Alpha"])
+                expect(page.locator("#breadcrumb")).to_contain_text("Alpha")
+
+                def ask(job_id):
+                    replies.append(
+                        {
+                            "message": "Importing the sample dataset.",
+                            "tools": ["import_dataset_template"],
+                            "data": {},
+                            "conversation_id": "c1",
+                            "job_id": job_id,
+                        }
+                    )
+                    page.locator("#chat-input").fill("Import the spleen sample")
+                    page.get_by_role("button", name="Send message", exact=True).click()
+                    expect(page.locator(".assistant-message").last).to_contain_text("running")
+
+                result = {
+                    "asset_ids": ["a", "b", "c"],
+                    "annotation_ids": ["x", "y", "z"],
+                    "evaluation_annotation_ids": ["z"],
+                    "failed": [],
+                }
+                summary = (
+                    "Dataset import finished: 3 cases available, 1 evaluation reference ready, "
+                    "2 reference masks pending review, 0 failed."
+                )
+                notice = page.locator("#notice")
+
+                # The job finishes in the project it was started in: the notice offers its page.
+                ask("J1")
+                finished["J1"] = result
+                expect(notice).to_have_text(summary + " Open Activity")
+                expect(page.locator(".assistant-message").last).to_have_text(summary)
+
+                # It finishes while another project is open: it names its own project, and
+                # offers no page of the open one.
+                ask("J2")
+                select.select_option(projects["Beta"])
+                expect(page.locator("#breadcrumb")).to_contain_text("Beta")
+                expect(notice).to_be_hidden()
+                finished["J2"] = result
+                expect(notice).to_have_text("Alpha: " + summary)
+                expect(notice.locator("button")).to_have_count(0)
+                expect(page.locator(".assistant-message").last).to_have_text("Alpha: " + summary)
+
+                # A notice stays with the project it was shown in.
+                select.select_option(projects["Alpha"])
+                expect(page.locator("#breadcrumb")).to_contain_text("Alpha")
+                expect(notice).to_be_hidden()
+                assert not errors
+            finally:
+                browser.close()
+    finally:
+        stack.stop_workspace()

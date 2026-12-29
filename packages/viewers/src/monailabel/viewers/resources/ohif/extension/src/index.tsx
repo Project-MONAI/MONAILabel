@@ -12,16 +12,27 @@ limitations under the License.
 */
 
 import React, { useState } from "react";
+import { flushSync } from "react-dom";
 import Panel from "./Panel";
 import { startAnnotationSession } from "./annotation-session";
 import { clearPanelSession } from "./panel-session";
+import { SHORTCUT_COMMAND, hotkeyBindings, runShortcut } from "./shortcuts";
 
 let stopSession;
 
-function Workspace({ servicesManager, ManualPanel }) {
+function Workspace({ servicesManager, hotkeysManager, ManualPanel }) {
   const [manual, setManual] = useState(false);
   return (
-    <div style={{ height: "100%", display: "flex", flexDirection: "column" }}>
+    <div
+      style={{
+        height: "100%",
+        // OHIF stacks its panel header above this. Without a zero minimum a
+        // tall panel keeps its full height and slides under that header.
+        minHeight: 0,
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
       <div
         className="monailabel-tabs"
         role="tablist"
@@ -30,6 +41,7 @@ function Workspace({ servicesManager, ManualPanel }) {
         <button
           role="tab"
           aria-selected={!manual}
+          data-monailabel-tab="assistant"
           onClick={() => setManual(false)}
         >
           Assistant
@@ -45,9 +57,13 @@ function Workspace({ servicesManager, ManualPanel }) {
       <div
         style={{ display: manual ? "none" : "block", flex: 1, minHeight: 0 }}
       >
-        <Panel servicesManager={servicesManager} />
+        <Panel
+          servicesManager={servicesManager}
+          hotkeysManager={hotkeysManager}
+        />
       </div>
       <div
+        className="monailabel-manual"
         style={{
           display: manual ? "block" : "none",
           flex: 1,
@@ -72,7 +88,19 @@ export default {
     stopSession?.();
     stopSession = null;
   },
-  getPanelModule({ servicesManager, extensionManager }) {
+  getCommandsModule() {
+    return {
+      definitions: {
+        [SHORTCUT_COMMAND]: ({ action }) =>
+          runShortcut(document, action, flushSync),
+      },
+      defaultContext: "VIEWER",
+    };
+  },
+  getUtilityModule() {
+    return [{ name: "shortcuts", exports: { hotkeyBindings } }];
+  },
+  getPanelModule({ servicesManager, extensionManager, hotkeysManager }) {
     const component = () => {
       const ManualPanel = extensionManager.getModuleEntry(
         "@ohif/extension-cornerstone.panelModule.panelSegmentationWithToolsLabelMap",
@@ -80,6 +108,7 @@ export default {
       return (
         <Workspace
           servicesManager={servicesManager}
+          hotkeysManager={hotkeysManager}
           ManualPanel={ManualPanel}
         />
       );

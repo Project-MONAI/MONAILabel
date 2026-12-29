@@ -19,7 +19,6 @@ Use --frames 70 to cross the tracker's 64-frame chunk boundary.
 import argparse
 import io
 import json
-import os
 import platform
 import subprocess
 import tempfile
@@ -43,8 +42,6 @@ def main() -> None:
         parser.error("--frames must be between 2 and 128")
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is unavailable; this check requires a GPU.")
-    # Explicitly select CUDA; an inherited CPU override must not produce a GPU pass.
-    os.environ["MONAILABEL_SAM_DEVICE"] = "cuda"
     pixels = np.zeros((96, 128, 3), dtype=np.float32)
     pixels[24:72, 40:88] = (0.9, 0.6, 0.2)
     model = ModelRecord(project_id="smoke", name="SAM 2.1", provider="sam2", label_ids=[0, 1])

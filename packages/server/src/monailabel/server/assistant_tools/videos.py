@@ -17,14 +17,19 @@ from pydantic import Field
 
 from monailabel.core.errors import Conflict, DomainError
 from monailabel.core.models import (
+    STROKE_INPUTS,
     AssistantReply,
     Contract,
     DecisionRequest,
     InteractionMode,
+    ReviewDecision,
     VideoPrompt,
 )
+from monailabel.core.text import counted
 from monailabel.core.video import (
+    STROKES,
     ClearVideoAction,
+    MaskKeyframe,
     PolygonKeyframe,
     TrackKeyframe,
     VideoAsset,
@@ -33,6 +38,7 @@ from monailabel.core.video import (
     VideoFindTrackingRequest,
     VideoInteractionAction,
     VideoInteractiveRequest,
+    VideoKeyframe,
     VideoTrackingRequest,
 )
 from monailabel.server.labels import resolve_labels
@@ -158,7 +164,8 @@ def register(registry: ToolRegistry) -> None:
     registry.add(
         "find_and_track_video_tool",
         "Locate one tool on the current CVAT source frame with the explicitly named or selected "
-        "annotation model, or automatic default (GPT Astra), then track with SAM 2.1. "
+        "annotation model, or the automatic default (a connected hosted vision model), then track "
+        "with SAM 2.1. "
         "Use output=box for locate/bounding box, "
         "output=polygon for segment/outline. scope=current_frame annotates just the current frame; "
         "scope=frames uses frame_count including the current frame; scope=whole_video starts at "
@@ -169,7 +176,9 @@ def register(registry: ToolRegistry) -> None:
         "label_name names the object requested by the annotator; new names are added "
         "to the project and viewer automatically. Omit to use the selected label. "
         "prompt may describe which instance "
-        "to find. Uses actual viewer frame and draft signature; never supply invented coordinates.",
+        "to find. Uses actual viewer frame and draft signature; never supply invented coordinates. "
+        "If tracking lost the target, the track ends there and the result says at which frame; "
+        "after the person chooses Continue here on a later frame, this continues that same track.",
         FindVideoTool,
         lambda args: find_and_track(ctx, args),
         action="edit",
@@ -183,6 +192,10 @@ def register(registry: ToolRegistry) -> None:
         "Returns annotations that CVAT adds to the editable draft after checking for edits. "
         "Requires video context with the actual selected box, track ID and draft signature. "
         "Without a selection, uses the selected or default annotation model to find a tool. "
+        "If tracking loses the target, the track ends on the last frame it was seen and the "
+        "result says where. To recover, the person goes to a later frame, chooses Continue "
+        "here, corrects the shape and asks to track again: the same track continues and "
+        "earlier frames are not changed. "
         "From workspace chat, opens "
         "CVAT automatically only when the project has exactly one video.",
         TrackVideo,
@@ -314,6 +327,25 @@ def submit(ctx: ToolContext, args: SubmitVideo) -> AssistantReply:
 def decide(ctx: ToolContext, args: DecideVideo) -> AssistantReply:
     video = asset(ctx, args.video_id)
     require_review(ctx.message, args.verdict)
+    # The decision is for the clip the user means, never one the coordinator picked.
+    if ctx.context.video:
+        known = ctx.context.video.video_id == video.id
+    elif not (known := video.name.casefold() in ctx.message.casefold()):
+        store = ctx.service.store
+        verdicts = {
+            d.annotation_id: d.verdict for d in store.list(ReviewDecision, video.project_id)
+        }
+        waiting = [
+            v.id
+            for v in store.list(VideoAsset, video.project_id)
+            if v.annotation_id and verdicts.get(v.annotation_id, "pending") == "pending"
+        ]
+        known = waiting == [video.id]
+    if not known:
+        raise DomainError(
+            "Open the clip you want to review, or name it, for example “Accept clip-01”. "
+            "No decision was saved."
+        )
     decision = ctx.service.videos.decide(
         video.id,
         args.base_revision,
@@ -333,7 +365,8 @@ def track_selected(ctx: ToolContext, args: TrackVideo) -> AssistantReply:
         "In CVAT, go to a frame where the tool is visible. Choose the rectangle drawing tool, "
         "choose Track, and draw a box around the tool. If you already drew a rectangle track, "
         "select it on that frame and make sure it is unlocked and visible. "
-        f'Then ask "Track this tool for {args.frame_count} frames" in the CVAT Assistant. '
+        f'Then ask "Track this tool for {counted(args.frame_count, "frame")}" in the CVAT '
+        "Assistant. "
         "Alternatively, ask to locate or segment the tool using the default annotation model. "
         "Tracking has not started yet; SAM 2 needs a starting annotation."
     )
@@ -360,7 +393,7 @@ def track_selected(ctx: ToolContext, args: TrackVideo) -> AssistantReply:
             + instructions,
         )
     if (
-        (video.box is None and video.points is None)
+        (video.box is None and video.points is None and video.mask is None)
         or video.client_id is None
         or video.label_id is None
         or ctx.context.base_revision is None
@@ -381,18 +414,23 @@ def track_selected(ctx: ToolContext, args: TrackVideo) -> AssistantReply:
             "Select the tool on frame 0 to track the whole video, "
             "or ask to find it with an annotation model."
         )
-    seed = (
-        PolygonKeyframe(frame=video.frame, points=video.points, occluded=video.occluded)
-        if video.points
-        else TrackKeyframe(frame=video.frame, box=video.box or [], occluded=video.occluded)
-    )
+    seed: VideoKeyframe
+    if video.mask:
+        seed = MaskKeyframe(
+            frame=video.frame, occluded=video.occluded, **video.mask.model_dump(mode="python")
+        )
+    elif video.points:
+        seed = PolygonKeyframe(frame=video.frame, points=video.points, occluded=video.occluded)
+    else:
+        seed = TrackKeyframe(frame=video.frame, box=video.box or [], occluded=video.occluded)
+    shape = "mask" if video.mask else "polygon" if video.points else "box"
     request = VideoTrackingRequest(
         editor_id=video.editor_id,
         base_revision=ctx.context.base_revision,
         client_id=video.client_id,
         label_id=video.label_id,
         seed=seed,
-        output=args.output or ("polygon" if video.points else "box"),
+        output=args.output or shape,
         frame_count=selected.frames
         if args.scope == "whole_video"
         else 1
@@ -400,13 +438,14 @@ def track_selected(ctx: ToolContext, args: TrackVideo) -> AssistantReply:
         else args.frame_count,
         draft_signature=video.draft_signature,
     )
+    # Say why CVAT cannot take the result before computing it.
+    ctx.service.video_editors.require_healthy()
     job = ctx.service.video_tracking.start(selected.id, request)
     return AssistantReply(
         assistant="annotation",
         message=(
             "Preparing the selected annotation. "
-            if request.frame_count == 1
-            and isinstance(seed, PolygonKeyframe) == (request.output == "polygon")
+            if request.frame_count == 1 and request.output == shape
             else "Tracking the selected tool with SAM 2.1. "
         )
         + "The result will appear in your CVAT draft for inspection and correction.",
@@ -448,6 +487,7 @@ def find_and_track(ctx: ToolContext, args: FindVideoTool) -> AssistantReply:
     identifier = ctx.model_id(args.model_id, args.model_name, targets=[target], source=selected)
     if not identifier:
         raise DomainError("Connect an annotation model in Models to locate or segment the tool.")
+    ctx.require_chosen(ctx.service.models.get(selected.project_id, identifier))
     project, label_ids = resolve_labels(
         ctx.service.store, selected.project_id, [target], identifier
     )
@@ -465,6 +505,7 @@ def find_and_track(ctx: ToolContext, args: FindVideoTool) -> AssistantReply:
         )
     model = ctx.service.models.get(selected.project_id, identifier)
     interactive = bool(model.interaction and model.interaction.video_scopes)
+    ctx.service.video_editors.require_healthy()
     if interactive:
         if ctx.context.spatial_prompt is None:
             raise DomainError(
@@ -494,6 +535,13 @@ def find_and_track(ctx: ToolContext, args: FindVideoTool) -> AssistantReply:
             ),
         )
     else:
+        # After Continue here, the located tool extends that ended track in its own shape.
+        resumed = (
+            video.continue_client_id
+            if video.continue_client_id == video.client_id and video.label_id == label.id
+            else None
+        )
+        shape: Literal["box", "polygon"] = "polygon" if video.points else "box"
         job = ctx.service.video_tracking.find(
             selected.id,
             VideoFindTrackingRequest(
@@ -501,8 +549,9 @@ def find_and_track(ctx: ToolContext, args: FindVideoTool) -> AssistantReply:
                 base_revision=ctx.context.base_revision,
                 model_id=identifier,
                 label_id=label.id,
+                client_id=resumed,
                 prompt=args.prompt,
-                output=args.output or "box",
+                output=shape if resumed is not None else args.output or "box",
                 frame=0 if args.scope == "whole_video" else video.frame,
                 frame_count=selected.frames
                 if args.scope == "whole_video"
@@ -563,6 +612,8 @@ def clear_inputs(ctx: ToolContext, args: ClearVideoInputs) -> AssistantReply:
 def interaction_mode(
     ctx: ToolContext, mode: InteractionMode | None, target: str | None, name: str | None
 ) -> AssistantReply:
+    if mode in STROKE_INPUTS:
+        raise DomainError(STROKES)
     identifier = ctx.model_id(None, name)
     if not identifier:
         raise DomainError("Select an interactive video model first.")

@@ -18,28 +18,108 @@ limitations under the License.
   padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   height: 100%;
   width: 100%;
   min-width: 0;
   min-height: 0;
+  /* Only a panel too short for its fixed parts scrolls as a whole. */
   overflow-y: auto;
   font-size: 14px;
+  /* Lists and checkboxes are drawn for a dark page. */
+  color-scheme: dark;
 }
-.monailabel-assistant > :not([role="log"]) {
+/* A scrollbar is a thin thumb in the tone of OHIF's own, with no track and
+   no arrow buttons: in the panel, in OHIF's editing panel under it and in
+   the dialog drawn over the page. Chromium and Safari draw that from these
+   rules alone: where scrollbar-color or scrollbar-width is set as well,
+   they draw their own bar, with its buttons. */
+:is(
+  .monailabel-assistant,
+  .monailabel-assistant *,
+  .monailabel-manual,
+  .monailabel-complete
+)::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+:is(
+  .monailabel-assistant,
+  .monailabel-assistant *,
+  .monailabel-manual,
+  .monailabel-complete
+)::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 5px;
+  background: #475569 content-box;
+}
+:is(
+    .monailabel-assistant,
+    .monailabel-assistant *,
+    .monailabel-manual,
+    .monailabel-complete
+  )::-webkit-scrollbar-thumb:hover {
+  background-color: #64748b;
+}
+:is(
+  .monailabel-assistant,
+  .monailabel-assistant *,
+  .monailabel-manual,
+  .monailabel-complete
+)::-webkit-scrollbar-track,
+:is(
+  .monailabel-assistant,
+  .monailabel-assistant *,
+  .monailabel-manual,
+  .monailabel-complete
+)::-webkit-scrollbar-corner {
+  background: transparent;
+}
+/* An engine without those rules colours its own thin bar. */
+@supports not selector(::-webkit-scrollbar) {
+  .monailabel-assistant,
+  .monailabel-assistant *,
+  .monailabel-manual,
+  .monailabel-complete {
+    scrollbar-width: thin;
+    scrollbar-color: #475569 transparent;
+  }
+}
+.monailabel-assistant > :not(.monailabel-panel-body),
+.monailabel-panel-body > * {
   flex-shrink: 0;
 }
-.monailabel-assistant > * {
+.monailabel-assistant > *,
+.monailabel-panel-body > * {
   min-width: 0;
   max-width: 100%;
+}
+/* The heading, the decision, the status line, the prompt box and the
+   actions keep their places; everything else scrolls here, in one piece.
+   A list inside it is sized by this height. */
+.monailabel-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 0;
+  min-height: 96px;
+  overflow-y: auto;
+  container-type: size;
+}
+/* What the panel is doing has a line of its own between the body and the
+   prompt box: kept while empty, so that a status moves nothing, and never
+   drawn over what is being read. */
+.monailabel-panel-status {
+  display: flex;
+  flex-direction: column;
+  min-height: 18px;
+  overflow-wrap: anywhere;
 }
 .monailabel-guide summary {
   cursor: pointer;
   color: #93c5fd;
 }
 .monailabel-guide > div {
-  max-height: 28vh;
-  overflow-y: auto;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
   margin-top: 6px;
@@ -53,6 +133,20 @@ limitations under the License.
 .monailabel-panel-heading h3 {
   font-size: 16px;
   font-weight: 600;
+  margin-right: auto;
+}
+.monailabel-assistant .monailabel-mask-toggle {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  padding: 0;
+  margin-right: 8px;
+  background: transparent;
+  border-color: transparent;
+  color: #94a3b8;
+}
+.monailabel-assistant .monailabel-mask-toggle[aria-pressed="true"] {
+  color: #cffafe;
 }
 .monailabel-assistant a {
   color: #93c5fd;
@@ -95,6 +189,7 @@ limitations under the License.
   font-size: 14px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 .monailabel-assistant small {
   color: #94a3b8;
@@ -102,6 +197,12 @@ limitations under the License.
 }
 .monailabel-assistant small:empty {
   display: none;
+}
+/* What a review aid did. Empty, it stays in the page without height, so
+   that a screen reader announces what comes into it. */
+.monailabel-assistant small.monailabel-aids-status {
+  display: block;
+  color: #a5f3fc;
 }
 .monailabel-composer {
   border: 1px solid #334155;
@@ -112,12 +213,15 @@ limitations under the License.
 .monailabel-composer:focus-within {
   border-color: #67e8f9;
 }
+/* One line until more is typed, so that the body keeps the room. */
 .monailabel-composer textarea {
   display: block;
   border: 0;
   border-radius: 0;
   resize: none;
-  min-height: 80px;
+  field-sizing: content;
+  min-height: 44px;
+  max-height: 128px;
   outline: none;
   box-shadow: none;
 }
@@ -136,6 +240,16 @@ limitations under the License.
   min-height: 44px;
   font-size: 12px;
   color: #94a3b8;
+  /* In a narrow panel the label gives way to Cancel job. */
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.monailabel-composer-actions label input {
+  flex: none;
+}
+.monailabel-composer-buttons {
+  flex: none;
 }
 .monailabel-composer-buttons button {
   display: grid;
@@ -143,6 +257,12 @@ limitations under the License.
   width: 44px;
   height: 44px;
   padding: 0;
+}
+.monailabel-composer-buttons .monailabel-cancel {
+  width: auto;
+  padding: 0 10px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 .monailabel-composer .monailabel-microphone {
   background: transparent;
@@ -167,19 +287,58 @@ limitations under the License.
   min-height: 44px;
   padding-block: 12px;
 }
+.monailabel-next-actions,
+.monailabel-decisions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+/* Compact enough for three in a row at the panel's first width, with a
+   little to spare; in a narrower panel they wrap. */
+.monailabel-next-actions button,
+.monailabel-decisions button {
+  flex: 1 1 auto;
+  padding-inline: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.monailabel-review .monailabel-next-actions {
+  margin-top: 6px;
+}
+.monailabel-decisions {
+  margin-top: 8px;
+}
 .monailabel-interaction input {
   min-height: 32px;
   height: 32px;
-  margin-bottom: 4px;
   padding: 4px 8px;
   font-size: 14px;
+}
+.monailabel-target {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-bottom: 4px;
+}
+.monailabel-target input {
+  flex: 1;
+  min-width: 0;
+}
+/* The color of the label named in Target label, beside the field. */
+.monailabel-label-dot {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin-right: 3px;
 }
 .monailabel-interaction-tools {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 3px;
 }
-.monailabel-interaction-tools button {
+.monailabel-interaction-tools button,
+.monailabel-target button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -215,6 +374,10 @@ limitations under the License.
   height: 20px;
   border-left: 1px solid #334155;
   margin-inline: 3px;
+}
+.monailabel-interaction-break {
+  flex-basis: 100%;
+  height: 0;
 }
 .monailabel-update-action {
   display: inline-flex;
@@ -281,7 +444,7 @@ limitations under the License.
 }
 
 .monailabel-complete {
-  width: min(460px, calc(100vw - 32px));
+  width: min(500px, calc(100vw - 32px));
   max-height: calc(100dvh - 32px);
   margin: auto;
   padding: 28px;
@@ -310,6 +473,9 @@ limitations under the License.
 }
 .monailabel-complete p {
   margin: 12px 0;
+}
+.monailabel-complete p:empty {
+  margin: 0;
 }
 .monailabel-complete-sample {
   color: #94a3b8;
@@ -385,4 +551,125 @@ limitations under the License.
 }
 .monailabel-loading[role="alert"] {
   color: #fca5a5;
+}
+.monailabel-aids {
+  border-bottom: 1px solid #253449;
+  padding-bottom: 4px;
+}
+.monailabel-aids summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: 12px;
+}
+.monailabel-aids-body {
+  overflow-wrap: anywhere;
+}
+.monailabel-aids h4 {
+  margin: 10px 0 4px;
+  font-size: 13px;
+  color: #93c5fd;
+}
+.monailabel-aids p,
+.monailabel-aids li {
+  margin: 2px 0;
+  line-height: 1.5;
+}
+.monailabel-aids ul {
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+}
+.monailabel-aids button,
+.monailabel-aids select {
+  min-height: 32px;
+  padding: 2px 8px;
+  font-size: 13px;
+}
+/* An overlay that is switched on keeps its button lit. */
+.monailabel-aids button[aria-pressed="true"] {
+  background: #0e7490;
+  border-color: #67e8f9;
+  color: white;
+}
+.monailabel-aids textarea {
+  min-height: 56px;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.monailabel-aid-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block: 4px;
+}
+.monailabel-aid-structures li,
+.monailabel-aid-pins li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.monailabel-aid-structures li > span,
+.monailabel-aid-pins li > span {
+  flex: 1;
+  min-width: 0;
+}
+/* The panel stretches its fields; here the name keeps the room. */
+.monailabel-aid-structures li > *:not(span),
+.monailabel-aid-pins li > button {
+  flex: none;
+  width: auto;
+  white-space: nowrap;
+}
+.monailabel-aid-pins small {
+  display: block;
+  color: #94a3b8;
+}
+.monailabel-aid-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+}
+.monailabel-aid-check input {
+  width: auto;
+}
+/* Changed slices in compact rows. Only a list longer than eight rows
+   scrolls in its own space, and half a row shows that there is more. In a
+   body shorter than that the list is as high as the body, so that all of
+   it can be in view at once. */
+.monailabel-aids .monailabel-aid-places {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 4px;
+  margin-block: 4px 6px;
+  max-height: min(268px, 100cqh);
+  overflow-y: auto;
+}
+.monailabel-aids .monailabel-aid-places li {
+  margin: 0;
+}
+.monailabel-aids .monailabel-aid-places button {
+  width: 100%;
+  min-height: 28px;
+  padding: 2px 6px;
+  font-size: 12px;
+  text-align: left;
+}
+/* Where a jump landed: a ring over the image that takes no clicks. */
+.monailabel-place {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  margin: -15px 0 0 -15px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2px rgba(0, 0, 0, 0.8),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+  z-index: 5;
+}
+.monailabel-picking,
+.monailabel-picking * {
+  cursor: crosshair !important;
 }

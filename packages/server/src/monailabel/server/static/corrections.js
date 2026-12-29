@@ -11,17 +11,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc } from "./ui.js";
+import { counted, escapeHTML as esc, labelTagOf } from "./ui.js";
 
 export async function corrections({ api, state, modal, field }, table) {
   const pid = state.project.id;
   const data = await api("/projects/" + pid + "/corrections");
   if (state.project.id !== pid) return;
-  const label = (id) =>
-    esc(
-      state.project.labels.find((l) => l.id === id)?.name ||
-        "Archived structure",
-    );
+  const label = (id) => labelTagOf(state.project, id, "Archived label");
   const models = new Map(state.models.map((m) => [m.id, esc(m.name)]));
   const assets = new Map(state.assets.map((a) => [a.id, a]));
   const percent = (v) => (100 * v).toFixed(1) + "%";
@@ -49,7 +45,7 @@ export async function corrections({ api, state, modal, field }, table) {
   }
   const options = priority.length
     ? `<h3>Correction priorities</h3><p>One case per group, sorted by changed foreground fraction. Selection replaces the dataset selection. In Models, use Filter samples → Selected samples before training.</p>${table(
-        ["Sample", "Structure", "Changed"],
+        ["Sample", "Label", "Changed"],
         priority
           .slice(0, 10)
           .map(
@@ -60,20 +56,20 @@ export async function corrections({ api, state, modal, field }, table) {
     : "";
   modal(
     "Correction analytics",
-    `<p>${data.cases} current accepted masks with correction records${data.edits || data.active_seconds ? ` · ${data.edits} reported edits · ${Math.round(data.active_seconds / 60)} reported active minutes` : ""}</p>
+    `<p>${counted(data.cases, "current accepted mask")} with correction records${data.edits || data.active_seconds ? ` · ${counted(data.edits, "reported edit")} · ${counted(Math.round(data.active_seconds / 60), "reported active minute")}` : ""}</p>
  <p>Excludes evaluation and validation groups. Edit counts and time are optional viewer reports. Changes compare the last applied single-model proposal against the inspected mask, divided by their foreground union. Case mix and prompts vary. Use held-out evaluation for accuracy.</p>` +
       (rows.length
         ? table(
-            ["Structure", "Model", "Cases", "Changed"],
+            ["Label", "Model", "Cases", "Changed"],
             rows.map(
               (r) =>
                 `<tr><td>${label(r.label_id)}</td><td>${models.get(r.model_id) || "Archived model"}</td><td>${r.cases}</td><td>${percent(score(r))}</td></tr>`,
             ),
           )
-        : "<p>Apply a model preview and review the submitted mask to see per-structure changes.</p>") +
+        : "<p>Apply a model preview and review the submitted mask to see the changes of each label.</p>") +
       (suggestions.length
         ? `<h3>Model suggestions</h3><ul>${suggestions.join("")}</ul>`
-        : "<p>Suggestions need at least two models with three cases each for the same structure.</p>") +
+        : "<p>Suggestions need at least two models with three cases each for the same label.</p>") +
       options,
     async (form) => {
       if (!priority.length) return;

@@ -57,6 +57,12 @@ def test_chat_waits_for_readiness_and_preserves_the_draft(tmp_path, provider):
                 draft = page.locator("#chat-input")
                 prompt = "Create a project called Liver follow-up"
                 expect(status).to_have_text("Checking coordinator tool calling.")
+                # The panel names the model in use before and after it is ready.
+                expect(page.locator("#assistant-model")).to_have_text(
+                    "Model: gpt-6-astra · OpenAI"
+                    if provider == "openai"
+                    else f"Model: {runtime.profile.repository.split('/')[-1]} · local"
+                )
                 expect(send).to_be_disabled()
                 draft.fill(prompt)
                 draft.press("Enter")

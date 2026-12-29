@@ -27,6 +27,7 @@ from monailabel.server.access import Principal, Service
 from monailabel.server.network import read_limited
 from monailabel.server.service import Services
 from monailabel.server.video.models import VideoEditor
+from monailabel.server.video.tracking import range_refusal
 
 MAX_ANNOTATION_BYTES = 32 * 1024 * 1024
 
@@ -66,18 +67,42 @@ def editor_info(editor_id: str, service: Service, user: Principal) -> dict[str, 
     service.auth.require(user, editor.project_id)
     asset = service.store.get(VideoAsset, editor.asset_id)
     project = service.store.get(Project, editor.project_id)
+    models = [
+        model
+        for model in service.models.available(project.id)
+        if service.video_tracking.supports(model)
+        or (model.interaction and model.interaction.video_scopes)
+    ]
     return {
         "editor": editor.model_dump(mode="json"),
         "video": asset.model_dump(mode="json"),
         "project": project.model_dump(mode="json"),
         "roles": sorted(service.auth.roles(user, project.id)),
-        "detection_models": [
-            model.model_dump(mode="json")
-            for model in service.models.available(project.id)
-            if service.video_tracking.supports(model)
-            or (model.interaction and model.interaction.video_scopes)
-        ],
+        "detection_models": [model.model_dump(mode="json") for model in models],
+        # By model: the answer a request to track a range would get, shown instead of it.
+        "range_refusals": {
+            model.id: refusal for model in models if (refusal := range_refusal(model))
+        },
     }
+
+
+@router.get("/api/cvat/editors/{editor_id}/health")
+def editor_health(editor_id: str, service: Service, user: Principal) -> dict[str, str | None]:
+    """Why the editor cannot be used right now, or nothing when it can."""
+    editor = service.store.get(VideoEditor, editor_id)
+    service.auth.require(user, editor.project_id)
+    if not service.video_editors.managed:
+        raise DomainError("This workspace uses an external CVAT viewer.", status=404)
+    try:
+        service.video_editors.require_healthy()
+        service.video_editors.require_space()
+    except DomainError as problem:
+        if problem.status not in {503, 507}:
+            raise
+        # The reason names no server path, and the Activity page shows the same sentence
+        # to every member of the project.
+        return {"problem": str(problem)}
+    return {"problem": None}
 
 
 @router.get("/tasks/{task_id}/jobs/{job_id}")
@@ -89,6 +114,8 @@ def native(task_id: int, job_id: int, service: Service, user: Principal) -> HTML
     page = page.replace(
         "<head>",
         '<head><script src="/static/cvat-bridge.js"></script>'
+        # A module: it shares the table of shortcuts with the page around CVAT.
+        '<script type="module" src="/static/cvat-frame-keys.js"></script>'
         '<link rel="stylesheet" href="/static/cvat-native.css">',
         1,
     )
@@ -221,6 +248,10 @@ async def proxy(path: str, request: Request, service: Service, user: Principal) 
         request, MAX_ANNOTATION_BYTES, "CVAT annotation request exceeds 32 MiB."
     )
     client = await run_in_threadpool(service.video_editors.configured)
+    if method != "GET":
+        # CVAT's database can stop in the middle of a save when its disk fills up; a
+        # refused save leaves the draft open in the browser.
+        await run_in_threadpool(service.video_editors.require_space, len(body), "save again")
     try:
         upstream = await run_in_threadpool(
             client.http.request,

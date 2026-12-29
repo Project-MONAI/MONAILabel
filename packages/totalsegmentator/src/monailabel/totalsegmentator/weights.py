@@ -97,6 +97,10 @@ def pretrained_weights(provider: str, progress: Progress = lambda _: None) -> Pa
                     raise DomainError(
                         "Cached TotalSegmentator weights differ from the pinned release."
                     )
+    except httpx.HTTPError as exc:
+        raise DomainError(
+            "Could not download the pinned TotalSegmentator checkpoint. Retry online."
+        ) from exc
     finally:
         lock.release()
     return folder

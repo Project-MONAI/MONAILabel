@@ -33,8 +33,11 @@ class InteractionHints {
     List<Map> visible() { objects.findAll { it.target.equalsIgnoreCase(target()) } }
     boolean active() { panel.imageData && viewer?.imageData == panel.imageData && panel.modelChoice.value?.interaction }
     void install() {
-        viewer = panel.qupath.viewer
         objects = new ArrayList((List)(panel.imageData.getProperty('MONAILabel.InputHints') ?: []))
+        mode = 'navigate'; start = null
+        // The viewer keeps its filters and its overlay when another sample opens in it.
+        if (viewer != null) return
+        viewer = panel.qupath.viewer
         viewer.view.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, { event ->
             if (active() && event.code == javafx.scene.input.KeyCode.ESCAPE) {
                 navigate(); panel.controls()
@@ -94,7 +97,7 @@ class InteractionHints {
         if (action.asset_id != panel.asset.id || action.base_revision != panel.asset.revision || !panel.backend.json.toJsonTree(action.expected).equals(panel.backend.json.toJsonTree(objects)))
             throw new IllegalStateException('The viewer inputs changed. Retry the request; your annotations are preserved.')
         if (action.client_action == 'set_interaction_mode') {
-            if (action.model_id) panel.modelChoice.selectionModel.select(panel.modelChoice.items.find { it.id == action.model_id })
+            if (action.model_id) panel.chooseModel((String)action.model_id)
             if (action.target) panel.targetChoice.editor.text = action.target
             mode = action.mode
         } else {

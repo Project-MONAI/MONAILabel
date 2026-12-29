@@ -24,6 +24,23 @@ from monailabel.core.errors import DomainError
 from monailabel.dicom.series import LPS_RAS
 
 
+def display_window(
+    image: NDArray[np.float32], low: float, high: float, integer: bool
+) -> tuple[float, float]:
+    """The window centre and width a viewer opens the copy with."""
+    # CT in Hounsfield units: whole numbers, air around the body and something denser
+    # than soft tissue. Its full range would leave the organs one shade of grey.
+    if integer and low <= -900 and high >= 200:
+        return 40.0, 400.0
+    # Otherwise the bulk of the values, so that a few outliers do not flatten the picture.
+    lower, upper = (float(value) for value in np.percentile(image, (0.5, 99.5)))
+    if upper <= lower:
+        lower, upper = low, high
+    # DICOM's linear window shows the values from c - 0.5 - (w - 1) / 2 to
+    # c - 0.5 + (w - 1) / 2, and its width is never below one.
+    return (lower + upper + 1) / 2, upper - lower + 1
+
+
 def viewing_series(
     image: NDArray[np.float32],
     affine: NDArray[np.float64],
@@ -46,6 +63,7 @@ def viewing_series(
     integer = low >= -32768 and high <= 32767 and np.equal(image, np.rint(image)).all()
     slope = 1.0 if integer or high == low else (high - low) / 65535
     intercept = 0.0 if integer else low if high == low else low + 32768 * slope
+    centre, width = display_window(image, low, high, bool(integer))
     study_uid, series_uid, frame_uid = generate_uid(), generate_uid(), generate_uid()
     files = []
     for index in range(image.shape[2]):
@@ -91,8 +109,8 @@ def viewing_series(
             format_number_as_ds(intercept),
         )
         ds.RescaleType = "US"
-        ds.WindowCenter = format_number_as_ds((low + high) / 2)
-        ds.WindowWidth = format_number_as_ds(max(high - low, 1.0))
+        ds.WindowCenter = format_number_as_ds(centre)
+        ds.WindowWidth = format_number_as_ds(width)
         pixels = np.clip(
             np.rint((image[:, :, index].astype(np.float64) - intercept) / slope), -32768, 32767
         )

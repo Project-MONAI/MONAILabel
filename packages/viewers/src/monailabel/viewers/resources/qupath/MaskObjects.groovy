@@ -22,22 +22,43 @@ import qupath.lib.roi.RoiTools
 
 /** Pixel-exact transfer between the service's row-major masks and native editable ROIs. */
 class MaskObjects {
+    /** The most pixels a mask of one whole image may have; a whole slide has far more. */
+    static final long MAX_PIXELS = 16777216L
     static String labelName(object) { object.pathClass?.baseClass?.toString() }
+    /** A project label's QuPath class in the project's color; without one QuPath keeps the color it derives from the name. */
+    static PathClass pathClass(Map label) {
+        def pathClass = PathClass.fromString((String)label.name)
+        // Classes are shared by name, and fromString(name, color) leaves an existing one as it was.
+        if (label.color instanceof String && label.color ==~ /#[0-9a-fA-F]{6}/) {
+            int rgb = Integer.decode((String)label.color)
+            pathClass.setColor((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff)
+        }
+        return pathClass
+    }
+    /** The classes QuPath offers for a project: its foreground labels. */
+    static List classes(List labels) { labels.findAll { (it.id as int) != 0 }.collect { pathClass((Map)it) } }
+    /** Refuse before allocating: a mask of a whole slide would be gigabytes. */
+    static void requireBounded(int width, int height) {
+        if ((long)width * height > MAX_PIXELS)
+            throw new IllegalArgumentException('Whole slides are read by region. Select a region instead of using the whole image.')
+    }
     static List decode(byte[] mask, int width, int height, List labels) {
+        requireBounded(width, height)
         if (mask.length != width * height) throw new IllegalArgumentException('Mask dimensions differ from the sample.')
         float[] pixels = new float[mask.length]
         for (int i = 0; i < mask.length; i++) pixels[i] = Byte.toUnsignedInt(mask[i])
         def objects = ContourTracing.createAnnotations(SimpleImages.createFloatImage(pixels, width, height), null, 1, -1)
-        def names = labels.collectEntries { [(it.id as int): it.name] }
+        def known = labels.collectEntries { [(it.id as int): it] }
         for (def object : objects) {
             int id = Integer.parseInt(object.name)
-            if (!names.containsKey(id)) throw new IllegalArgumentException('Unknown mask label ' + id)
-            object.setPathClass(PathClass.fromString(names[id]))
-            object.setName(names[id])
+            if (!known.containsKey(id)) throw new IllegalArgumentException('Unknown mask label ' + id)
+            object.setPathClass(pathClass((Map)known[id]))
+            object.setName((String)known[id].name)
         }
         return objects
     }
     static byte[] encode(Collection objects, int width, int height, List labels) {
+        requireBounded(width, height)
         def names = labels.collectEntries { [(it.name): (it.id as int)] }
         def image = new BufferedImage(width, height, BufferedImage.TYPE_BYTE_GRAY)
         byte[] result = new byte[width * height]

@@ -52,7 +52,7 @@ def encode_seg(
             raise DomainError("The mask does not match the original DICOM slices.")
     present = [int(i) for i in np.flatnonzero(label_counts(mask)) if i]
     if not present:
-        raise DomainError("A DICOM segmentation needs at least one nonempty structure.")
+        raise DomainError("A DICOM segmentation needs at least one nonempty label.")
     if mask.size * len(present) > 512 * 1024**2:
         raise DomainError("The expanded DICOM segmentation exceeds the export size limit.")
     by_id = {label.id: label for label in labels}

@@ -11,4 +11,4 @@ monailabel
 
 Omit `--pre` for stable releases. Open [localhost:8000](http://localhost:8000). Sign in or create the first administrator for an empty workspace.
 
-[Quickstart](https://github.com/Project-MONAI/MONAILabel/blob/1.0/README.md#quickstart) · [System architecture](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/design.md) · [Project agents](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/agents.md) · [Workflows](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/workflows.md).
+[Quickstart](https://github.com/Project-MONAI/MONAILabel/blob/1.0/README.md#quickstart) · [Guides](https://github.com/Project-MONAI/MONAILabel/blob/1.0/README.md#documentation) · [Project agents](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/agents.md) · [Architecture](https://github.com/Project-MONAI/MONAILabel/blob/1.0/docs/implementation.md).

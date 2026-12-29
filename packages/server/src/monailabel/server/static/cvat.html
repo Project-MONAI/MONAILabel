@@ -23,25 +23,51 @@ limitations under the License.
   <body>
     <header>
       <a id="back" href="/datasets">← Workspace</a>
-      <h1 id="title">Preparing CVAT…</h1>
+      <h1 id="title">Opening the editor…</h1>
       <span id="revision"></span>
+      <button
+        id="annotations-toggle"
+        class="secondary"
+        data-shortcut="mask"
+        title="Show or hide the annotations drawn on the video"
+        disabled
+      >
+        Hide annotations
+      </button>
+      <button
+        id="panel-toggle"
+        class="secondary"
+        aria-expanded="true"
+        aria-controls="panel"
+        title="Give CVAT the full width, or show the MONAI Label panel again"
+      >
+        Hide panel
+      </button>
     </header>
     <main>
       <iframe id="editor" title="CVAT annotation editor"></iframe>
-      <aside aria-label="MONAI Label Assistant">
+      <p id="unavailable" role="alert" hidden></p>
+      <aside id="panel" aria-label="MONAI Label Assistant">
         <h2>MONAI Label Assistant</h2>
         <label for="detection-model" class="control-label">Model</label>
         <select id="detection-model" aria-label="Annotation model">
           <option value="">Use chat default</option>
         </select>
+        <label for="model-version" class="control-label" hidden>Version</label>
+        <select id="model-version" aria-label="Model version" hidden></select>
         <label for="target-label" class="control-label">Target label</label>
-        <input
-          id="target-label"
-          aria-label="Target label"
-          list="target-labels"
-          placeholder="Choose or type a target label"
-          maxlength="80"
-        />
+        <span class="label-field">
+          <span id="target-color" hidden></span>
+          <input
+            id="target-label"
+            aria-label="Target label"
+            data-shortcut="previous-label next-label"
+            title="Target label"
+            list="target-labels"
+            placeholder="Choose or type a target label"
+            maxlength="80"
+          />
+        </span>
         <datalist id="target-labels"></datalist>
         <label for="target-object" class="control-label" hidden
           >Object instance</label
@@ -57,7 +83,12 @@ limitations under the License.
           <span id="input-tools"></span>
           <span id="input-separator" class="tool-separator" hidden></span>
           <div class="update-action">
-            <button id="update-frame" title="Update the current frame">
+            <button
+              id="update-frame"
+              data-shortcut="update"
+              title="Update the current frame"
+              disabled
+            >
               ▶ Update frame
             </button>
             <details id="update-options">
@@ -74,11 +105,22 @@ limitations under the License.
                   step="1"
                 />
                 <button id="track-range">Track range</button>
+                <p id="range-refusal" class="muted" role="note" hidden></p>
               </div>
             </details>
           </div>
         </div>
-        <p id="selection" class="muted">Loading the video…</p>
+        <p id="selection" class="muted">Reading the editor session…</p>
+        <div id="resume" class="actions" hidden>
+          <select id="resume-track" aria-label="Ended track"></select>
+          <button
+            id="resume-here"
+            class="secondary"
+            title="Show this ended track again on the current frame, to correct it and continue tracking"
+          >
+            Continue here
+          </button>
+        </div>
         <div
           id="messages"
           role="log"
@@ -98,6 +140,8 @@ limitations under the License.
             id="prompt"
             rows="3"
             placeholder="Locate or segment a tool…"
+            data-shortcut="prompt"
+            title="Ask about this video"
             required
           ></textarea>
           <div class="composer-actions">
@@ -109,14 +153,149 @@ limitations under the License.
         <p id="status" role="status" aria-live="polite"></p>
         <div class="annotation-actions">
           <div class="actions">
+            <button
+              id="undo-proposal"
+              class="secondary"
+              title="Take back the last model result applied to this draft"
+              disabled
+            >
+              Undo proposal
+            </button>
             <button id="save" class="secondary" disabled>Save draft</button>
-            <button id="submit" disabled>Submit for review</button>
+            <button
+              id="submit"
+              data-shortcut="submit"
+              title="Save the draft and submit it for review"
+              disabled
+            >
+              Submit for review
+            </button>
+          </div>
+          <div class="actions">
+            <button
+              id="next-sample"
+              class="secondary"
+              data-shortcut="next"
+              title="Save the draft in CVAT and open the next sample that waits for you"
+              disabled
+            >
+              Next sample
+            </button>
+            <button
+              id="submit-next"
+              title="Submit for review, then open the next sample that waits for you"
+              disabled
+            >
+              Submit and next
+            </button>
           </div>
           <details id="review" hidden>
             <summary>Review submitted revision</summary>
+            <label for="review-item" hidden>Review item</label>
+            <select id="review-item" hidden>
+              <option value="">Whole video</option>
+            </select>
+            <p id="decision" class="muted"></p>
+            <label for="review-comment">Review comment (optional)</label>
+            <textarea id="review-comment" rows="2" maxlength="4000"></textarea>
             <div class="actions">
-              <button id="accept">Accept</button>
-              <button id="changes" class="secondary">Request changes</button>
+              <button
+                id="accept"
+                data-shortcut="good"
+                title="Accept the submitted revision"
+              >
+                Accept
+              </button>
+              <button
+                id="changes"
+                class="secondary"
+                data-shortcut="changes"
+                title="Request changes to the submitted revision"
+              >
+                Request changes
+              </button>
+            </div>
+            <div class="actions">
+              <button
+                id="accept-next"
+                title="Accept, then open the next review that waits for you"
+                disabled
+              >
+                Accept and next
+              </button>
+              <button
+                id="changes-next"
+                class="secondary"
+                title="Request changes, then open the next review that waits for you"
+                disabled
+              >
+                Request changes and next
+              </button>
+            </div>
+          </details>
+          <details id="aids" hidden>
+            <summary id="aids-summary">Review aids</summary>
+            <h3>What changed</h3>
+            <p id="changes-summary" class="muted" role="status"></p>
+            <select
+              id="changes-places"
+              aria-label="Jump to changed frames"
+              hidden
+            ></select>
+            <label class="check">
+              <input type="checkbox" id="changes-overlay" disabled />
+              <span class="swatch earlier"></span>
+              Show the earlier revision on the video
+            </label>
+            <p id="changes-inexact" class="muted" hidden>
+              Between two keyframes with different outlines, the earlier outline
+              is shown as on its keyframe.
+            </p>
+            <h3>Model results</h3>
+            <p id="model-summary" class="muted" role="status"></p>
+            <select
+              id="model-proposals"
+              aria-label="Model result to compare with"
+              hidden
+            ></select>
+            <select
+              id="model-places"
+              aria-label="Jump to frames that differ from the model result"
+              hidden
+            ></select>
+            <label class="check">
+              <input type="checkbox" id="model-overlay" disabled />
+              <span class="swatch model"></span>
+              Show the model result on the video
+            </label>
+            <h3>Labels</h3>
+            <select
+              id="structures"
+              aria-label="Jump to a label"
+              hidden
+            ></select>
+            <h3>Pins</h3>
+            <p id="pins-summary" class="muted" role="status"></p>
+            <ul id="pins"></ul>
+            <label for="pin-comment">Pin this frame</label>
+            <textarea
+              id="pin-comment"
+              rows="2"
+              maxlength="1000"
+              placeholder="Comment or question about this frame"
+            ></textarea>
+            <div class="actions">
+              <label class="check">
+                <input type="checkbox" id="pin-help" />
+                Request help
+              </label>
+              <button
+                id="pin-add"
+                class="secondary"
+                title="Pin the selected object on this frame, or the middle of the frame"
+              >
+                Add pin
+              </button>
             </div>
           </details>
         </div>

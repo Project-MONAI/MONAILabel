@@ -15,6 +15,7 @@ limitations under the License.
 const paths = {
   overview: "/",
   work: "/work",
+  agents: "/agents",
   datasets: "/datasets",
   models: "/models",
   review: "/reviews",
@@ -30,10 +31,23 @@ export function pageFromURL(url) {
   return Object.keys(paths).find((page) => paths[page] === path) || "overview";
 }
 
-export function pageURL(page, current, projectId) {
+// What an address of the Agents page names: a run of New label such as "label-1", an
+// agent such as "prepare", or one job such as "run-<job id>". Without it the page lists
+// the runs and the agents.
+export const agentFromURL = (url) => url.searchParams.get("agent");
+// The tab of a run of New label that the address names.
+export const tabFromURL = (url) => url.searchParams.get("tab");
+
+// `agent` is what the Agents page shows and `tab` the tab of a run; no other page keeps
+// either.
+export function pageURL(page, current, projectId, agent = null, tab = null) {
   const url = new URL(current);
   url.pathname = paths[page];
   url.searchParams.delete("page");
+  if (page === "agents" && agent) url.searchParams.set("agent", agent);
+  else url.searchParams.delete("agent");
+  if (page === "agents" && agent && tab) url.searchParams.set("tab", tab);
+  else url.searchParams.delete("tab");
   // Keep explicit project links correct when the project changes. Ordinary
   // section URLs stay short; their project selection lives in session storage.
   if (url.searchParams.has("project")) {

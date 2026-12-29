@@ -12,6 +12,7 @@
 """A training result report, also available for checkpoints created before reporting."""
 
 import logging
+from functools import partial
 
 from monailabel.core.errors import Cancelled, DomainError
 from monailabel.core.models import Job, ModelRecord, Project, Snapshot, TrainingReport
@@ -64,10 +65,22 @@ class TrainingReports:
                 context.progress(start + (0.99 - start) * index / count)
                 context.log(f"Evaluating held-out case {index + 1} of {count}.")
 
-            metrics, iou = self.scorer.score(
-                project, model, validation, ids, progress, context.check_cancelled
+            protocol, window = self.scorer.prompt_protocol(model)
+            if protocol:
+                report = report.model_copy(
+                    update={"prompt_protocol": protocol, "prompt_window": window}
+                )
+                context.log(self.scorer.describe(protocol, window))
+            # An automatic model is scored exactly as before; only prompts have a window.
+            score = (
+                partial(self.scorer.score, prompt_window=window) if protocol else self.scorer.score
             )
-            context.log(f"Evaluation complete. Mean Dice: {metrics.mean_dice:.4f}.")
+            metrics, iou = score(project, model, validation, ids, progress, context.check_cancelled)
+            context.log(
+                "Evaluation complete"
+                + (f" under {protocol} prompts" if protocol else "")
+                + f". Mean Dice: {metrics.mean_dice:.4f}."
+            )
             return report.model_copy(update={"metrics": metrics, "per_class_iou": iou})
         except Cancelled:
             raise

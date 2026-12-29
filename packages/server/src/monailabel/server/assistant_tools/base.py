@@ -27,10 +27,13 @@ from monailabel.core.models import (
     Contract,
     ModelRecord,
     Project,
+    Role,
     User,
 )
 from monailabel.core.video import VideoAsset
 from monailabel.server.labels import prompt_model
+from monailabel.server.selection import remote_model
+from monailabel.server.slides import regions as slide_regions
 
 if TYPE_CHECKING:
     from monailabel.server.service import Services
@@ -50,19 +53,36 @@ _CURRENT_WORK = (
 )
 
 
+_REVIEW_COMMANDS = {
+    "accepted": r"(?:(?:(?:(?:this |the )?(?:segmentation|mask|annotation) )?looks good\. )?"
+    rf"(?:accept|approve){_CURRENT_WORK}"
+    rf"|mark{_CURRENT_WORK} (?:as )?(?:good|accepted))",
+    "changes_requested": rf"(?:request changes|reject{_CURRENT_WORK}"
+    rf"|mark{_CURRENT_WORK} (?:as )?(?:bad|needs changes))(?:[;:] .+)?",
+    "pending": rf"reset{_CURRENT_WORK} to pending",
+}
+
+
+def _review_command(message: str) -> str:
+    return " ".join(message.casefold().split()).rstrip(".!").removeprefix("please ")
+
+
 def require_review(message: str, verdict: str) -> None:
     """A model cannot turn a skip or a request for changes into an approval."""
-    command = " ".join(message.casefold().split()).rstrip(".!").removeprefix("please ")
-    patterns = {
-        "accepted": r"(?:(?:(?:(?:this |the )?(?:segmentation|mask|annotation) )?looks good\. )?"
-        rf"(?:accept|approve){_CURRENT_WORK}"
-        rf"|mark{_CURRENT_WORK} (?:as )?(?:good|accepted))",
-        "changes_requested": rf"(?:request changes|reject{_CURRENT_WORK}"
-        rf"|mark{_CURRENT_WORK} (?:as )?(?:bad|needs changes))(?:[;:] .+)?",
-        "pending": rf"reset{_CURRENT_WORK} to pending",
-    }
-    if not re.fullmatch(patterns[verdict], command):
+    if not re.fullmatch(_REVIEW_COMMANDS[verdict], _review_command(message)):
         raise DomainError("Say “Accept”, “Request changes” or use the review controls.")
+
+
+def review_command(message: str) -> dict[str, str] | None:
+    """The decision an exact review command states, so it needs no model to interpret it."""
+    command = _review_command(message)
+    if re.fullmatch(_REVIEW_COMMANDS["accepted"], command):
+        return {"verdict": "accepted"}
+    if re.fullmatch(_REVIEW_COMMANDS["changes_requested"], command):
+        # The reason follows the first separator and keeps the reviewer's own wording.
+        reason = re.split(r"[;:] ", " ".join(message.split()), maxsplit=1)[1:]
+        return {"verdict": "changes_requested", "comment": reason[0] if reason else ""}
+    return None
 
 
 def require_submission(message: str) -> None:
@@ -73,6 +93,31 @@ def require_submission(message: str) -> None:
         command,
     ):
         raise DomainError("To submit the current work, say “Submit for review” or use the viewer.")
+
+
+def asks_submission(message: str) -> bool:
+    """Whether the user's own words ask to send results to review."""
+    return bool(
+        re.search(
+            r"\bsubmit|\b(?:send|sent|queue|put|move|hand|pass)\b.*\b(?:for|to|in|into)\b"
+            r".{0,20}\breviews?\b",
+            message,
+            re.IGNORECASE | re.DOTALL,
+        )
+    )
+
+
+def asks_preview(message: str) -> bool:
+    """Whether the user's own words ask for Generate masks, or to choose before a run."""
+    return bool(
+        re.search(
+            r"\bgenerat\w*\b.{0,40}\bmasks?\b|\bpreview\b"
+            r"|\bbefore (?:running|starting|it (?:runs|starts)|you (?:run|start))\b"
+            r"|\blet me (?:choose|pick|check|confirm|see)\b",
+            message,
+            re.IGNORECASE | re.DOTALL,
+        )
+    )
 
 
 def require_clear(
@@ -117,7 +162,7 @@ def require_clear(
         raise DomainError(error)
 
 
-def _mentions_model(message: str, model: ModelRecord) -> bool:
+def mentions_model(message: str, model: ModelRecord) -> bool:
     """Check a proposed override against the user's words, never tool or history text."""
 
     def normalize(text: str) -> str:
@@ -146,6 +191,9 @@ class ToolContext:
     user: User
     context: AssistantContext
     message: str
+    # Whether server policy lets this account create projects. Chat offers creation only
+    # then; the tools that create one check the policy themselves either way.
+    creates_projects: bool = True
 
     @property
     def project(self) -> Project:
@@ -156,7 +204,11 @@ class ToolContext:
         asset = self.service.store.get(Asset, require(self.context.asset_id, "an asset"))
         if asset.project_id != self.project_id:
             raise DomainError("Selected asset belongs to another project.")
-        if self.context.base_revision is not None and asset.revision != self.context.base_revision:
+        # A region of a whole slide is at its own revision, which other regions do not move.
+        if self.context.base_revision is not None and (
+            slide_regions.revision(self.service.store, asset, self.context.image_region)
+            != self.context.base_revision
+        ):
             raise Conflict(
                 "The saved annotation changed while interpreting this prompt. Reload and retry."
             )
@@ -194,20 +246,47 @@ class ToolContext:
                     code="invalid_model_selection",
                 )
             identifier = matches[0].id
-        selected = self.context.model_id
-        chosen = identifier or selected
+        chosen = self.named_model(identifier) or self.context.model_id
         if targets is not None:
-            # Tool arguments alone must not switch the model that receives viewer data.
-            if selected and identifier and identifier != selected:
-                proposed = self.service.models.get(project.id, identifier)
-                if not _mentions_model(self.message, proposed):
-                    chosen = selected
             return self.service.models.select_for_targets(
                 project, source or self.asset, targets, chosen
             )
         if chosen:
             self.service.models.get(project.id, chosen)
         return prompt_model(self.service.store, project, chosen)
+
+    def named_model(self, identifier: str | None) -> str | None:
+        """A tool's model argument, unless only the user's words may choose that model.
+
+        A tool argument alone never replaces the selected model or sends data to a hosted
+        one; the caller then falls back to the selection or default.
+        """
+        if identifier and identifier != self.context.model_id:
+            proposed = self.service.models.get(self.project.id, identifier)
+            if (self.context.model_id or remote_model(proposed)) and not mentions_model(
+                self.message, proposed
+            ):
+                return None
+        return identifier
+
+    def require_chosen(self, *models: ModelRecord) -> None:
+        """Refuse a hosted model that nobody chose.
+
+        A request in a viewer that names no model uses the model selected there, and
+        otherwise a default. A default that runs outside the workspace is not the
+        person's choice, so nothing is sent to it and the reply does not name it.
+        """
+        for model in models:
+            if (
+                remote_model(model)
+                and model.id != self.context.model_id
+                and not mentions_model(self.message, model)
+            ):
+                raise DomainError(
+                    "Select a model in the viewer, or name one in your message. The default "
+                    "for this request runs outside this workspace, and nothing was sent to it.",
+                    code="model_choice_required",
+                )
 
     def model(self, identifier: str | None) -> ModelRecord:
         return self.service.models.get(
@@ -248,6 +327,32 @@ class Tool:
     action: str
     workspace: bool
     requires_asset: bool
+    # A tool this account cannot use stays registered: a call made anyway reaches the
+    # tool's own refusal instead of being repaired into a different action.
+    offered: bool = True
+
+
+NOT_REVIEWING = (
+    "A review decision is recorded in review mode. Open the sample from Reviews to decide "
+    "on it. Nothing was recorded."
+)
+NOT_A_REVIEWER = (
+    "A review decision is recorded in review mode, by a reviewer who opens the sample from "
+    "Reviews. Nothing was recorded."
+)
+SUBMIT_INSTEAD = " Choose Submit for review to send this annotation to a reviewer."
+
+
+def not_reviewing(ctx: ToolContext) -> str:
+    """Why a review decision is not recorded outside review mode, and what to do instead."""
+    reviewer = bool(
+        ctx.project_id
+        and ctx.service.auth.roles(ctx.user, ctx.project_id) & {Role.MANAGER, Role.REVIEWER}
+    )
+    if reviewer:
+        return NOT_REVIEWING
+    # A viewer open for annotation offers the step that does hand the work on.
+    return NOT_A_REVIEWER + (SUBMIT_INSTEAD if "submit" in ctx.context.viewer_actions else "")
 
 
 class ToolRegistry:
@@ -265,6 +370,7 @@ class ToolRegistry:
         action: str = "read",
         workspace: bool = False,
         requires_asset: bool = False,
+        offered: bool = True,
     ) -> None:
         self.tools[name] = Tool(
             ToolDefinition(name=name, description=description, parameters=tool_schema(args)),
@@ -273,13 +379,15 @@ class ToolRegistry:
             action,
             workspace,
             requires_asset,
+            offered,
         )
 
     def definitions(self) -> list[ToolDefinition]:
         return [
             tool.definition
             for tool in self.tools.values()
-            if (self.context.project_id or tool.workspace)
+            if tool.offered
+            and (self.context.project_id or tool.workspace)
             and (self.context.context.asset_id or not tool.requires_asset)
         ]
 
@@ -287,6 +395,13 @@ class ToolRegistry:
         tool = self.tools.get(call.name)
         if not tool or not (self.context.project_id or tool.workspace):
             raise DomainError("This tool is not available in the current workspace.")
+        if (
+            call.name == "review_annotation"
+            and "review_annotation" not in self.context.context.viewer_actions
+        ):
+            # Said before the role is checked: an annotator who asks is told how the work
+            # goes on, and not only that the role forbids it. Nothing is recorded either way.
+            raise DomainError(not_reviewing(self.context))
         if self.context.project_id:
             self.context.service.auth.require(
                 self.context.user, self.context.project_id, tool.action

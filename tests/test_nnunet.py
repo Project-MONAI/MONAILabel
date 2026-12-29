@@ -269,11 +269,24 @@ def test_worker_cancellation_terminates_its_process_group(tmp_path, monkeypatch)
     assert events == [("kill", 12345), ("wait", 5)]
 
 
+def test_a_stated_worker_failure_reaches_the_job_as_one_line(tmp_path, monkeypatch):
+    from monailabel.monai import nnunet_runtime as runtime
+
+    # No GPU in the worker process: project members read this failure in the job log.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(DomainError) as refused:
+        runtime.run_worker(tmp_path, {"operation": "predict"}, lambda _: None)
+    assert str(refused.value) == (
+        "nnU-Net v2 worker failed: "
+        "MONAI Label needs an NVIDIA GPU, and PyTorch cannot access one.\n"
+    )
+
+
 @pytest.mark.skipif(
     os.environ.get("MONAILABEL_TEST_NNUNET_GPU") != "1", reason="Opt-in nnU-Net GPU integration"
 )
 @pytest.mark.parametrize("modality", ["CT", "MRI"])
-def test_gpu_scratch_continue_finetune_and_source_grid(tmp_path, modality):
+def test_gpu_scratch_continue_finetune_and_source_grid(tmp_path, modality, device_rule):
     import torch
 
     examples = samples()

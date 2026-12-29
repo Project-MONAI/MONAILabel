@@ -40,6 +40,8 @@ from monailabel.server.access import Principal, Service, authorize
 from monailabel.server.data import validate_mask
 from monailabel.server.drafts import mask_response
 from monailabel.server.inspection import check_labels, open_pair
+from monailabel.server.service import Services
+from monailabel.server.slides import READINGS, require_bounded
 from monailabel.server.uploads import read_grid
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
@@ -48,6 +50,51 @@ router = APIRouter(prefix="/api", dependencies=[Depends(authorize)])
 @router.get("/projects/{project_id}/pins")
 def pins(project_id: str, service: Service) -> list[ReviewPin]:
     return service.store.list(ReviewPin, project_id)
+
+
+class SamplePin(ReviewPin):
+    """A pin as a viewer lists it beside the sample it belongs to."""
+
+    author: str
+    can_resolve: bool
+    # False for a pin that was made on an earlier revision of the sample.
+    current: bool
+
+
+def sample_pins(
+    source: Asset | VideoAsset, user: User, service: Services, resolved: bool
+) -> list[SamplePin]:
+    reviewer = bool(service.auth.roles(user, source.project_id) & {Role.MANAGER, Role.REVIEWER})
+    with service.store.reading() as db:
+        notes = [
+            note
+            for note in db.list(ReviewPin, source.project_id)
+            if note.asset_id == source.id and (resolved or not note.resolved_by)
+        ]
+        names = {i: db.get(User, i).username for i in {note.author_id for note in notes}}
+        return [
+            SamplePin(
+                **note.model_dump(),
+                author=names[note.author_id],
+                can_resolve=not note.resolved_by and (reviewer or note.author_id == user.id),
+                current=note.base_revision == source.revision,
+            )
+            for note in notes
+        ]
+
+
+@router.get("/assets/{asset_id}/pins")
+def asset_pins(
+    asset_id: str, user: Principal, service: Service, resolved: bool = False
+) -> list[SamplePin]:
+    return sample_pins(service.store.get(Asset, asset_id), user, service, resolved)
+
+
+@router.get("/videos/{video_id}/pins")
+def video_pins(
+    video_id: str, user: Principal, service: Service, resolved: bool = False
+) -> list[SamplePin]:
+    return sample_pins(service.store.get(VideoAsset, video_id), user, service, resolved)
 
 
 @router.post("/assets/{asset_id}/pins")
@@ -100,7 +147,7 @@ def add_pin(
         if body.label_id and body.label_id not in {
             label.id for label in db.get(Project, asset.project_id).labels
         }:
-            raise DomainError("Choose a project structure.")
+            raise DomainError("Choose a label of the project.")
         if not body.message.strip():
             raise DomainError("Write a comment or a question.")
         note = ReviewPin(
@@ -136,6 +183,7 @@ def create_pair(project_id: str, body: PairRequest, service: Service) -> Reading
         asset = db.get(Asset, body.asset_id)
         if asset.project_id != project_id:
             raise DomainError("Choose an image in this project.")
+        require_bounded(asset, READINGS)
         if asset.revision != body.base_revision or asset.annotation_id or open_pair(db, asset):
             raise Conflict("Select an unsubmitted source without an open reading pair.")
         readers = []
@@ -150,7 +198,7 @@ def create_pair(project_id: str, body: PairRequest, service: Service) -> Reading
             readers.append(member.user_id)
         labels = [label.id for label in db.get(Project, project_id).labels if label.id]
         if not labels or len(set(readers)) != 2:
-            raise DomainError("Two distinct readers and at least one structure are required.")
+            raise DomainError("Two distinct readers and at least one label are required.")
         pair = ReadingPair(
             project_id=project_id,
             asset_id=asset.id,
@@ -211,7 +259,7 @@ async def read_independently(
     try:
         inspection = Inspection.model_validate_json(x_edit)
     except ValidationError:
-        raise DomainError("Confirm all reading structures.") from None
+        raise DomainError("Confirm every label of the reading.") from None
     _, data = await read_grid(
         request,
         service,
@@ -236,7 +284,7 @@ async def read_independently(
                 raise Conflict("Your reading is already sealed.")
             project = db.get(Project, asset.project_id)
             if set(pair.labels) != {label.id for label in project.labels if label.id}:
-                raise Conflict("The project structures changed. Start a new reading pair.")
+                raise Conflict("The project's labels changed. Start a new reading pair.")
             mask = validate_mask(
                 np.frombuffer(data, dtype=np.uint8).reshape(asset.spatial_shape),
                 asset,
@@ -244,9 +292,10 @@ async def read_independently(
             )
             if asset.revision != inspection.base_revision:
                 raise Conflict("The source has changed.")
-            check_labels(inspection, set(pair.labels), mask)
+            names = {label.id: label.name for label in project.labels if label.id in pair.labels}
+            check_labels(inspection, names, mask)
             if set(inspection.present + inspection.absent) != set(pair.labels):
-                raise DomainError("Confirm every structure before sealing this reading.")
+                raise DomainError("Confirm every label before sealing this reading.")
             db.insert(
                 IndependentReading(
                     project_id=asset.project_id,

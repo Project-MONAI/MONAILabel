@@ -9,9 +9,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared physical-grid preprocessing for local scalar-volume recipes."""
+"""Shared physical-grid and intensity preprocessing for local scalar-volume recipes."""
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable, Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -22,7 +22,52 @@ from monai.transforms.intensity.dictionary import ScaleIntensityRanged
 from monai.transforms.spatial.dictionary import Orientationd, Spacingd
 
 from monailabel.core.errors import DomainError
-from monailabel.core.ports import Volume
+from monailabel.core.ports import Image, Volume
+from monailabel.providers.mask_review import AIR
+
+# A window leaves this percent of a label's intensities outside at either end.
+OUTSIDE = 0.5
+# How many voxels of a label are read from one volume for the window.
+READ = 20_000
+
+
+def label_window(
+    samples: Iterable[tuple[Image, np.ndarray[Any, Any]]], foreground: Sequence[int], seed: int
+) -> tuple[float, float] | None:
+    """The range of intensities that the labels have in CT training volumes.
+
+    CT scans share one scale of values, so one window serves all of them, and what lies
+    outside the labels' range says little about where the labels end. A volume is taken
+    to be CT when it holds values as low as air, which other modalities do not store.
+    Those have no common scale and get no window.
+
+    The window runs from the lowest label's low end to the highest label's high end, so
+    a small label is not lost beside a large one.
+    """
+    rng = np.random.default_rng(seed)
+    inside: dict[int, list[np.ndarray[Any, Any]]] = {label: [] for label in foreground}
+    for image, mask in samples:
+        if float(image.min()) > AIR:
+            return None
+        for label, read in inside.items():
+            values = image[..., 0][mask == label]
+            read.append(rng.choice(values, READ, replace=False) if len(values) > READ else values)
+    ends = [
+        np.percentile(np.concatenate(read), [OUTSIDE, 100 - OUTSIDE])
+        for read in inside.values()
+        if sum(len(values) for values in read)
+    ]
+    if not ends:
+        return None
+    low, high = float(min(low for low, _ in ends)), float(max(high for _, high in ends))
+    return (low, high) if high > low else None
+
+
+def windowed(image: Image, window: tuple[float, float]) -> Image:
+    """An image between 0 and 1: its window's ends, and everything beyond them."""
+    low, high = window
+    scaled = (np.asarray(image, dtype=np.float32) - low) / (high - low)
+    return cast(Image, np.clip(scaled, 0, 1, out=scaled))
 
 
 def prepare_volume(

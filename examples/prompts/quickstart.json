@@ -15,8 +15,7 @@
           "id": "project",
           "tool": "create_project",
           "arguments": {
-            "name": "Radiology",
-            "labels": []
+            "name": "Radiology"
           },
           "context": "workspace",
           "prompt": "Create a project called \"Radiology\"."
@@ -203,6 +202,16 @@
           },
           "context": "ohif",
           "prompt": "Segment the spleen in the whole volume using VISTA3D-Spleen."
+        },
+        {
+          "id": "label",
+          "tool": "plan_agent",
+          "arguments": {
+            "task": "label",
+            "target": "Spleen"
+          },
+          "context": "web",
+          "prompt": "Open New label for spleen."
         }
       ]
     },
@@ -221,8 +230,7 @@
           "id": "project",
           "tool": "create_project",
           "arguments": {
-            "name": "Lung tumors",
-            "labels": []
+            "name": "Lung tumors"
           },
           "context": "workspace",
           "prompt": "Create a project called \"Lung tumors\"."
@@ -318,8 +326,7 @@
           "id": "project",
           "tool": "create_project",
           "arguments": {
-            "name": "Prostate zones",
-            "labels": []
+            "name": "Prostate zones"
           },
           "context": "workspace",
           "prompt": "Create a project called \"Prostate zones\"."
@@ -404,8 +411,7 @@
           "id": "project",
           "tool": "create_project",
           "arguments": {
-            "name": "Pathology",
-            "labels": []
+            "name": "Pathology"
           },
           "context": "workspace",
           "prompt": "Create a project called \"Pathology\"."
@@ -506,8 +512,7 @@
           "id": "project",
           "tool": "create_project",
           "arguments": {
-            "name": "Endoscopy",
-            "labels": []
+            "name": "Endoscopy"
           },
           "context": "workspace",
           "prompt": "Create a project called \"Endoscopy\"."

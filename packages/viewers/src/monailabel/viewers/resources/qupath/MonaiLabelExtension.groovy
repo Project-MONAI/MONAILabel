@@ -22,6 +22,7 @@ import qupath.lib.common.Version
 /** A native QuPath entry point; all annotation work goes through the backend API. */
 class MonaiLabelExtension implements QuPathExtension {
     AnnotationPanel panel
+    FittedView fitted
     void installExtension(QuPathGUI qupath) {
         def item = new MenuItem('MONAI Label · Annotation assistant')
         item.setOnAction { show(qupath) }
@@ -30,6 +31,8 @@ class MonaiLabelExtension implements QuPathExtension {
     }
     void show(QuPathGUI qupath) {
         if (panel == null) panel = new AnnotationPanel(qupath)
+        // The image the panel opens is fitted to a viewer that may not have its final size yet.
+        if (fitted == null) fitted = new FittedView(qupath.viewer)
         panel.show()
     }
     String getName() { 'MONAI Label' }

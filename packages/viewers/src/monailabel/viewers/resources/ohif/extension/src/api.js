@@ -29,15 +29,19 @@ export async function api(path, body, binary = false, extraHeaders = {}) {
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(
+    // Tabs share the session cookie, so this viewer continues without a reload.
+    const failure = new Error(
       response.status === 401
-        ? "Sign in to MONAI Label in another tab, then reopen this viewer."
+        ? "Sign in to MONAI Label in another tab, then continue here. Edits in this viewer are kept."
         : response.status === 404 && path.endsWith("/spatial-inference")
           ? "Restart MONAI Label and reopen the viewer to enable Update. Your draft is preserved."
           : typeof error.detail === "string"
             ? error.detail
             : JSON.stringify(error.detail || response.status),
     );
+    // Draft recovery tells conflicts and expired sessions from network failures.
+    failure.status = response.status;
+    throw failure;
   }
   return binary
     ? new Uint8Array(await response.arrayBuffer())

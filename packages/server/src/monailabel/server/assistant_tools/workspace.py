@@ -11,13 +11,15 @@
 
 """Workspace navigation and configuration tools; secrets are entered in protected forms."""
 
+import json
 import re
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import Field, JsonValue
+from pydantic import ConfigDict, Field, JsonValue
 
 from monailabel.core.chat import ToolCall
+from monailabel.core.colors import normalize
 from monailabel.core.errors import DomainError
 from monailabel.core.evaluation import EvaluationSet, EvaluationSetVersion, ModelSplit
 from monailabel.core.models import (
@@ -27,7 +29,6 @@ from monailabel.core.models import (
     Contract,
     Evaluation,
     Job,
-    Label,
     Learner,
     ModelRecord,
     Project,
@@ -35,14 +36,27 @@ from monailabel.core.models import (
     ReviewDecision,
     Role,
 )
+from monailabel.core.review_units import ReviewUnit
+from monailabel.core.text import counted
+from monailabel.core.video import VideoAsset
 from monailabel.providers.spatial import capabilities
+from monailabel.server.labels import label_names
+from monailabel.server.selection import remote_model
 from monailabel.server.training_samples import training_sources
 
-from .base import ToolContext, ToolRegistry, require_review, require_submission
+from .base import (
+    ToolContext,
+    ToolRegistry,
+    mentions_model,
+    not_reviewing,
+    require_review,
+    require_submission,
+    review_command,
+)
 
 
 class AgentArgs(Contract):
-    task: Literal["acquire", "rank", "prepare", "compare", "correct", "learn", "release"]
+    task: Literal["acquire", "rank", "prepare", "compare", "correct", "learn", "release", "label"]
     strategy: (
         Literal[
             "representative",
@@ -57,31 +71,206 @@ class AgentArgs(Contract):
         | None
     ) = None
     limit: int | None = Field(default=None, ge=1, le=100)
-    target: str | None = Field(default=None, max_length=80)
+    target: str | None = Field(
+        default=None,
+        max_length=80,
+        description="One label name, for label and rank. For prepare use targets.",
+    )
+    targets: list[str] = Field(
+        default_factory=list,
+        max_length=31,
+        description="For prepare: the label names the user said. They need not be labels "
+        "of the project yet.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        max_length=120,
+        description="For prepare: the model the user named. Omit when none was named.",
+    )
     modality: str | None = Field(default=None, max_length=16)
 
 
+def _plan(args: AgentArgs) -> dict[str, JsonValue]:
+    """What the page opens. Only Generate masks takes several labels or a model by name."""
+    return args.model_dump(mode="json", exclude_none=True, exclude={"targets", "model_name"})
+
+
+def open_label(ctx: ToolContext, args: AgentArgs) -> AssistantReply:
+    """Say where one label stands with New label and open its dialog.
+
+    It reads. A manager confirms Start in the dialog, and turns going on by itself on or
+    off there. This reply starts and approves nothing either way.
+    """
+    ctx.service.auth.require(ctx.user, ctx.project.id, "manage")
+    nothing = "Nothing was started or approved."
+    data: dict[str, JsonValue] = {"agent": _plan(args)}
+    wanted = normalize(args.target or "")
+    label = next(
+        (item for item in ctx.project.labels if item.id and normalize(item.name) == wanted), None
+    )
+    if label is None:
+        # Background is a label already, and none to work on.
+        background = any(
+            not item.id and normalize(item.name) == wanted for item in ctx.project.labels
+        )
+        return AssistantReply(
+            assistant="coordinator",
+            message=(
+                f'"{args.target}" is not a label of this project. Add it under New label in '
+                f"the workspace. {nothing}"
+                if wanted and not background
+                else f"Choose or add the label under New label in the workspace. {nothing}"
+            ),
+            data=data,
+        )
+    status = ctx.service.label_agent.status(ctx.project.id, label.id, ctx.user.id)
+    going = status.agent
+    detail: dict[str, JsonValue] = {
+        "label_id": label.id,
+        "name": label.name,
+        "route": status.route,
+        "step": status.step,
+        "sentence": status.sentence,
+    }
+    start = f'New label for "{label.name}". {status.route_sentence}'
+    if going is not None and going.on:
+        # A started label that goes on by itself: what it does or waits for now.
+        detail["continues"] = True
+        message = (
+            f"{start} {going.sentence} It goes on by itself, under {going.by}’s confirmation. "
+            "Follow it under Agents in the workspace, where its switch turns that off."
+        )
+    elif going is None and status.settings.continues:
+        message = (
+            f"{start} {status.sentence} Confirm Start in the workspace. After that New label "
+            "goes on by itself."
+        )
+    else:
+        message = f"{start} {status.sentence} Preview and confirm the step in the workspace."
+    data["label"] = detail
+    return AssistantReply(assistant="coordinator", message=f"{message} {nothing}", data=data)
+
+
 def open_agent(ctx: ToolContext, args: AgentArgs) -> AssistantReply:
+    if args.task != "prepare" and not args.target and args.targets:
+        # The other plans take one label. A name given as a list is still that name.
+        args = args.model_copy(update={"target": args.targets[0]})
+    if args.task == "label":
+        return open_label(ctx, args)
     # A ranking strategy compares models across cases. A second read uses a submission.
     if args.task == "compare" and args.strategy:
         args = args.model_copy(update={"task": "rank"})
     action = {"prepare": "annotate", "correct": "edit", "release": "read"}.get(args.task, "manage")
     ctx.service.auth.require(ctx.user, ctx.project.id, action)
+    if args.task == "prepare":
+        model = model_named(ctx, args.model_name) if args.model_name else None
+        return generate_masks(
+            ctx,
+            [*args.targets, *([args.target] if args.target else [])],
+            args.limit,
+            model=model,
+            missing=None if model else args.model_name,
+        )
     return AssistantReply(
         assistant="coordinator",
         message="Review the options in the workspace. No changes have been applied.",
-        data={"agent": args.model_dump(mode="json", exclude_none=True)},
+        data={"agent": _plan(args)},
+    )
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _listed(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def model_named(ctx: ToolContext, name: str) -> ModelRecord | None:
+    """The project's model of this name, in its latest version, however the name is cased."""
+    models = [m for m in ctx.service.store.list(ModelRecord, ctx.project.id) if not m.archived]
+    return next((m for m in reversed(models) if _words(m.name) == _words(name)), None)
+
+
+def _said(message: str, model: ModelRecord) -> bool:
+    """Whether the user's words name the model: in full, or by the first word of its name."""
+    first = _words(model.name).split()[:1]
+    return mentions_model(message, model) or (
+        bool(first) and len(first[0]) > 3 and first[0] in _words(message).split()
+    )
+
+
+def generate_masks(
+    ctx: ToolContext,
+    targets: list[str],
+    limit: int | None,
+    *,
+    model: ModelRecord | None = None,
+    missing: str | None = None,
+    note: str = "",
+) -> AssistantReply:
+    """Open Generate masks with the labels, the cases and the model that were asked for.
+
+    It reads. The labels are named where the masks are made: a name that is new to the
+    project becomes a label when the person confirms the run, which the dialog says
+    before anything starts. The dialog chooses the cases and offers the models. `missing`
+    is a model name that no model of the project has.
+    """
+    project = ctx.project
+    known = {normalize(label.name): label.name for label in project.labels if label.id}
+    names = [
+        known.get(normalize(name), name[:1].upper() + name[1:]) for name in label_names(targets)
+    ]
+    plan: dict[str, JsonValue] = {"task": "prepare"}
+    if limit:
+        plan["limit"] = limit
+    if names:
+        plan["targets"] = list[JsonValue](names)
+    hosted = model is not None and remote_model(model)
+    if model and not (mentions_model if hosted else _said)(ctx.message, model):
+        # Only the user's own words choose the model, and a hosted one only by its name.
+        model, hosted = None, False
+    if model:
+        plan["model_ids"] = [model.id]
+    what = ", ".join(
+        part
+        for part in (
+            "for " + _listed(names) if names else "",
+            "on " + counted(limit, "case") if limit else "",
+            "with " + model.name if model else "",
+        )
+        if part
+    )
+    new = [name for name in names if normalize(name) not in known]
+    message = f"Generate masks opens in the workspace{' ' + what if what else ''}."
+    if missing and f" {_words(missing)} " in f" {_words(ctx.message)} ":
+        # A name the user did not say was the planner's, and is not worth a sentence.
+        message += f' No model here is named "{missing}", so choose the model there.'
+    elif not model:
+        # Chat chooses no model by itself, and names none that the user did not.
+        message += " Choose the model there."
+    if new:
+        message += (
+            f' "{new[0]}" is new to this project and becomes a label when you confirm.'
+            if len(new) == 1
+            else f" {_listed(new)} are new to this project and become labels when you confirm."
+        )
+    # Images leave the workspace only after the approval that the plan requires.
+    ending = (
+        f"{model.name} runs outside this workspace. Review the plan and approve sending "
+        "images to it before anything starts. No images have been sent."
+        if model and hosted
+        else "Nothing has started."
+    )
+    return AssistantReply(
+        assistant="coordinator",
+        message=" ".join(filter(None, [message, note, ending])),
+        data={"agent": plan},
     )
 
 
 class ProjectArgs(Contract):
     name: str = Field(min_length=1, max_length=120)
-    labels: list[Label] = Field(
-        default_factory=list,
-        max_length=32,
-        description="Optional structures; Background is included automatically. "
-        "Omit or use [] when unspecified.",
-    )
     instructions: str = Field(default="", max_length=8000)
 
 
@@ -98,8 +287,98 @@ class FormArgs(Contract):
     ]
 
 
+# The forms offered to an account that server policy does not let create projects. Only
+# the advertised choices change: a call that names the project form anyway still reaches
+# the form's own check, which answers with who can create projects.
+class MemberFormArgs(FormArgs):
+    model_config = ConfigDict(
+        json_schema_extra=lambda schema: schema["properties"]["form"]["enum"].remove("project")
+    )
+
+
 class ClarifyArgs(Contract):
     question: str = Field(min_length=1, max_length=1000)
+
+
+# What chat cannot do for an account that server policy does not let create projects.
+class MemberUnavailableArgs(Contract):
+    action: Literal[
+        "create_project", "delete_project", "delete_files", "delete_model", "undo", "other"
+    ]
+
+
+# For every other account, creating a project is something chat does.
+class UnavailableArgs(MemberUnavailableArgs):
+    action: Literal["delete_project", "delete_files", "delete_model", "undo", "other"]
+
+
+# Where the workspace keeps what chat has no tool for. Destructive actions stay in forms.
+UNAVAILABLE = {
+    "delete_project": "Chat cannot delete a project. A project manager can choose **Delete** "
+    "beside the project name and type that name to confirm.",
+    "delete_files": "Chat cannot delete imported files. A project manager can select them in "
+    "**Datasets** and choose **Delete selected files**.",
+    "delete_model": "Chat cannot delete a model. A project manager can choose **Delete** in "
+    "**Models**: under **Training** for a training setup and its versions, or under "
+    "**Annotation** for a model connection. Base models cannot be deleted.",
+    "undo": "Chat cannot undo a workspace change. **Undo** reverses edits in an open viewer. "
+    "A running job can be cancelled in **Activity**, and a saved review decision can be "
+    "changed in **Reviews**.",
+    "other": "Chat has no action for that. It can set up projects, import data, annotate, "
+    "review, train and compare models. Other changes are made on the workspace pages.",
+}
+
+
+class GuideArgs(Contract):
+    topic: Literal["start", "annotate", "review"]
+
+
+# The answers to the workspace's own starter questions. They name the pages and buttons
+# that exist; a small model asked the same question invents some.
+GUIDES = {
+    "start": "To get started:\n\n"
+    "1. **Create a project.** Choose **New** under the project menu, or send “Create a "
+    "project”. A name is enough: labels can be added later.\n"
+    "2. **Import data.** In **Datasets**, choose **Import files** for your own NIfTI, PNG, "
+    "JPEG or TIFF images, or **Sample datasets** for public practice data.\n"
+    "3. **Annotate.** Open a sample from **Datasets** in a viewer. In the viewer's "
+    "assistant, ask for what you need, for example “Annotate spleen over the full volume”, "
+    "correct the mask, then choose **Submit for review**.\n"
+    "4. **Review.** In **Reviews**, mark each submitted mask **Good** or **Needs changes**.\n"
+    "5. **Train a model.** Accepted masks train a project model under **Models**. "
+    "**Overview → New label** takes one label through these steps to a local model.",
+    "start_as_member": "To get started:\n\n"
+    "1. **Get a project.** On this server an administrator creates projects and gives "
+    "your account a role in one. It then appears in the project menu.\n"
+    "2. **Annotate.** Open **My Work**, or a sample from **Datasets**, in a viewer. In "
+    "the viewer's assistant, ask for what you need, for example “Annotate spleen over the "
+    "full volume”, correct the mask, then choose **Submit for review**.\n"
+    "3. **Review.** With the reviewer role, mark submitted masks **Good** or **Needs "
+    "changes** in **Reviews**.",
+    "annotate": "To annotate a sample:\n\n"
+    "1. Open **My Work** and choose **Open next**, or open any sample from **Datasets** "
+    "in a viewer.\n"
+    "2. In the viewer's assistant, choose a label and ask for what you need, for example "
+    "“Annotate this slice” or “Annotate spleen over the full volume”, or draw with the "
+    "viewer's own tools.\n"
+    "3. Correct the mask, then choose **Submit for review**.\n\n"
+    "A case that comes back shows **Needs changes** and the reviewer's comment in "
+    "**My Work**.",
+    "review": "To review an annotation:\n\n"
+    "1. Open **Reviews**. It lists the submitted masks that wait for a decision.\n"
+    "2. Choose **Check mask** for sizes and flags, or open the sample in a viewer from its "
+    "row to inspect it.\n"
+    "3. Select the rows and choose **Review decision → Good** or **Needs changes**, with "
+    "a comment that says what to correct. A viewer opened from **Reviews** offers the "
+    "same decision in its panel.\n\n"
+    "A decision needs the reviewer or manager role in the project.",
+}
+# The starter questions, as the workspace sends them.
+GUIDE_COMMANDS = {
+    "how do i get started": "start",
+    "how do i annotate a sample": "annotate",
+    "how do i review an annotation": "review",
+}
 
 
 class InspectArgs(Contract):
@@ -117,11 +396,12 @@ class InspectArgs(Contract):
         "model_splits",
         "training_sources",
         "training_recipes",
+        "progress",
     ]
     offset: int = Field(default=0, ge=0)
     template_id: str | None = Field(
         default=None,
-        description="For dataset_templates, inspect one template and all its structures.",
+        description="For dataset_templates, inspect one template and all its labels.",
     )
     recipe_id: str | None = Field(
         default=None,
@@ -151,6 +431,43 @@ class CancelArgs(Contract):
     job_id: str
 
 
+# One lookup's share of a small coordinator context, in characters.
+RESULT_LIMIT = 8000
+LISTED = 20
+# Lookups whose reply is the whole answer, not context for an explanation.
+COMPLETE = {"training_recipes", "progress"}
+
+
+def tool_output(result: AssistantReply, limit: int = RESULT_LIMIT + 2000) -> str:
+    """Bound what one tool result adds to the coordinator's context, and say what was cut."""
+    limit = min(limit, RESULT_LIMIT + 2000)
+    content = result.model_dump_json()
+    if len(content) <= limit:
+        return content
+    data: dict[str, JsonValue] = {}
+    cut = []
+    for key, value in result.data.items():
+        if len(json.dumps(value)) <= 400:
+            data[key] = value
+        elif isinstance(value, list):
+            kept: list[JsonValue] = []
+            size = 0
+            for item in value:
+                size += len(json.dumps(item))
+                if size > limit // 2:
+                    break
+                kept.append(item)
+            data[key] = kept
+            if len(kept) < len(value):
+                cut.append(f"{len(value) - len(kept)} more {key}")
+        else:
+            cut.append(key)
+    data["truncated"] = f"Not shown: {', '.join(cut)}. Never guess what was left out."
+    return result.model_copy(
+        update={"message": result.message[: limit // 4], "data": data}
+    ).model_dump_json()
+
+
 def model_summary(model: ModelRecord) -> dict[str, JsonValue]:
     interaction = capabilities(model)
     return {
@@ -175,16 +492,37 @@ def model_summary(model: ModelRecord) -> dict[str, JsonValue]:
     }
 
 
+def unavailable(ctx: ToolContext, action: str) -> AssistantReply:
+    if action != "create_project":
+        return AssistantReply(assistant="coordinator", message=UNAVAILABLE[action])
+    try:
+        ctx.service.auth.require_project_creation(ctx.user)
+    except DomainError as error:
+        if error.code != "project_creation_restricted":
+            raise
+        # The sentence every refused route gives, as the answer to the request.
+        return AssistantReply(assistant="coordinator", message=str(error))
+    # The account can create projects after all, so it gets what it asked for.
+    return form(ctx, FormArgs(form="project"))
+
+
 def register(registry: ToolRegistry) -> None:
     ctx = registry.context
+    # Where only administrators create projects, other accounts are told so instead of
+    # being offered a tool or a form the server would refuse.
+    creates = ctx.creates_projects
     if not ctx.context.viewer_actions and not ctx.context.video:
         registry.add(
             "plan_agent",
             "Open a reviewable plan in the web workspace for DICOM discovery (acquire), "
-            "case ranking (rank), mask generation (prepare), second read (compare), "
-            "edits on nearby slices (correct), learning readiness (learn) or a "
-            "reviewed dataset release (release). Never include identifiers or "
-            "credentials.",
+            "case ranking (rank), mask generation (prepare, with targets = the label names "
+            "the user said, limit = the case count and model_name when a model is named; "
+            "the plan chooses the cases and a named label need not exist in the project), "
+            "second read (compare), "
+            "edits on nearby slices (correct), learning readiness (learn), a "
+            "reviewed dataset release (release) or New label, which takes one label from "
+            "first annotations to a local model (label, with target = the label's name). "
+            "Never include identifiers or credentials.",
             AgentArgs,
             lambda a: open_agent(ctx, a),
         )
@@ -192,7 +530,9 @@ def register(registry: ToolRegistry) -> None:
         "clarify_request",
         "Ask for essential missing information before an action. No operation is performed. "
         "Ask only for information the user must supply. Discover internal IDs and catalog "
-        "entries through inspect_workspace; never ask the user to supply a template or model ID.",
+        "entries through inspect_workspace; never ask the user to supply a template or model ID. "
+        "Never ask which cases a batch or a plan takes, or whether to add a label that the "
+        "user named: the plan or the job chooses the cases and adds a named label.",
         ClarifyArgs,
         lambda a: AssistantReply(
             assistant="coordinator",
@@ -201,9 +541,39 @@ def register(registry: ToolRegistry) -> None:
         workspace=True,
     )
     registry.add(
+        "explain_unavailable",
+        "Tell the user that chat has no tool for the request and where to do it instead: "
+        "deleting a project, imported files or a model, or undoing a workspace change. "
+        "Use other for any other unsupported request. No operation is performed. "
+        "Never answer such a request with a lookup or another action."
+        + (
+            ""
+            if creates
+            else " This account cannot create projects: answer a request to create one "
+            "with action=create_project."
+        ),
+        UnavailableArgs if creates else MemberUnavailableArgs,
+        lambda a: unavailable(ctx, a.action),
+        workspace=True,
+    )
+    registry.add(
+        "show_guide",
+        "Answer one of the workspace's starter questions with its fixed steps.",
+        GuideArgs,
+        lambda a: AssistantReply(
+            assistant="coordinator",
+            message=GUIDES["start_as_member" if a.topic == "start" and not creates else a.topic],
+        ),
+        workspace=True,
+        # Reached only by the exact starter questions, never chosen by the model.
+        offered=False,
+    )
+    registry.add(
         "open_form",
         (
-            "Open an editable setup form: project, local file upload (dataset), "
+            "Open an editable setup form: "
+            + ("project, " if creates else "")
+            + "local file upload (dataset), "
             "sample/template chooser (dataset-template), annotation "
             "model connection, DICOMweb connection/search (dicom), API credential or team. "
             "Never ask for API "
@@ -211,32 +581,36 @@ def register(registry: ToolRegistry) -> None:
             "sample dataset import, use inspect_workspace(dataset_templates) and "
             "import_dataset_template instead."
         ),
-        FormArgs,
+        FormArgs if creates else MemberFormArgs,
         lambda a: form(ctx, a),
         workspace=True,
     )
     registry.add(
         "create_project",
         (
-            "Create a named annotation project. Foreground labels are optional "
-            "and can be added while annotating. Requires the user's chosen "
-            "project name."
+            "Create a named annotation project. Requires the user's chosen project name. "
+            "A project starts without labels and this tool takes none: labels are named "
+            "later, when masks are generated or New label is started."
         ),
         ProjectArgs,
         lambda a: create_project(ctx, a),
         workspace=True,
+        offered=creates,
     )
     registry.add(
         "inspect_workspace",
         (
             "List accessible projects or current-project models, assets, "
-            "trainable learners, jobs, held-out evaluations, pending review queue, or "
+            "trainable learners, jobs, held-out evaluations, pending review queue, "
+            "progress (annotation progress: samples not submitted, pending review, needing "
+            "changes and accepted) or "
             "dataset_templates (available sample/public datasets, IDs, masks, source sections, "
             "modalities and download sizes). Inspect dataset_templates before importing one. "
             "training_recipes returns actual default hyperparameters; use recipe_id to select "
             "a recipe. learners includes saved configuration for each project training setup. "
             "IDs from results "
-            "can be used in later tools. Pagination is 50 items."
+            "can be used in later tools. Results are summaries, up to 50 items; when "
+            "truncated is present, call again with its offset instead of guessing the rest."
         ),
         InspectArgs,
         lambda a: inspect(ctx, a),
@@ -298,6 +672,8 @@ def register(registry: ToolRegistry) -> None:
 def form(ctx: ToolContext, args: FormArgs) -> AssistantReply:
     if args.form != "project":
         ctx.service.auth.require(ctx.user, ctx.project.id, "manage")
+    else:
+        ctx.service.auth.require_project_creation(ctx.user)
     return AssistantReply(
         assistant="coordinator",
         message={
@@ -310,6 +686,7 @@ def form(ctx: ToolContext, args: FormArgs) -> AssistantReply:
                 "Enter your API key in the credential form; keys do not belong in chat history."
             ),
             "team": "Manage users and project roles in Team.",
+            "video-import": "Choose a video clip and its patient or procedure ID.",
         }[args.form],
         data={"form": args.form},
     )
@@ -321,18 +698,18 @@ def create_project(ctx: ToolContext, args: ProjectArgs) -> AssistantReply:
     message = " ".join(ctx.message.split())
     if not name or not re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", message, re.IGNORECASE):
         return form(ctx, FormArgs(form="project"))
-    labels = args.labels
-    if not any(label.id == 0 for label in labels):
-        labels = [Label(id=0, name="Background", color="#000000"), *labels]
+    ctx.service.auth.require_project_creation(ctx.user)
+    # A project starts without labels. They are named where masks are made.
     project = ctx.service.datasets.create(
-        ProjectCreate(name=args.name, labels=labels, instructions=args.instructions)
+        ProjectCreate(name=args.name, instructions=args.instructions)
     )
     ctx.service.auth.add_member(project.id, ctx.user.id, [Role.MANAGER])
     ctx.service.presets.ensure(project.id)
     return AssistantReply(
         assistant="dataset",
         message=(
-            f"Created project {project.name}. You can import data and choose annotation models."
+            f"Created project {project.name}. Import data next. You name labels later, when "
+            "you generate masks or start New label."
         ),
         data={
             "project": ctx.service.store.get(Project, project.id).model_dump(mode="json"),
@@ -345,10 +722,9 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
     store = ctx.service.store
     items: list[JsonValue]
     if args.collection == "training_recipes":
-        include_demo = bool(ctx.project_id and ctx.project.is_demo)
         recipes = [
             recipe
-            for recipe in ctx.service.learning.recipes.list(include_demo=include_demo)
+            for recipe in ctx.service.learning.recipes.list()
             if not args.recipe_id or recipe.id == args.recipe_id
         ]
         if not recipes:
@@ -400,14 +776,15 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
                 if args.template_id and template.id != args.template_id:
                     continue
                 summary = template.model_dump(
-                    mode="json", exclude={"description", "source_url", "license", "cached"}
+                    mode="json",
+                    exclude={"description", "source_url", "license", "cached"}
+                    # The catalog names what can be imported; one template has its references.
+                    | (set() if args.template_id else {"labels_url", "license_url", "citation"}),
                 )
                 if not args.template_id and len(template.targets) > 31:
                     summary.pop("targets")
                     summary["target_count"] = len(template.targets)
-                    summary["structure_details"] = (
-                        "Inspect this template_id for its full structure list."
-                    )
+                    summary["label_details"] = "Inspect this template_id for its full label list."
                 items.append(summary)
         elif args.collection == "models":
             items = [
@@ -428,9 +805,26 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
             ]
         elif args.collection == "training_sources":
             with store.transaction() as session:
-                items = [s.model_dump(mode="json") for s in training_sources(session, project_id)]
+                items = [
+                    {"id": s.id, "name": s.name, "sample_count": len(s.asset_ids)}
+                    for s in training_sources(session, project_id)
+                ]
         elif args.collection == "model_splits":
-            items = [s.model_dump(mode="json") for s in store.list(ModelSplit, project_id)]
+            learners = {x.id: x.name for x in store.list(Learner, project_id)}
+            items = [
+                {
+                    "id": s.id,
+                    "name": learners.get(s.learner_id, "Model split"),
+                    "learner_id": s.learner_id,
+                    "validation_mode": s.validation_mode,
+                    "validation_percentage": s.validation_percentage,
+                    "label_ids": list[JsonValue](s.label_ids),
+                    "version": s.version,
+                    "training_groups": len(s.training_groups),
+                    "validation_groups": len(s.validation_groups),
+                }
+                for s in store.list(ModelSplit, project_id)
+            ]
         elif args.collection == "learners":
             items = [
                 {
@@ -446,18 +840,74 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
             ]
         elif args.collection == "jobs":
             items = [
-                {"id": j.id, "kind": j.kind, "status": j.status, "result": j.result}
+                {
+                    "id": j.id,
+                    "name": f"{j.kind}: {j.status.value}",
+                    "kind": j.kind,
+                    "status": j.status,
+                    # Results can list every processed sample; keep identifiers and counts.
+                    "result": {
+                        key: len(value) if isinstance(value, (list, dict)) else value
+                        for key, value in j.result.items()
+                        if not isinstance(value, str) or len(value) <= 200
+                    },
+                }
                 for j in store.list(Job, project_id)
             ]
-        elif args.collection in {"evaluation_sets", "evaluation_set_versions"}:
-            records = (
-                store.list(EvaluationSet, project_id)
-                if args.collection == "evaluation_sets"
-                else store.list(EvaluationSetVersion, project_id)
-            )
-            items = [record.model_dump(mode="json") for record in records]
+        elif args.collection == "evaluation_sets":
+            items = [
+                {
+                    "id": r.id,
+                    "name": r.name,
+                    "percentage": r.percentage,
+                    "auto_update": r.auto_update,
+                    "archived": r.archived,
+                    "version": r.version,
+                    "latest_version_id": r.latest_version_id,
+                    "member_groups": len(r.member_groups),
+                    "cohort_groups": len(r.cohort_groups),
+                }
+                for r in store.list(EvaluationSet, project_id)
+            ]
+        elif args.collection == "evaluation_set_versions":
+            names = {r.id: r.name for r in store.list(EvaluationSet, project_id)}
+            items = [
+                {
+                    "id": v.id,
+                    "name": f"{names.get(v.evaluation_set_id, 'Evaluation set')} "
+                    f"version {v.number}",
+                    "evaluation_set_id": v.evaluation_set_id,
+                    "number": v.number,
+                    "labels": [label.name for label in v.labels],
+                    "samples": len(v.samples),
+                }
+                for v in store.list(EvaluationSetVersion, project_id)
+            ]
         elif args.collection == "evaluations":
-            items = [e.model_dump(mode="json") for e in store.list(Evaluation, project_id)]
+            models = {m.id: m.name for m in store.list(ModelRecord, project_id)}
+            items = [
+                {
+                    "id": e.id,
+                    "name": f"{models.get(e.candidate_id, 'Candidate')} "
+                    f"{e.candidate.mean_dice:.3f} vs {models.get(e.baseline_id, 'baseline')} "
+                    f"{e.baseline.mean_dice:.3f} mean Dice"
+                    # A prompted score means something only next to its protocol.
+                    + (f" under {e.prompt_protocol} prompts" if e.prompt_protocol else ""),
+                    "prompt_protocol": e.prompt_protocol,
+                    "candidate_id": e.candidate_id,
+                    "baseline_id": e.baseline_id,
+                    "candidate": e.candidate.model_dump(mode="json"),
+                    "baseline": e.baseline.model_dump(mode="json"),
+                    "eligible_labels": list[JsonValue](e.eligible_labels),
+                    "evaluation_version_id": e.evaluation_version_id,
+                    "snapshot_id": e.snapshot_id,
+                    "cases": len(e.cases),
+                    "created_at": e.created_at.isoformat(),
+                }
+                for e in store.list(Evaluation, project_id)
+            ]
+        elif args.collection == "progress":
+            return progress(ctx)
         else:
             decisions = {d.annotation_id: d for d in store.list(ReviewDecision, project_id)}
             from monailabel.server.review_units.queue import saved_reviews
@@ -478,10 +928,95 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
                     or decisions[a.annotation_id].verdict == "pending"
                 )
             ]
+    # Bound what one lookup feeds back to the coordinator, and say what was left out.
+    shown: list[JsonValue] = []
+    size = 0
+    for item in items[args.offset : args.offset + 50]:
+        size += len(json.dumps(item))
+        if shown and size > RESULT_LIMIT:
+            break
+        shown.append(item)
+    data: dict[str, JsonValue] = {args.collection: shown, "total": len(items)}
+    rest = len(items) - args.offset - len(shown)
+    if rest > 0:
+        data["truncated"] = (
+            f"{rest} more not shown. Call again with offset={args.offset + len(shown)}; "
+            "never guess the rest."
+        )
+    # A collection is named in the plural; "review queue" has one form.
+    kind = args.collection.replace("_", " ")
+    found = counted(len(items), kind.removesuffix("s"), kind)
+    listed = [str(i["name"]) for i in shown[:LISTED] if isinstance(i, dict) and i.get("name")]
+    more = len(items) - args.offset - len(listed)
     return AssistantReply(
         assistant="coordinator",
-        message=f"{len(items)} {args.collection.replace('_', ' ')} available.",
-        data={args.collection: items[args.offset : args.offset + 50], "total": len(items)},
+        message=f"{found} available."
+        if not listed
+        else "\n".join(
+            [
+                f"{found} available:",
+                "",
+                *[f"- {name}" for name in listed],
+                *([f"- and {more} more"] if more > 0 else []),
+            ]
+        ),
+        data=data,
+    )
+
+
+def progress(ctx: ToolContext) -> AssistantReply:
+    """Count samples by review status, as the project overview does."""
+    project = ctx.project
+    with ctx.service.store.transaction() as session:
+        verdicts = {d.annotation_id: d.verdict for d in session.list(ReviewDecision, project.id)}
+        units: dict[str, list[ReviewUnit]] = {}
+        for unit in session.list(ReviewUnit, project.id):
+            units.setdefault(unit.asset_id, []).append(unit)
+        sources: list[Asset | VideoAsset] = [
+            *session.list(Asset, project.id),
+            *session.list(VideoAsset, project.id),
+        ]
+
+    def status(annotation_id: str | None) -> str:
+        return verdicts.get(annotation_id, "pending") if annotation_id else "not_submitted"
+
+    counts = dict.fromkeys(["accepted", "pending", "changes_requested", "not_submitted"], 0)
+    for source in sources:
+        found = [status(unit.annotation_id) for unit in units.get(source.id, [])] or [
+            status(source.annotation_id)
+        ]
+        # A sample with several review regions is as far along as its least reviewed one.
+        counts[
+            next(
+                name
+                for name in ("changes_requested", "pending", "not_submitted", "accepted")
+                if name in found
+            )
+        ] += 1
+    total = len(sources)
+    summary: dict[str, JsonValue] = {
+        "samples": total,
+        "not_submitted": counts["not_submitted"],
+        "pending_review": counts["pending"],
+        "needs_changes": counts["changes_requested"],
+        "accepted": counts["accepted"],
+    }
+    return AssistantReply(
+        assistant="coordinator",
+        message=f"Annotation progress for {project.name}: no samples yet."
+        if not total
+        else "\n".join(
+            [
+                f"Annotation progress for {project.name}: {counts['accepted']} of "
+                f"{counted(total, 'sample')} accepted.",
+                "",
+                f"- Not submitted: {counts['not_submitted']}",
+                f"- Pending review: {counts['pending']}",
+                f"- Needs changes: {counts['changes_requested']}",
+                f"- Accepted: {counts['accepted']}",
+            ]
+        ),
+        data={"progress": summary},
     )
 
 
@@ -526,14 +1061,130 @@ FORM_COMMANDS = {
 }
 
 
-def direct_command(message: str, context: AssistantContext, *, project: bool) -> ToolCall | None:
-    """Route exact form and viewer commands through the authenticated tool registry."""
+# An exact request to delete a project, its files or a model, or to undo a workspace change.
+# Chat has no tool for these; a small model otherwise answers them with an unrelated lookup.
+_ASKING = (
+    r"(?:(?:please|kindly) |(?:can|could|may|should|would|will) (?:i|we|you) (?:please )?"
+    r"|how (?:do|can|could|should|would) (?:i|we|you) |how to "
+    r"|i (?:want|need|would like) to |i'd like to |let's )?"
+)
+_REMOVE = r"(?:delete|remove|erase|destroy|drop|wipe|trash|get rid of) "
+_WHICH = (
+    r"(?:(?:this|the|that|my|our|a|an|current|whole|entire|selected|these|those|all|every"
+    r"|all of|all the|all my|all of the|all these) )?"
+)
+# A name beside the noun, such as “the Radiology project”. Words that belong to requests
+# chat does support, or that relate two things, leave the request to the coordinator.
+_NAME = (
+    r"(?:(?!(?:from|in|on|of|for|to|with|and|or|by|at|as|default|evaluation|set|annotations?"
+    r"|masks?|labels?|segments?|segmentation|box(?:es)?|regions?|points?|hints?|prompts?"
+    r"|tracks?|drafts?|predictions?|proposals?|results?|versions?|checkpoints?|weights"
+    r"|training|jobs?|runs?|access|members?|users?)\b)[^\s?]+ ?){0,3}"
+)
+_LAST = r"(?: (?:that|this|it|my last (?:change|action)|the last (?:change|action|step)))?"
+_HERE = r"(?: (?:from|in) (?:this|the|my|our) (?:current )?(?:project|workspace))?"
+UNAVAILABLE_COMMANDS = (
+    ("delete_model", rf"{_REMOVE}{_WHICH}{_NAME}\bmodels?{_HERE}", False),
+    ("delete_project", rf"{_REMOVE}{_WHICH}{_NAME}\bprojects?", False),
+    ("delete_model", rf"{_REMOVE}{_WHICH}models? {_NAME}", False),
+    ("delete_project", rf"{_REMOVE}{_WHICH}projects? {_NAME}", False),
+    # In a viewer, removing an image's contents or undoing is an edit of the open source.
+    (
+        "delete_files",
+        rf"{_REMOVE}{_WHICH}(?:imported |uploaded )?"
+        rf"(?:datasets?|data|files?|images?|samples?|cases?|scans?|volumes?|videos?|clips?){_HERE}",
+        True,
+    ),
+    ("undo", rf"(?:undo|revert|roll ?back){_LAST}", True),
+)
+
+
+# An exact request for a new project, with or without its name.
+_CREATE_PROJECT = (
+    r"(?:new project|(?:create|make|set up|start|add) "
+    r"(?:(?:a|another|one|my|our|me a|us a) )?(?:new |another |first )?project)"
+    r"(?: (?:called|named|titled|for|with|about) .+)?"
+)
+
+
+def unavailable_command(message: str, *, viewer: bool, creates: bool = True) -> str | None:
+    """The unsupported action an exact command names, or None to let the coordinator decide.
+
+    creates is whether the account may create projects. One that may not is told who can,
+    whatever the request names, instead of being offered a form the server would refuse.
+    """
+    command = " ".join(message.casefold().split()).rstrip(".!?").strip()
+    if not creates and re.fullmatch(_ASKING + _CREATE_PROJECT, command):
+        return "create_project"
+    for action, pattern, workspace_only in UNAVAILABLE_COMMANDS:
+        if not (viewer and workspace_only) and re.fullmatch(_ASKING + pattern, command):
+            return action
+    return None
+
+
+# A verb with only a pronoun names nothing to act on unless an earlier turn does.
+_VAGUE = (
+    r"(?:please )?(?:(?:just )?(?:fix|do|change|update|handle|repair|sort out) "
+    r"(?:it|that|this)(?: (?:now|again|please|for me))?|go ahead|proceed|do so|carry on)"
+)
+VAGUE_QUESTION = (
+    "What should I do, and to what? For example “Show the models” or, with an image "
+    "open in a viewer, “Annotate this slice”."
+)
+
+
+# An import that states a percentage names what to import. A small model sometimes answers
+# it with the upload form, where a person chooses files and nothing is imported.
+SPLIT_GUIDANCE = (
+    "The user stated a percentage of a named sample dataset, so no form is needed. Find the "
+    "dataset's template_id in dataset_templates and call import_dataset_split with the "
+    "evaluation percentage. Call load_skill(monailabel-dataset-import) first when that tool "
+    "is not available. Do not open a form."
+)
+
+
+def form_for_split(message: str, call: ToolCall) -> bool:
+    """Whether a call opens an import form for a request that states a percentage split."""
+    return (
+        call.name == "open_form"
+        and call.arguments.get("form") in {"dataset", "dataset-template"}
+        and bool(re.search(r"\bimport\b", message, re.IGNORECASE))
+        and bool(re.search(r"\d\s*(?:%|percent\b)", message, re.IGNORECASE))
+    )
+
+
+def direct_command(
+    message: str,
+    context: AssistantContext,
+    *,
+    project: bool,
+    first: bool = False,
+    creates: bool = True,
+) -> ToolCall | None:
+    """Route exact form and viewer commands through the authenticated tool registry.
+
+    first marks the opening request of a conversation, which no earlier turn explains.
+    creates is whether the account may create projects.
+    """
     command = " ".join(message.casefold().split()).rstrip(".!")
-    if not context.viewer_actions and not context.video:
+    viewer = bool(context.viewer_actions or context.video)
+    if action := unavailable_command(message, viewer=viewer, creates=creates):
+        return ToolCall(id=uuid4().hex, name="explain_unavailable", arguments={"action": action})
+    if first and re.fullmatch(_VAGUE, command):
+        return ToolCall(
+            id=uuid4().hex, name="clarify_request", arguments={"question": VAGUE_QUESTION}
+        )
+    if not viewer:
+        if topic := GUIDE_COMMANDS.get(command.rstrip("?").strip()):
+            return ToolCall(id=uuid4().hex, name="show_guide", arguments={"topic": topic})
         form_name = FORM_COMMANDS.get(command)
         if form_name and (project or form_name == "project"):
             return ToolCall(id=uuid4().hex, name="open_form", arguments={"form": form_name})
         return None
+    # The exact words the review tool requires anyway; the reviewer role is checked there.
+    reviewing = context.asset_id and "review_annotation" in context.viewer_actions
+    if reviewing and (decision := review_command(message)):
+        return ToolCall(id=uuid4().hex, name="review_annotation", arguments=decision)
     operation = command.removesuffix(" that").removesuffix(" my last change")
     if command in {"save draft", "save my draft"}:
         operation = "save_draft"
@@ -604,9 +1255,8 @@ def cancel(ctx: ToolContext, args: CancelArgs) -> AssistantReply:
 def review(ctx: ToolContext, args: ReviewArgs) -> AssistantReply:
     asset = ctx.asset
     if "review_annotation" not in ctx.context.viewer_actions:
-        raise DomainError(
-            "Open the sample in an updated viewer to inspect and review its segmentation."
-        )
+        # A viewer offers the decision only in review mode, to a person who may review.
+        raise DomainError(not_reviewing(ctx))
     if not asset.annotation_id:
         raise DomainError("Submit the complete annotation before reviewing it.")
     require_review(ctx.message, args.verdict)

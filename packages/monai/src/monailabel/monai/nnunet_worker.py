@@ -27,6 +27,8 @@ import nibabel as nib
 import numpy as np
 import torch
 
+from monailabel.core import gpu
+from monailabel.core.errors import DomainError
 from monailabel.monai.nnunet_config import NNUNetConfig
 from monailabel.monai.nnunet_runtime import DATASET
 
@@ -35,6 +37,17 @@ def status(root: Path, value: float, message: str) -> None:
     temporary = root / "progress.part"
     temporary.write_text(json.dumps({"progress": value, "message": message}))
     temporary.replace(root / "progress.json")
+
+
+def plain(value: Any) -> Any:
+    """NumPy scalars and arrays as the numbers and lists they hold."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, list | tuple):
+        return type(value)(plain(item) for item in value)
+    return value
 
 
 def fingerprint(runner: Any, root: Path, dataset: dict[str, Any]) -> None:
@@ -120,7 +133,7 @@ def train(root: Path, request: dict[str, Any]) -> None:
         shutil.copyfile(model / "dataset_fingerprint.json", prepared / "dataset_fingerprint.json")
     plans = json.loads((prepared / "nnUNetPlans.json").read_text())
     if "3d_fullres" not in plans["configurations"]:
-        raise ValueError("nnU-Net requires 3D volumes; this dataset produced no 3D plan.")
+        raise DomainError("nnU-Net requires 3D volumes; this dataset produced no 3D plan.")
     (prepared / "dataset.json").write_text(json.dumps(dataset))
     status(root, 0.08, "Preprocessing training volumes with the nnU-Net plan.")
     runner.preprocess(c=("3d_fullres",), n_proc=(1,))
@@ -159,7 +172,7 @@ def train(root: Path, request: dict[str, Any]) -> None:
             status(root, 0.15 + 0.8 * done / (config.epochs * config.steps_per_epoch), message)
             output = trainer.train_step(next(batches))
             if not np.isfinite(output["loss"]):
-                raise ValueError("nnU-Net training produced a non-finite loss.")
+                raise DomainError("nnU-Net training produced a non-finite loss.")
             outputs.append(output)
         trainer.on_train_epoch_end(outputs)
         losses.append(float(np.mean([output["loss"] for output in outputs])))
@@ -168,6 +181,11 @@ def train(root: Path, request: dict[str, Any]) -> None:
     (model / "fold_0").mkdir(parents=True, exist_ok=True)
     # Upstream saves the next epoch, so account for our completed loop.
     trainer.current_epoch -= 1
+    # A checkpoint returned by a training worker is admitted only if it holds tensors and
+    # plain values. Upstream logs NumPy scalars, which would need unpickling to read.
+    history = trainer.logger.my_fantastic_logging
+    for name, values in history.items():
+        history[name] = plain(values)
     trainer.save_checkpoint(str(model / "fold_0/checkpoint_final.pth"))
     (model / "plans.json").write_text(json.dumps(plans))
     (model / "dataset.json").write_text(json.dumps(dataset))
@@ -208,8 +226,7 @@ def predict(root: Path) -> None:
 def main() -> None:
     root = Path(sys.argv[1])
     request = json.loads((root / "request.json").read_text())
-    if not torch.cuda.is_available():
-        raise ValueError("nnU-Net v2 requires an available NVIDIA GPU.")
+    gpu.device()
     torch.set_num_threads(4)
     if request["operation"] == "train":
         train(root, request)
@@ -219,4 +236,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except DomainError as error:
+        # A stated reason reaches the job log as one line, without a traceback.
+        sys.exit(str(error))

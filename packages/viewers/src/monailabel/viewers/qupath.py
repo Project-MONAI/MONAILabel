@@ -63,5 +63,10 @@ def prepare_extension(installation: Installation, root: Path) -> Path:
                         "META-INF/services/qupath.lib.gui.extensions.QuPathExtension",
                         "org.monailabel.qupath.MonaiLabelExtension\n",
                     )
+                    # Lets QuPath reopen a saved project whose image is a streamed slide.
+                    archive.writestr(
+                        "META-INF/services/qupath.lib.images.servers.ImageServerBuilder",
+                        "org.monailabel.qupath.SlideServerBuilder\n",
+                    )
         run("install.groovy", str(jar), str(root / "qupath" / "user-data"))
     return jar

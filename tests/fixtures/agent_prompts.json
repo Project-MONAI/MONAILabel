@@ -21,6 +21,62 @@
     }
   },
   {
+    "id": "agent-prepare-named",
+    "context": "web",
+    "prompt": "Generate masks of liver for two cases with VISTA3D.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "prepare",
+      "targets": [
+        "Liver"
+      ],
+      "limit": 2,
+      "model_name": "VISTA3D"
+    },
+    "workspace_data": {
+      "project": {
+        "id": "project",
+        "name": "Annotation benchmark",
+        "labels": [
+          {
+            "id": 0,
+            "name": "Background"
+          },
+          {
+            "id": 1,
+            "name": "Spleen"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "agent-prepare-labels",
+    "context": "web",
+    "prompt": "Generate masks of spleen and liver in three cases.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "prepare",
+      "targets": [
+        "Spleen",
+        "Liver"
+      ],
+      "limit": 3
+    },
+    "workspace_data": {
+      "project": {
+        "id": "project",
+        "name": "Annotation benchmark",
+        "labels": [
+          {
+            "id": 0,
+            "name": "Background"
+          }
+        ]
+      }
+    }
+  },
+  {
     "id": "agent-compare",
     "context": "web",
     "prompt": "Preview a second read of submitted masks.",
@@ -64,6 +120,16 @@
     "arguments": {
       "task": "acquire",
       "modality": "CT"
+    }
+  },
+  {
+    "id": "agent-label",
+    "context": "web",
+    "prompt": "Open New label for spleen.",
+    "tool": "plan_agent",
+    "arguments": {
+      "task": "label",
+      "target": "Spleen"
     }
   }
 ]

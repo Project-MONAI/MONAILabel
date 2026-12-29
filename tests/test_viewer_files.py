@@ -18,6 +18,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from volume_fixture import reference_mask
 
 from monailabel.viewers.resources.volume_files import local_nifti
 
@@ -73,7 +74,7 @@ def test_shared_files_resolve_latest_mask_and_authorize_each_open(client, http, 
         Path(files["image_path"]).read_bytes()
         == http.get(f"/api/assets/{asset['id']}/image").content
     )
-    mask = np.asarray(client.get(f"/api/assets/{asset['id']}/fixture")["mask"], dtype=np.uint8)
+    mask = np.asarray(reference_mask(asset["id"]), dtype=np.uint8)
     annotation = client.post(
         f"/api/assets/{asset['id']}/review",
         {"base_revision": 0, "covered_labels": [0, 1, 2], "mask": mask.tolist()},

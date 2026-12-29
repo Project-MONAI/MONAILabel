@@ -43,3 +43,18 @@ test("a sealed reading has no reconciliation action until authorized", () => {
   assert.match(html, /1 \/ 2/);
   assert.doesNotMatch(html, /case-read|case-reconcile|case-cancel|case-editor/);
 });
+
+test("viewer buttons appear only where the role can open the sample", () => {
+  const sample = { id: "sample", kind: "volume3d" };
+  const submitted = { ...sample, annotation_id: "revision" };
+  const shown = (roles, asset) =>
+    viewerButtons({ roles }, asset).includes('data-action="viewer"');
+  assert.equal(shown(["annotator"], sample), true);
+  assert.equal(shown(["annotator"], submitted), true);
+  assert.equal(shown(["manager"], sample), true);
+  // A reviewer cannot save an annotation draft, so there is nothing to open
+  // until an annotation is submitted for review.
+  assert.equal(shown(["reviewer"], sample), false);
+  assert.equal(viewerButtons({ roles: ["reviewer"] }, sample), "");
+  assert.equal(shown(["reviewer"], submitted), true);
+});

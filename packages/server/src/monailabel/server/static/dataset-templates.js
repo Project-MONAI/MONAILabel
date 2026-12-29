@@ -11,7 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-import { escapeHTML as esc } from "./ui.js";
+import { counted, escapeHTML as esc, labelDot } from "./ui.js";
 
 export async function importDatasetTemplate(ui) {
   const { state, api, modal, field, selectField, watch, safely } = ui;
@@ -50,9 +50,9 @@ export async function importDatasetTemplate(ui) {
       const allSamples = form.get("amount") === "all";
       const targets = includeMasks ? form.getAll("targets") : [];
       if (includeMasks && template.targets.length && !targets.length)
-        throw new Error("Choose the structures to import.");
+        throw new Error("Choose the labels to import.");
       if (targets.length > 31)
-        throw new Error("Choose up to 31 structures for one project.");
+        throw new Error("Choose up to 31 labels for one project.");
       const job = await api(`/projects/${projectId}/dataset-imports`, "POST", {
         template_id: template.id,
         include_masks: includeMasks,
@@ -78,7 +78,7 @@ export async function importDatasetTemplate(ui) {
   const attribution = (template) =>
     `<p><a href="${esc(template.source_url)}" target="_blank" rel="noopener">Dataset website ↗</a> · ${esc(template.license)}` +
     (template.labels_url
-      ? ` · <a href="${esc(template.labels_url)}" target="_blank" rel="noopener">Labels and structures ↗</a>`
+      ? ` · <a href="${esc(template.labels_url)}" target="_blank" rel="noopener">List of labels ↗</a>`
       : "") +
     (template.license_url
       ? ` · <a href="${esc(template.license_url)}" target="_blank" rel="noopener">Usage terms ↗</a>`
@@ -123,6 +123,11 @@ export async function importDatasetTemplate(ui) {
         (label) => label.id && normalize(label.name) === normalize(target),
       ),
     );
+    // A label of the project in its own color, any other name in its standard one.
+    const colorOf = (target) =>
+      state.project.labels.find(
+        (label) => label.id && normalize(label.name) === normalize(target),
+      )?.color || template.target_colors?.[target];
     const defaultTargets = projectTargets.length
       ? projectTargets.slice(0, 31)
       : template.targets.filter((target) =>
@@ -194,7 +199,7 @@ export async function importDatasetTemplate(ui) {
               "<small>Imports one scalar modality. Modalities from the same case stay in one source group.</small>"
             : "") +
           (template.targets.length
-            ? `<fieldset id="dataset-targets" hidden><legend>Labels for (up to 31 structures)</legend><input type="search" id="dataset-target-filter" aria-label="Find a structure" placeholder="Find a structure…"><div class="dataset-target-list">${template.targets.map((t) => `<label><input type="checkbox" name="targets" value="${esc(t)}" ${defaultTargets.includes(t) ? "checked" : ""}>${esc(t.replaceAll("_", " "))}</label>`).join("")}</div></fieldset>`
+            ? `<fieldset id="dataset-targets" hidden><legend>Labels to import (up to 31)</legend><input type="search" id="dataset-target-filter" aria-label="Find a label" placeholder="Find a label…"><div class="dataset-target-list">${template.targets.map((t) => `<label><input type="checkbox" name="targets" value="${esc(t)}" ${defaultTargets.includes(t) ? "checked" : ""}>${labelDot(colorOf(t))}${esc(t.replaceAll("_", " "))}</label>`).join("")}</div></fieldset>`
             : "") +
           '<p class="muted">Existing annotations are kept when you repeat an import. Keep samples from the same patient together when separating training and evaluation data.</p></details>'
         : '<p class="muted">This collection is available from its authors. Automatic import is not yet supported here. Download supported images, then use Import files; whole slides can be opened in QuPath.</p>');
@@ -220,17 +225,16 @@ export async function importDatasetTemplate(ui) {
           form.elements.amount.options[0].textContent =
             count === 5 && skip === 0
               ? "Quick start · 5 samples"
-              : `Custom subset · ${count} samples`;
+              : `Custom subset · ${counted(count, "sample")}`;
           form.elements.limit.disabled = allSamples;
           form.elements.skip.disabled = allSamples;
         }
-        const section = hasTestImages
+        const noun = hasTestImages
           ? masks.value === "test"
-            ? "test images"
-            : "images"
-          : count === 1 && !allSamples
-            ? "sample"
-            : "samples";
+            ? "test image"
+            : "image"
+          : "sample";
+        const section = count === 1 && !allSamples ? noun : `${noun}s`;
         const amount = allSamples
           ? "all"
           : `${isArchive ? "up to " : ""}${count}`;
@@ -251,10 +255,10 @@ export async function importDatasetTemplate(ui) {
         const names =
           selected.length <= 3
             ? selected.join(", ")
-            : `${selected.length} structures`;
+            : `${selected.length} labels`;
         maskSummary.textContent =
           (targets
-            ? `Masks: ${names || "none selected"}. Change structures in Advanced options. `
+            ? `Masks: ${names || "none selected"}. Change the labels in Advanced options. `
             : "") +
           (evaluation
             ? "Published reference labels are accepted on import and ready for evaluation."

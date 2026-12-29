@@ -12,7 +12,7 @@ limitations under the License.
 */
 
 import { paginationButton, actionLabel } from "./icons.js";
-import { escapeHTML as esc } from "./ui.js";
+import { counted, escapeHTML as esc } from "./ui.js";
 
 const field = (label, name, type = "text", attributes = "") =>
   `<label>${label}<input name="${name}" type="${type}" ${attributes}></label>`;
@@ -102,17 +102,18 @@ export async function openDicomImport({
       ?.addEventListener("change", (event) => {
         form.querySelector("#dicom-auth").innerHTML =
           event.target.value === "basic"
-            ? field(
+            ? // The archive's own credentials: never offer the workspace sign-in.
+              field(
                 "Username",
                 "username",
                 "text",
-                'required autocomplete="username"',
+                'required autocomplete="off"',
               ) +
               field(
                 "Password",
                 "password",
                 "password",
-                'required autocomplete="current-password"',
+                'required autocomplete="new-password"',
               )
             : event.target.value === "bearer"
               ? field(
@@ -226,7 +227,7 @@ export async function openDicomImport({
       page = Math.min(page, pages - 1);
       results.innerHTML = `${
         report
-          ? `<div class="agent-note"><strong>Suggested series</strong> · ${rows.length} distinct patient IDs<p>${
+          ? `<div class="agent-note"><strong>Suggested series</strong> · ${counted(rows.length, "distinct patient ID")}<p>${
               Object.entries(report)
                 .map(([reason, count]) => esc(reason) + " · " + count)
                 .join(" · ") || "No returned series excluded."

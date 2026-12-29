@@ -5,7 +5,7 @@
 Publish only `monailabel`. The build combines the workspace components into one wheel and one self-contained source archive, including their dependencies and license notices.
 
 1. Set the same version in the root and every package's `pyproject.toml`, including internal dependency pins. Update `MONAILABEL_VERSION` in the Dockerfile and run `uv lock`.
-2. Include each package's README, license files and required [third-party notices](../THIRD_PARTY_NOTICES.md#updating-third-party-material).
+2. Keep each package's license files and the required [third-party notices](../THIRD_PARTY_NOTICES.md#updating-third-party-material) current. The published project page is `packages/monailabel/README.md`.
 3. Run the [development checks](../AGENTS.md#development), then build and test the distributions:
 
 ```bash
@@ -21,7 +21,13 @@ To install the local release in a fresh environment:
 python -m pip install -U --pre --find-links=/absolute/path/to/MONAILabel/dist monailabel
 ```
 
-See [Docker build checks](docker.md#verify-a-build) for image verification.
+To check a built image:
+
+```bash
+uv run python scripts/check_docker.py monailabel:local
+```
+
+This checks installed packages, server startup and workspace persistence in disposable containers.
 
 ## One-time registry configuration
 
@@ -35,6 +41,6 @@ See [Docker build checks](docker.md#verify-a-build) for image verification.
 | --- | --- |
 | Checks / Package | Development checks, wheels/sdists, metadata and license validation, fresh pip installs on Linux x86_64/ARM64 with Python 3.12/3.13. Produces `python-dist`. |
 | Docker | Tests native amd64/arm64 images for pull requests, schedules and releases. Publishes multi-platform images with SBOM and provenance. |
-| Release | Requires tag `v<version>`, waits for Checks, publishes `monailabel`, then publishes Docker images. Stable releases update `latest`; scheduled builds use `dev`. |
+| Release | A published GitHub release must have the tag `v<version>`. Waits for Checks, then publishes `monailabel` and the Docker images in separate jobs. Stable releases update `latest`; scheduled builds use `dev`. |
 
 Dispatch **Release** to TestPyPI first; Docker publication defaults off. Download `python-dist` to inspect the built packages. Publish a GitHub release with the matching tag when ready for PyPI and Docker Hub. Forks do not publish.

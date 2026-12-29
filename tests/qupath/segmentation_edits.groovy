@@ -77,6 +77,16 @@ try {
         catch (IllegalArgumentException | IllegalStateException expected) { rejected=true }
         assert rejected
     }
+    // Undo and redo also restore the proposal the objects came from.
+    List<Map> undo = [[objects: [guide], proposal: null]]
+    List<Map> redo = []
+    def shown = [objects: objects, proposal: 'proposal']
+    def previous = SegmentationEdits.step(undo, redo, shown)
+    assert previous.objects == [guide] && previous.proposal == null
+    assert undo.isEmpty() && redo == [shown]
+    def again = SegmentationEdits.step(redo, undo, previous)
+    assert again.is(shown) && again.proposal == 'proposal' && undo == [previous] && redo.isEmpty()
+    assert SegmentationEdits.step(redo, undo, again) == null && undo == [previous]
     println('QUPATH_SEGMENT_CLEAR_SCOPE_AND_UNDO_OK')
     data.server.close(); file.delete(); System.exit(0)
 } catch(Throwable error) {

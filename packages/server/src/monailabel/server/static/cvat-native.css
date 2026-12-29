@@ -15,3 +15,11 @@ limitations under the License.
 .cvat-header {
   display: none !important;
 }
+
+/* "Hide annotations" in the page around CVAT: finished shapes, their handles and their
+   labels are not drawn. A shape that is being drawn stays visible. */
+.monailabel-annotations-hidden #cvat_canvas_content .cvat_canvas_shape,
+.monailabel-annotations-hidden #cvat_canvas_content [class*="svg_select"],
+.monailabel-annotations-hidden #cvat_canvas_text_content {
+  visibility: hidden !important;
+}
