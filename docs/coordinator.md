@@ -45,6 +45,8 @@ Nano 4B selects the initial workflow without reasoning by default, reserving its
 
 ARM64 serving fractions are 30% for Lightning, 15% for Nano 4B and 25% for Nano 9B; other platforms default to 80%. Leave memory for viewers, annotation and training. Run one coordinator at a time.
 
+Measured on x86-64 at the default fraction, Lightning does not start on a 24 GB card and holds about 24 GB on a 32 GB card and 30 to 33 GB on larger ones; Nano 4B holds about 11 GB and Nano 9B about 21 GB at any fraction. A start that fails for lack of GPU memory says so in the workspace footer and names the ways out: a smaller variant, another GPU or a hosted assistant.
+
 Changing a managed runtime's configuration requires stopping and removing its named cached container; weights remain cached. A stopped container that an earlier build made with another start command is replaced when the server starts. Default settings can reuse a recognized shared Lightning service on port 8001. Selecting another GPU or setting a memory override disables that reuse. See [Spark setup](spark.md).
 
 An HTTP 5xx error means the model service failed while processing the request. Check that service's health and runtime logs, then retry once it is healthy.

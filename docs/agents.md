@@ -111,12 +111,12 @@ Choose **Rank cases** under **Agents → Case selection** or in **Overview → P
 
 | Method | What determines the ranking |
 | --- | --- |
-| Representative + diverse | Nearby cases in a normalized intensity descriptor space establish typicality. Later picks also favor distance from prior picks. |
+| Representative + diverse | Nearby cases in a normalized intensity descriptor space establish typicality, measured as in [TypiClust](https://arxiv.org/abs/2202.02794): the inverse of the mean distance to the 20 nearest cases. Later picks also favor distance from prior picks. |
 | Cold start | Combine typicality and image detail using a reconstruction residual from two local grid scales. The balance depends on the requested count and rank correlation, inspired by [CSCS](https://arxiv.org/html/2606.20765v1). |
 | Label disagreement | Compare two automatic masks using one minus Dice for each label. Report the most divergent label and the source K slice with the most differing voxels. Two empty masks can share a miss. |
 | Disagreement + diversity | Combine label disagreement with distance from earlier selections. |
 | Effort-aware selection | Apply a bounded adjustment based on the median time of the five closest accepted corrections by image size, including any ties. With three or four observations it uses all of them. With fewer than three timed cases of that type the method falls back to disagreement and diversity. |
-| Regional entropy | A trained MONAI U-Net scores local uncertainty globally and by label. Alternate class-specific draws and global draws, with a seeded schedule inspired by [ClaSP](https://openreview.net/pdf?id=UamXueEaYW). |
+| Regional entropy | A trained MONAI U-Net scores local uncertainty globally and by label. Alternate class-specific draws and global draws, with a seeded schedule inspired by [ClaSP PE](https://arxiv.org/abs/2601.13677). |
 | Whole-image disagreement | Rank by the fraction of pixels or voxels where two predictions differ across the full image. |
 | Random | A seeded, group-aware baseline. |
 

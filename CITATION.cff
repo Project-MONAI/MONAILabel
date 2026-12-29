@@ -1,0 +1,64 @@
+cff-version: 1.2.0
+title: MONAI Label
+message: If you use this software, please cite the article in preferred-citation.
+type: software
+authors:
+  - name: MONAI Consortium
+repository-code: 'https://github.com/Project-MONAI/MONAILabel'
+license: Apache-2.0
+preferred-citation:
+  type: article
+  title: 'MONAI Label: A framework for AI-assisted interactive labeling of 3D medical images'
+  authors:
+    - given-names: Andres
+      family-names: Diaz-Pinto
+      orcid: 'https://orcid.org/0000-0002-4865-8296'
+    - given-names: Sachidanand
+      family-names: Alle
+    - given-names: Vishwesh
+      family-names: Nath
+    - given-names: Yucheng
+      family-names: Tang
+      orcid: 'https://orcid.org/0000-0002-6008-9700'
+    - given-names: Alvin
+      family-names: Ihsani
+    - given-names: Muhammad
+      family-names: Asad
+    - given-names: Fernando
+      family-names: Pérez-García
+      orcid: 'https://orcid.org/0000-0001-9090-3024'
+    - given-names: Pritesh
+      family-names: Mehta
+      orcid: 'https://orcid.org/0000-0002-3510-4438'
+    - given-names: Wenqi
+      family-names: Li
+      orcid: 'https://orcid.org/0000-0003-1081-2830'
+    - given-names: Mona
+      family-names: Flores
+      orcid: 'https://orcid.org/0000-0002-7362-3044'
+    - given-names: Holger R.
+      family-names: Roth
+      orcid: 'https://orcid.org/0000-0002-3662-8743'
+    - given-names: Tom
+      family-names: Vercauteren
+      orcid: 'https://orcid.org/0000-0003-1794-0456'
+    - given-names: Daguang
+      family-names: Xu
+      orcid: 'https://orcid.org/0000-0002-4621-881X'
+    - given-names: Prerna
+      family-names: Dogra
+    - given-names: Sebastien
+      family-names: Ourselin
+      orcid: 'https://orcid.org/0000-0002-5694-5340'
+    - given-names: Andrew
+      family-names: Feng
+      orcid: 'https://orcid.org/0000-0002-6493-3702'
+    - given-names: M. Jorge
+      family-names: Cardoso
+      orcid: 'https://orcid.org/0000-0003-1284-2558'
+  journal: Medical Image Analysis
+  volume: 95
+  start: 103207
+  year: 2024
+  month: 7
+  doi: 10.1016/j.media.2024.103207

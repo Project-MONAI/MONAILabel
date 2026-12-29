@@ -27,10 +27,12 @@ jobs:
           enable-cache: true
       - name: Audit the workspace and nnInteractive worker
         run: |
+          # Pillow has no release that fixes GHSA-rr9w-vmjp-9cg9, which concerns ImageMath.
+          # Nothing installed here calls ImageMath. uv reports the advisory again once a fix exists.
           for python in 3.12 3.13; do
             for arch in x86_64 aarch64; do
-              uv audit --locked --python-version "$python" --python-platform "$arch-unknown-linux-gnu"
-              uv audit --locked --python-version "$python" --python-platform "$arch-unknown-linux-gnu" --script packages/nninteractive/src/monailabel/nninteractive/worker.py
+              uv audit --locked --ignore-until-fixed GHSA-rr9w-vmjp-9cg9 --python-version "$python" --python-platform "$arch-unknown-linux-gnu"
+              uv audit --locked --ignore-until-fixed GHSA-rr9w-vmjp-9cg9 --python-version "$python" --python-platform "$arch-unknown-linux-gnu" --script packages/nninteractive/src/monailabel/nninteractive/worker.py
             done
           done
       - run: uv sync --locked

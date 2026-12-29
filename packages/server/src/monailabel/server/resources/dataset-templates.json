@@ -23,7 +23,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task02_Heart",
@@ -44,7 +44,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task03_Liver",
@@ -65,7 +65,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task04_Hippocampus",
@@ -86,7 +86,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task05_Prostate",
@@ -110,7 +110,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task06_Lung",
@@ -136,7 +136,7 @@
     },
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task07_Pancreas",
@@ -157,7 +157,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task08_HepaticVessel",
@@ -178,7 +178,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task09_Spleen",
@@ -199,7 +199,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "Task10_Colon",
@@ -220,7 +220,7 @@
     "format": "msd",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9",
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Retain the source institution attribution in the task dataset.json."
+    "citation": "Antonelli et al. The Medical Segmentation Decathlon. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019). Retain the source institution attribution in the task dataset.json."
   },
   {
     "id": "totalsegmentator-small",
@@ -588,7 +588,7 @@
       ]
     },
     "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
-    "citation": "Medical Segmentation Decathlon, Task05 Prostate, Radboud University Nijmegen Medical Centre. MONAI Label combines peripheral-zone (PZ) and transition-zone (TZ) labels into one whole-prostate mask; derived masks retain CC BY-SA 4.0. Antonelli et al. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9.",
+    "citation": "Medical Segmentation Decathlon, Task05 Prostate, Radboud University Nijmegen Medical Centre. MONAI Label combines peripheral-zone (PZ) and transition-zone (TZ) labels into one whole-prostate mask; derived masks retain CC BY-SA 4.0. Antonelli et al. Nature Communications (2022). DOI: 10.1038/s41467-022-30695-9. Simpson et al. A large annotated medical image dataset for the development and evaluation of segmentation algorithms. arXiv:1902.09063 (2019).",
     "grouping": "All channels and template variants of each published prostate case share the same source group.",
     "labels_url": "https://www.nature.com/articles/s41467-022-30695-9"
   },
@@ -600,7 +600,7 @@
     "source_url": "https://zenodo.org/records/1175282",
     "license": "CC BY 4.0",
     "license_url": "https://creativecommons.org/licenses/by/4.0/",
-    "citation": "Naylor et al. Segmentation of Nuclei in Histopathology Images by Deep Regression of the Distance Map. IEEE TMI (2019). Dataset DOI: 10.5281/zenodo.1175282.",
+    "citation": "Naylor et al. Segmentation of Nuclei in Histopathology Images by Deep Regression of the Distance Map. IEEE TMI (2019). DOI: 10.1109/TMI.2018.2865709. Dataset DOI: 10.5281/zenodo.1175282.",
     "grouping": "Patches from each of the 11 published patient groups stay together. Combined import percentages select patient groups, so image counts can differ from the requested percentage.",
     "download_bytes": 25279869,
     "has_masks": true,
@@ -679,7 +679,8 @@
     "format": "external",
     "url": "",
     "checksum": "",
-    "labels_url": "https://monuseg.grand-challenge.org/Data/"
+    "labels_url": "https://monuseg.grand-challenge.org/Data/",
+    "citation": "Kumar et al. A Dataset and a Technique for Generalized Nuclear Segmentation for Computational Pathology. IEEE TMI (2017). DOI: 10.1109/TMI.2017.2677499. Kumar et al. A Multi-Organ Nucleus Segmentation Challenge. IEEE TMI (2020). DOI: 10.1109/TMI.2019.2947628."
   },
   {
     "id": "camelyon",
@@ -692,7 +693,8 @@
     "format": "external",
     "url": "",
     "checksum": "",
-    "labels_url": "https://camelyon17.grand-challenge.org/Data/"
+    "labels_url": "https://camelyon17.grand-challenge.org/Data/",
+    "citation": "Litjens et al. 1399 H&E-stained sentinel lymph node sections of breast cancer patients: the CAMELYON dataset. GigaScience (2018). DOI: 10.1093/gigascience/giy065. Ehteshami Bejnordi et al. Diagnostic Assessment of Deep Learning Algorithms for Detection of Lymph Node Metastases in Women With Breast Cancer. JAMA (2017). DOI: 10.1001/jama.2017.14585. Bandi et al. From Detection of Individual Metastases to Classification of Lymph Node Status at the Patient Level: The CAMELYON17 Challenge. IEEE TMI (2019). DOI: 10.1109/TMI.2018.2867350."
   },
   {
     "id": "bach",
@@ -705,6 +707,7 @@
     "format": "external",
     "url": "",
     "checksum": "",
-    "labels_url": "https://zenodo.org/records/3632035"
+    "labels_url": "https://zenodo.org/records/3632035",
+    "citation": "Aresta et al. BACH: Grand challenge on breast cancer histology images. Medical Image Analysis (2019). DOI: 10.1016/j.media.2019.05.010. Dataset DOI: 10.5281/zenodo.3632035."
   }
 ]

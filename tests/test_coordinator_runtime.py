@@ -16,6 +16,7 @@ import json
 import runpy
 import subprocess
 import sys
+import time
 import types
 from dataclasses import dataclass
 
@@ -423,3 +424,220 @@ def test_a_stopped_runtime_made_with_another_start_command_is_replaced(
     assert calls[1][calls[1].index("--name") + 1] == runtime.name
     assert "'--api-key='+os.environ['VLLM_API_KEY']" in calls[1][calls[1].index("-c") + 1]
     assert len(calls) == 2
+
+
+# What the pinned engines print when a start has too little GPU memory: the wording is
+# from the source in their images, the figures in it are examples.
+NO_STATE_CACHE = (
+    "RuntimeError: Not enough GPU memory for hybrid (mamba/linear-attention) state cache. "
+    "Computed max_mamba_cache_size=0 (total_rest_memory=-1.37 GB, "
+    "mamba_cache_per_req=257.81 MB). Try: (1) reduce --max-running-requests, "
+    "(2) increase --mem-fraction-static, (3) reduce --speculative-num-draft-tokens, or "
+    "(4) use GPUs with more memory."
+)
+STATE_CACHE_TOO_SMALL = (
+    "RuntimeError: Hybrid (mamba/linear-attention) state cache is too small to serve "
+    "any requests. max_mamba_cache_size=1, mamba_ratio=2, resulting max_num_reqs=0. "
+    "Try: (1) reduce --max-running-requests, (2) increase --mem-fraction-static, or "
+    "(3) use GPUs with more memory."
+)
+WEIGHTS_FILL_THE_SHARE = (
+    "ValueError: Loaded weights leave no GPU memory for the KV cache under "
+    "--mem-fraction-static=0.8. Raise --mem-fraction-static above 0.912 "
+    "(minimum viable = 1 - available/pre = 0.9020). If using speculative "
+    "decoding, draft weights are now counted."
+)
+SHARE_NOT_FREE = (
+    "ValueError: Free memory on device cuda:0 (14.21/23.99 GiB) on startup is less than "
+    "desired GPU memory utilization (0.8, 19.19 GiB). Decrease GPU memory utilization or "
+    "reduce GPU memory used by other processes."
+)
+OUT_OF_MEMORY = (
+    "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 226.00 MiB. GPU 0 has "
+    "a total capacity of 23.99 GiB of which 87.50 MiB is free."
+)
+# The server gives vLLM a fixed cache size, so this one is about the context length.
+CONTEXT_NEEDS_MORE_CACHE = (
+    "ValueError: To serve at least one request with the models's max seq len (16384), "
+    "(1.87 GiB KV cache is needed, which is larger than the available KV cache memory "
+    "(1.0 GiB). Try increasing `gpu_memory_utilization` or decreasing `max_model_len`"
+)
+HOSTED = "a hosted assistant (--assistant openai, anthropic or gemini)"
+SMALLER = "--assistant-variant 4b (about 11 GB)"
+OTHER_GPU = "another GPU (--assistant-gpu)"
+
+
+def failed_start(
+    runtime, monkeypatch, tmp_path, engine_log, *, stream="stderr", running=False, machine="x86_64"
+):
+    """A first start whose engine writes `engine_log` and exits; returns the Docker calls."""
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    monkeypatch.setattr(runtime, "_hub", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "_download", lambda *args: None)
+    monkeypatch.setattr(runtime, "local_key", lambda: "test-runtime-key")
+    monkeypatch.setattr(runtime, "_ready", lambda: False)
+    monkeypatch.setattr(runtime.stopping, "wait", lambda _: False)
+    monkeypatch.setattr(
+        runtime,
+        "_run",
+        lambda line, **kwargs: (
+            json.dumps([{"State": {"Running": running}}]) if line[1] == "inspect" else ""
+        ),
+    )
+    calls = []
+
+    def docker(line, **kwargs):
+        calls.append(line)
+        if line[1] != "logs":
+            return subprocess.CompletedProcess(line, 1)
+        if isinstance(engine_log, Exception):
+            raise engine_log
+        streams = {"stdout": "INFO: Loading the model.\n", "stderr": ""}
+        streams[stream] += engine_log
+        return subprocess.CompletedProcess(line, 0, **streams)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "variant,settings,machine,engine_log,needs_and_ways",
+    [
+        (
+            "lightning",
+            {},
+            "x86_64",
+            NO_STATE_CACHE,
+            f"It needs about 27 GB free. Use {SMALLER}, {OTHER_GPU}",
+        ),
+        (
+            "lightning",
+            {},
+            "x86_64",
+            STATE_CACHE_TOO_SMALL,
+            f"It needs about 27 GB free. Use {SMALLER}, {OTHER_GPU}",
+        ),
+        (
+            "lightning",
+            {"gpu": "1", "gpu_memory_utilization": 0.5},
+            "x86_64",
+            WEIGHTS_FILL_THE_SHARE,
+            "It needs about 43 GB free at its 50% share. Use a larger share "
+            f"(--assistant-gpu-memory-utilization), {SMALLER}",
+        ),
+        (
+            "lightning",
+            {"gpu_memory_utilization": 0.9},
+            "x86_64",
+            NO_STATE_CACHE,
+            f"It needs about 24 GB free at its 90% share. Use {SMALLER}, {OTHER_GPU}",
+        ),
+        (
+            "lightning",
+            {},
+            "aarch64",
+            NO_STATE_CACHE,
+            "It needs about 72 GB free at its 30% share. Use a larger share "
+            f"(--assistant-gpu-memory-utilization), {SMALLER}",
+        ),
+        ("9b", {}, "x86_64", OUT_OF_MEMORY, f"It holds about 21 GB. Use {SMALLER}, {OTHER_GPU}"),
+        (
+            "4b",
+            {},
+            "x86_64",
+            OUT_OF_MEMORY,
+            f"It holds about 11 GB. Free memory on that GPU, or use {OTHER_GPU}",
+        ),
+    ],
+)
+def test_a_start_without_enough_gpu_memory_says_what_it_needs_and_the_ways_out(
+    tmp_path, monkeypatch, variant, settings, machine, engine_log, needs_and_ways
+):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant=variant, **settings))
+    # Either stream of the engine may carry it.
+    stream = "stdout" if variant == "4b" else "stderr"
+    calls = failed_start(runtime, monkeypatch, tmp_path, engine_log, stream=stream, machine=machine)
+    with pytest.raises(RuntimeError) as failure:
+        runtime._provision()
+    model = {
+        "lightning": "Nemotron Lightning",
+        "9b": "Nemotron Nano 9B",
+        "4b": "Nemotron Nano 4B",
+    }[variant]
+    # The engine's own text is searched, never repeated.
+    assert str(failure.value) == (
+        f"{model} did not start: GPU {runtime.config.gpu} has too little free memory. "
+        f"{needs_and_ways} or {HOSTED}. Engine log: docker logs {runtime.name}"
+    )
+    # Only what this start wrote is read.
+    since = calls[-1][3]
+    assert calls[-1] == ["docker", "logs", "--since", since, "--tail", "2000", runtime.name]
+    assert 0 <= time.time() - int(since) < 60
+
+
+@pytest.mark.parametrize("variant,holds", [("4b", 11), ("9b", 21)])
+def test_a_share_larger_than_the_free_memory_is_told_apart(tmp_path, monkeypatch, variant, holds):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant=variant))
+    failed_start(runtime, monkeypatch, tmp_path, SHARE_NOT_FREE)
+    with pytest.raises(RuntimeError) as failure:
+        runtime._provision()
+    assert str(failure.value) == (
+        f"Nemotron Nano {variant.upper()} did not start: GPU 0 has less free memory than its "
+        f"80% share. It holds about {holds} GB at any share. Free memory on that GPU, or use "
+        f"a smaller share (--assistant-gpu-memory-utilization) or {HOSTED}. "
+        f"Engine log: docker logs {runtime.name}"
+    )
+
+
+@pytest.mark.parametrize(
+    "variant,engine_log",
+    [
+        ("lightning", ""),
+        ("lightning", "OSError: [Errno 98] address already in use"),
+        ("4b", CONTEXT_NEEDS_MORE_CACHE),
+        ("4b", subprocess.TimeoutExpired("docker logs", 30)),
+        ("lightning", FileNotFoundError("docker")),
+    ],
+)
+def test_a_start_that_failed_for_another_reason_keeps_its_message(
+    tmp_path, monkeypatch, variant, engine_log
+):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant=variant))
+    failed_start(runtime, monkeypatch, tmp_path, engine_log)
+    with pytest.raises(RuntimeError) as failure:
+        runtime._provision()
+    assert str(failure.value) == (
+        f"Coordinator did not become ready. Inspect with: docker logs {runtime.name}"
+    )
+
+
+def test_an_engine_that_is_still_running_is_not_read_for_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant="lightning"))
+    calls = failed_start(runtime, monkeypatch, tmp_path, NO_STATE_CACHE, running=True)
+    # The half hour a start is given has passed by the first look at the engine.
+    clock = iter(range(0, 1_000_000, 2000))
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock))
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        runtime._provision()
+    assert [line[1] for line in calls] == ["inspect"]
+
+
+def test_the_workspace_footer_is_given_the_memory_advice(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONAILABEL_CACHE_DIR", str(tmp_path))
+    runtime = CoordinatorRuntime(CoordinatorConfig(variant="lightning"))
+    failed_start(runtime, monkeypatch, tmp_path, NO_STATE_CACHE)
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/docker")
+    # No shared Lightning service on this machine.
+    monkeypatch.setattr(runtime, "_reuse_lightning", lambda: False)
+    runtime.prepare()
+    assert runtime.status()["state"] == "error"
+    assert runtime.status()["message"] == (
+        "Nemotron Lightning did not start: GPU 0 has too little free memory. It needs about "
+        f"27 GB free. Use {SMALLER}, {OTHER_GPU} or {HOSTED}. "
+        f"Engine log: docker logs {runtime.name}"
+    )

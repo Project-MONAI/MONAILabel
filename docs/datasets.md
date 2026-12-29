@@ -60,7 +60,7 @@ Open **Datasets → Sample datasets**. Choose images only, images with labels, u
 | OpenSlide sample | One small pathology image without masks, for QuPath | [Source terms](https://openslide.cs.cmu.edu/download/openslide-testdata/) |
 | HyperKvasir tool-tracking clip | One endoscopy video without reference tracks, for CVAT | [CC BY-NC 4.0, supplied with the OSF release](https://osf.io/mh9sj/) |
 
-**List of labels** in the sample-dataset dialog links to the author's class reference. The MoNuSeg, CAMELYON16/17 and BACH entries link to the authors' downloads; automatic import is unavailable.
+**List of labels** in the sample-dataset dialog links to the author's class reference. The MoNuSeg, CAMELYON16/17 and BACH entries link to the authors' downloads and name the papers to cite; automatic import is unavailable.
 
 Decathlon Lung imports its published `cancer` class as `lung tumor`, matching VISTA3D's target name. Mask coverage and geometry are preserved; labels retain CC BY-SA 4.0.
 
@@ -104,7 +104,7 @@ Import TNBC nuclei: 80% to annotate, 20% with evaluation labels.
 
 Percentages select whole patient groups, so image counts can differ from the requested ratio. At least two groups are required. Choose images with labels to include training references, then review them before training.
 
-Cite Naylor et al., *Segmentation of Nuclei in Histopathology Images by Deep Regression of the Distance Map*, IEEE TMI (2019), and dataset DOI [10.5281/zenodo.1175282](https://doi.org/10.5281/zenodo.1175282).
+Cite Naylor et al., *Segmentation of Nuclei in Histopathology Images by Deep Regression of the Distance Map*, IEEE TMI (2019), DOI [10.1109/TMI.2018.2865709](https://doi.org/10.1109/TMI.2018.2865709), and dataset DOI [10.5281/zenodo.1175282](https://doi.org/10.5281/zenodo.1175282).
 
 ### Labeled endoscopy and video
 

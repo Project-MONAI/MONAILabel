@@ -1559,7 +1559,7 @@ pre.code {
   color: var(--muted);
   font-size: 12px;
   margin: 10px 14px 16px;
-  max-height: 16dvh;
+  max-height: 20dvh;
   overflow: auto;
 }
 .chat-footnote.ready::before {

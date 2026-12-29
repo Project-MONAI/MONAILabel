@@ -33,6 +33,8 @@ Open **Annotation guide** in Overview, My Work, Reviews or the viewer assistant.
 
 ## Organize project work
 
+Choose a project in the sidebar. On a narrow screen, open **Menu** to switch projects or pages. The **Assistant** button opens and closes the conversation. On small screens, press Escape or tap outside the assistant to return to your page.
+
 [My Work](assets/work.png) shows pending reviews, generated masks, ready assignments and saved edits.
 
 In **Overview**, click the sample count under **Annotation progress** to see all samples, including evaluation-only data. **Pending review** and **Accepted** open the corresponding filtered lists in **Reviews**. On narrow screens the same rows stack vertically, with a selection box and viewer actions for each sample.

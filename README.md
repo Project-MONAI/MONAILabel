@@ -2,28 +2,70 @@
 
 MONAI Label helps teams annotate medical images and video, review each submission and train models on approved labels. This branch contains the 1.0 release candidate.
 
-[Quickstart](#quickstart) · [Watch the demo](docs/assets/README.md#demo-video) · [Guides](#documentation)
+[Quickstart](#quickstart) · [Watch the demo](https://github.com/user-attachments/assets/4285a710-4f6d-4bfa-b296-b46babecf0e4)
 
 [![Project overview showing annotation progress, the project's labels and a run of New label under Project agents](docs/assets/overview.png)](docs/assets/overview.png)
 
+## System requirements
+
+- Linux x86_64 or ARM64. On Jetson Thor, complete [NVIDIA's Docker setup](https://docs.nvidia.com/jetson/agx-thor-devkit/user-guide/0.1.0/setup_docker.html) first, including its default runtime setting.
+- Follow the [ARM64 setup guide](docs/spark.md) for DGX Spark.
+- [Python 3.12 or 3.13](https://www.python.org/downloads/). Development from source also uses [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/downloads/).
+- NVIDIA GPU with a CUDA 13-compatible driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). [GPU memory](#gpu-memory) says how much it needs.
+- [Docker](https://docs.docker.com/engine/install/) for [local chat](docs/coordinator.md#setup). CVAT also uses Docker Compose and [FFmpeg](https://ffmpeg.org/).
+- Internet access and approximately **100 GB of free disk space** for installation and the default local assistant. Allow more for datasets, additional models and training checkpoints.
+- Modern browser. Slicer and QuPath run natively on localhost. Remote clients use a browser desktop hosted by the Linux server with Docker. No viewer installation is needed on remote clients.
+- [Git](https://git-scm.com/downloads/) to build OHIF on first use. The build uses an installed [Node.js 24](https://nodejs.org/en/download) or later with [Corepack](https://github.com/nodejs/corepack), and otherwise [downloads a pinned Node.js release](docs/viewers.md#provisioning-and-platforms).
+- Optional: an API key for a frontier model from OpenAI, Anthropic, Google or NVIDIA, to add a [hosted vision model](docs/providers.md#hosted-presets) for annotation or to run the [chat assistant](docs/coordinator.md#setup) on one. None is needed: the default models and assistant run locally.
+
+### GPU memory
+
+| You have | What runs on it |
+| --- | --- |
+| 16 GB | The annotation models and VISTA3D fine-tuning, with a hosted assistant or none. |
+| 24 GB | Also the small local assistant (`--assistant-variant 4b`, about 11 GB), or nnU-Net training on its own. |
+| 48 GB | The default local assistant (about 30 GB) beside the annotation models. |
+| Two GPUs | The assistant on one (`--assistant-gpu 1`), models and training on the other. |
+
+The default local assistant needs a card of 32 GB or more and leaves little room on a 32 GB one. Figures are measured on public CT volumes; larger images need more.
+
 ## Quickstart
 
-From a source checkout on Ubuntu or Debian, install the [prerequisites](#system-requirements) and run these commands. The setup script may request administrator access for system dependencies.
+From a source checkout on Ubuntu or Debian, with the [system requirements](#system-requirements) in place:
 
 ```bash
-./setup.sh
+./setup.sh  # may ask for sudo
 uv run monailabel
 ```
 
-Open [localhost:8000](http://localhost:8000). Sign in to the workspace. An empty workspace asks you to create its first administrator. If you expected an existing account, check the server address and data directory.
+Other ways to start the server:
 
-Choose a project in the sidebar. On a narrow screen, open **Menu** to switch projects or pages. The **Assistant** button opens and closes the conversation. On small screens, press Escape or tap outside the assistant to return to your page.
+```bash
+# Small local assistant, about 11 GB of GPU memory
+uv run monailabel --assistant-variant 4b
 
-1. Choose **New** to create a project. Choose **Import files** for local data, **Sample datasets** for public examples or **Find series** for DICOMweb.
-2. Use **Overview** to pick the next task. **Rank cases** can suggest a diverse batch before a model is trained. **Generate masks** runs a model on eligible cases.
-3. Open a sample from **Datasets** or **My Work**. Edit and submit it in a viewer. You can also select unchanged [generated masks](docs/assets/generated-masks.png) in **My Work** and confirm **Send to pending review**.
-4. In **Reviews**, inspect the submitted revision and record **Good** or **Needs changes**. Regions and video ranges have separate decisions.
-5. Choose **Models → Training** to train a derived model or **Overview → Check release** to package reviewed data. [Verify a download offline](docs/agents.md#verify-a-download-offline) before using it elsewhere.
+# Hosted assistant with OPENAI_API_KEY set; anthropic and gemini work the same way
+uv run monailabel --assistant openai --assistant-model YOUR_MODEL
+
+# Reach the server from other devices over HTTPS
+uv run monailabel --host 0.0.0.0 --https
+
+# Assistant on a second GPU
+uv run monailabel --assistant-gpu 1
+
+# Workspace in another folder; the default is ./workspace
+uv run monailabel --data-dir /path/to/workspace
+
+# Another port; the default is 8000
+uv run monailabel --port 8001
+```
+
+Open [localhost:8000](http://localhost:8000) and create the first administrator.
+
+1. Choose **New** to create a project, then add data: **Import files**, **Sample datasets** or **Find series** for DICOMweb.
+2. Open a sample from **Datasets**, annotate it in a viewer and submit it.
+3. In **Reviews**, record **Good** or **Needs changes**.
+4. Choose **Models → Training** to train a model on the accepted masks.
 
 | Data | Viewer | Example |
 | --- | --- | --- |
@@ -31,24 +73,7 @@ Choose a project in the sidebar. On a narrow screen, open **Menu** to switch pro
 | Microscopy | [QuPath](docs/viewers.md#qupath) | [Nuclei in a region](docs/prompts.md#pathology) |
 | Video | [CVAT](docs/video.md) | [Track a tool](docs/prompts.md#endoscopy) |
 
-The controls work without chat. To use the [assistant prompts](docs/prompts.md), wait for **Assistant ready**. New projects include VISTA3D, TotalSegmentator CT and MRI, SAM 2.1, MedSAM2 and nnInteractive. Configured accounts can also provide GPT Astra, Claude Fable and Gemini. Check [provider access and data handling](docs/providers.md#hosted-presets) before using hosted models.
-
-## System requirements
-
-- Linux x86_64 or ARM64. On Jetson Thor, complete [NVIDIA's Docker setup](https://docs.nvidia.com/jetson/agx-thor-devkit/user-guide/0.1.0/setup_docker.html) first, including its default runtime setting.
-- Follow the [ARM64 setup guide](docs/spark.md) for DGX Spark.
-- [Python 3.12 or 3.13](https://www.python.org/downloads/). Development from source also uses [uv](https://docs.astral.sh/uv/getting-started/installation/) and [Git](https://git-scm.com/downloads/).
-- NVIDIA GPU with a CUDA 13-compatible driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Default nnU-Net training targets 24 GB of available memory.
-- [Docker](https://docs.docker.com/engine/install/) for [local chat](docs/coordinator.md#setup). CVAT also uses Docker Compose and [FFmpeg](https://ffmpeg.org/).
-- Internet access and approximately **100 GB of free disk space** for installation and the default local assistant. Allow more for datasets, additional models and training checkpoints.
-- Modern browser. Slicer and QuPath run natively on localhost. Remote clients use a browser desktop hosted by the Linux server with Docker. No viewer installation is needed on remote clients.
-- [Git](https://git-scm.com/downloads/) to build OHIF on first use. The build uses an installed [Node.js 24](https://nodejs.org/en/download) or later with [Corepack](https://github.com/nodejs/corepack), and otherwise [downloads a pinned Node.js release](docs/viewers.md#provisioning-and-platforms).
-
-## Workspace
-
-The default directory is `workspace/`. To use another directory, start the server with `uv run monailabel --data-dir /path/to/workspace`. Run one server per directory. To test with a clean workspace, select a new empty directory. A separate project is enough to start a new dataset with your existing account.
-
-Read the [security guide](docs/security.md) before connecting other devices. Use [HTTPS](docs/security.md#https) for remote access.
+New projects include VISTA3D, TotalSegmentator, SAM 2.1, MedSAM2 and nnInteractive, which run on the server's GPU. [Project agents](docs/agents.md) rank cases, generate masks and take a new label to a local model. A [hosted model](docs/providers.md#hosted-presets) and the [chat assistant](docs/prompts.md) are optional.
 
 ## Documentation
 
@@ -59,6 +84,24 @@ Read the [security guide](docs/security.md) before connecting other devices. Use
 | Extend | [Model providers and training recipes](docs/providers.md) · [Training workers](docs/workflows.md#training-workers) |
 | Development | [Architecture and packages](docs/implementation.md) · [Verification](docs/testing.md) · [Release](docs/releasing.md) · [Limitations](docs/roadmap.md) |
 
-MONAI Label uses Apache-2.0. See [third-party notices](THIRD_PARTY_NOTICES.md) and [screenshot credits](docs/assets/README.md) for separate terms.
+MONAI Label uses Apache-2.0. See [third-party notices](THIRD_PARTY_NOTICES.md) and [screenshot and video credits](docs/assets/README.md) for separate terms.
 
-For research, cite [MONAI Label: A framework for AI-assisted interactive labeling of 3D medical images](https://doi.org/10.1016/j.media.2024.103207).
+## Citation
+
+If you use MONAI Label in research, cite:
+
+> Diaz-Pinto A, Alle S, Nath V, Tang Y, Ihsani A, Asad M, Pérez-García F, Mehta P, Li W, Flores M, Roth HR, Vercauteren T, Xu D, Dogra P, Ourselin S, Feng A, Cardoso MJ. MONAI Label: A framework for AI-assisted interactive labeling of 3D medical images. *Medical Image Analysis* 95, 103207 (2024). [doi:10.1016/j.media.2024.103207](https://doi.org/10.1016/j.media.2024.103207)
+
+```bibtex
+@article{DiazPinto2024monailabel,
+  title   = {{MONAI Label}: A framework for {AI}-assisted interactive labeling of {3D} medical images},
+  author  = {Diaz-Pinto, Andres and Alle, Sachidanand and Nath, Vishwesh and Tang, Yucheng and Ihsani, Alvin and Asad, Muhammad and P{\'e}rez-Garc{\'i}a, Fernando and Mehta, Pritesh and Li, Wenqi and Flores, Mona and Roth, Holger R. and Vercauteren, Tom and Xu, Daguang and Dogra, Prerna and Ourselin, Sebastien and Feng, Andrew and Cardoso, M. Jorge},
+  journal = {Medical Image Analysis},
+  volume  = {95},
+  pages   = {103207},
+  year    = {2024},
+  doi     = {10.1016/j.media.2024.103207}
+}
+```
+
+Cite also the work behind what you used: [MONAI](https://arxiv.org/abs/2211.02701), and the model, the viewer and the dataset. [Third-party notices](THIRD_PARTY_NOTICES.md#citations) lists the citation each one asks for.

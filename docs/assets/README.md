@@ -12,12 +12,12 @@ These screenshots show MONAI Label and its viewers in disposable projects with p
 
 | Files | Image source and terms |
 | --- | --- |
-| Radiology images and thumbnails, including `slicer.png` and `ohif.png` | Medical Segmentation Decathlon Task09 Spleen, Memorial Sloan Kettering Cancer Center. The viewers show `spleen_10`; the workspace also contains cases 12, 13, 14 and 16. [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); [dataset](http://medicaldecathlon.com/), [Antonelli et al.](https://doi.org/10.1038/s41467-022-30695-9). The displayed CT images and adaptations retain these terms. |
+| Radiology images and thumbnails, including `slicer.png` and `ohif.png` | Medical Segmentation Decathlon Task09 Spleen, Memorial Sloan Kettering Cancer Center. The viewers show `spleen_10`; the workspace also contains cases 12, 13, 14 and 16. [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); [dataset](http://medicaldecathlon.com/), [Antonelli et al.](https://doi.org/10.1038/s41467-022-30695-9), [Simpson et al.](https://arxiv.org/abs/1902.09063). The displayed CT images and adaptations retain these terms. |
 | `comparison.png` | Error maps of one slice of `spleen_10` from the same dataset, one for each model; the same terms apply. |
 | `qupath.png` | `CMU-1.svs`, a whole slide from [OpenSlide's Aperio test data](https://openslide.cs.cmu.edu/download/openslide-testdata/Aperio/), CC0; [Goode et al.](https://doi.org/10.4103/2153-3539.119005). |
 | `cvat.png` | HyperKvasir snare video `99b387e7-d07b-4268-9226-4df450c2a198`, Borgli et al. [Source record](https://osf.io/mh9sj/), [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/); [paper](https://doi.org/10.1038/s41597-020-00622-y). The displayed frame and adaptation retain the noncommercial terms. |
 
-Other PNGs show MONAI Label's workspace interface. Viewer names and logos identify their respective projects. These image and video terms do not change the Apache-2.0 license of MONAI Label's code.
+Other PNGs show MONAI Label's workspace interface. Viewer names and logos identify their respective projects: 3D Slicer, OHIF, QuPath and CVAT, with the citations they ask for in [third-party notices](../../THIRD_PARTY_NOTICES.md#citations). These image and video terms do not change the Apache-2.0 license of MONAI Label's code.
 
 `agents.png`, `agent-run.png`, `overview.png` and `model-window.png` show one run of [New label](../agents.md#take-a-label-from-first-annotations-to-a-local-model) for a spleen label, in a project that holds the 41 labelled volumes of the Decathlon spleen task: 9 as its evaluation set and 32 for the run. VISTA3D made the masks on the workstation, **Go on by itself** was on from the start and nothing was sent to a hosted model. No person took part: a script stood in for the annotator and the reviewer with two accounts, one sends each round's generated masks to review as they are and the other accepts them. The first three are taken in the fourth round, where five generated masks wait for a person: the Agents page, the run of the label, and Overview with the project's labels and that run under **Project agents**. `model-window.png` shows the window of the run's local model after its last round, with four versions. The held-out masks began as VISTA3D's own and were accepted unchanged, so the Dice figures say how closely each version follows VISTA3D, not how accurate it is.
 
@@ -29,7 +29,7 @@ The training view shows a VISTA3D fine-tune on reviewed spleen masks, scored on 
 
 ## Demo video
 
-[Watch the MONAI Label 1.0 demo](https://github.com/Project-MONAI/MONAILabel/releases/download/data/monailabel-1.0-demo.mp4) (10:37).
+[Watch the MONAI Label 1.0 demo](https://github.com/user-attachments/assets/4285a710-4f6d-4bfa-b296-b46babecf0e4).
 
 The video shows real application recordings and model inference on public samples, recorded on one workstation. Every model in it runs on that workstation, and no hosted model is connected or called. Narration is synthetic, using Microsoft Edge's en-US-GuyNeural voice. Loading intervals are trimmed. Segmentation overlays, windowing and navigation are adaptations.
 
@@ -37,7 +37,7 @@ The footage uses the sources credited above: spleen CT cases 10, 12, 13, 14 and 
 
 Retain these credits and the source terms when sharing. The Decathlon image adaptations retain CC BY-SA 4.0; the HyperKvasir excerpt and adaptations retain CC BY-NC 4.0. The complete video is not offered for unrestricted commercial reuse.
 
-The model runs use [nnInteractive](https://github.com/MIC-DKFZ/nnInteractive) ([paper](https://arxiv.org/abs/2503.08373)), [SAM 2.1](https://github.com/facebookresearch/sam2) ([paper](https://arxiv.org/abs/2408.00714)) and [VISTA3D](https://huggingface.co/MONAI/vista3d) ([paper](https://openaccess.thecvf.com/content/CVPR2025/html/He_VISTA3D_A_Unified_Segmentation_Foundation_Model_For_3D_Medical_Imaging_CVPR_2025_paper.html)). The assistant runs on the local Nemotron Lightning model ([pinned model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4/blob/cc84af2fe71647d87f4486c064f320e1e7535243/README.md)). The New label section also trains a small 3D U-Net. Model weights are not bundled with the video. See [third-party notices](../../THIRD_PARTY_NOTICES.md) for model and viewer licenses.
+The model runs use [nnInteractive](https://github.com/MIC-DKFZ/nnInteractive) ([paper](https://arxiv.org/abs/2503.08373)), [SAM 2.1](https://github.com/facebookresearch/sam2) ([paper](https://arxiv.org/abs/2408.00714)) and [VISTA3D](https://huggingface.co/MONAI/vista3d) ([paper](https://openaccess.thecvf.com/content/CVPR2025/html/He_VISTA3D_A_Unified_Segmentation_Foundation_Model_For_3D_Medical_Imaging_CVPR_2025_paper.html)). The assistant runs on the local Nemotron Lightning model ([pinned model card](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4/blob/cc84af2fe71647d87f4486c064f320e1e7535243/README.md)). The New label section also trains a small 3D U-Net. Model weights are not bundled with the video. See [third-party notices](../../THIRD_PARTY_NOTICES.md) for model and viewer licenses and citations.
 
 VISTA3D's training sources include Decathlon, so its scores in the video are not an independent benchmark.
 

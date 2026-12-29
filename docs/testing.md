@@ -17,6 +17,8 @@ uv audit --locked --script packages/nninteractive/src/monailabel/nninteractive/w
 
 These checks cover known advisories and adverse project statuses for the resolved Python packages. Review native viewer downloads, container images and the actual packages in each deployment separately.
 
+CI sets one advisory aside with `--ignore-until-fixed`: GHSA-rr9w-vmjp-9cg9 in Pillow, which has no fixed release. It concerns `ImageMath`, which neither MONAI Label nor a package it installs calls. The commands above report it, and CI reports it again once Pillow publishes a fix.
+
 Fixture tests verify software behavior, not model accuracy. Tests below use scripted or local models unless an endpoint is explicitly configured. The standard `pytest` run needs no GPU: `tests/conftest.py` replaces the product's device rule so that small networks train and predict on the CPU. The opt-in GPU tests and the video tests use the product's own rule.
 
 ## Try the project agents

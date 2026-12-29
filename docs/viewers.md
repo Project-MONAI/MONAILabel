@@ -11,7 +11,7 @@ Open a sample from **Datasets** to annotate or **Reviews** to inspect a submissi
 
 ## Viewer versions
 
-The managed installers pin [3D Slicer 5.12.4](https://download.slicer.org/), [OHIF 3.14.0](https://github.com/OHIF/Viewers/releases/tag/v3.14.0), [QuPath 0.7.1](https://github.com/qupath/qupath/releases/tag/v0.7.1) and [CVAT 2.86.0](https://github.com/cvat-ai/cvat/releases/tag/v2.86.0). An explicit desktop path, prepared OHIF build or external CVAT deployment can supply a different version. Use the matching MONAI Label extension when rebuilding OHIF.
+The managed installers pin [3D Slicer 5.12.4](https://download.slicer.org/), [OHIF 3.14.0](https://github.com/OHIF/Viewers/releases/tag/v3.14.0), [QuPath 0.7.1](https://github.com/qupath/qupath/releases/tag/v0.7.1) and [CVAT 2.86.0](https://github.com/cvat-ai/cvat/releases/tag/v2.86.0). An explicit desktop path, prepared OHIF build or external CVAT deployment can supply a different version. Use the matching MONAI Label extension when rebuilding OHIF. For research, [third-party notices](../THIRD_PARTY_NOTICES.md#citations) gives the citation each viewer asks for.
 
 ## Local and remote launch
 

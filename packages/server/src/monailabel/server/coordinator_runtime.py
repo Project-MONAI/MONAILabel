@@ -14,6 +14,7 @@
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import secrets
@@ -33,6 +34,21 @@ from monailabel.providers.chat.http import HttpChat
 from monailabel.providers.chat.local_models import LOCAL_MODELS
 
 log = logging.getLogger(__name__)
+
+# What the pinned engines print when they stop for lack of GPU memory.
+_NO_MEMORY = (
+    "not enough gpu memory",  # SGLang: no room for the state cache
+    "state cache is too small to serve any requests",  # SGLang
+    "leave no gpu memory for the kv cache",  # SGLang: the weights fill its share
+    "cuda out of memory",  # PyTorch, under either engine
+)
+# vLLM refuses a share of the GPU that is more than the GPU has free.
+_SHARE_NOT_FREE = "is less than desired gpu memory utilization"
+# Measured on x86-64: the GPU memory a vLLM model holds once it serves, in GB.
+_HOLDS = {"9b": 21, "4b": 11}
+# Lightning starts when its share of the GPU's free memory comes to at least this, in GB.
+_LIGHTNING_BUDGET = 21.4
+_NAMES = {"lightning": "Nemotron Lightning", "9b": "Nemotron Nano 9B", "4b": "Nemotron Nano 4B"}
 
 
 class CoordinatorRuntime:
@@ -303,6 +319,52 @@ class CoordinatorRuntime:
             return {"4b": 0.15, "9b": 0.25, "lightning": 0.30}[self.config.variant]
         return 0.8
 
+    def _memory_advice(self, since: float) -> str | None:
+        """What a start needs, when the engine's own log says it stopped for lack of GPU memory."""
+        try:
+            logs = subprocess.run(
+                ["docker", "logs", "--since", f"{since:.0f}", "--tail", "2000", self.name],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # The log is searched and never repeated: the sentences below are the product's own.
+        # They are kept short enough to show whole under the chat box of a laptop window.
+        text = ((logs.stdout or "") + (logs.stderr or "")).lower()
+        variant, gpu, share = self.config.variant, self.config.gpu, self.memory_fraction
+        model = _NAMES[variant]
+        hosted = "a hosted assistant (--assistant openai, anthropic or gemini)"
+        log_hint = f"Engine log: docker logs {self.name}"
+        if self.profile.engine == "vllm" and _SHARE_NOT_FREE in text:
+            return (
+                f"{model} did not start: GPU {gpu} has less free memory than its {share:.0%} "
+                f"share. It holds about {_HOLDS[variant]} GB at any share. Free memory on that "
+                f"GPU, or use a smaller share (--assistant-gpu-memory-utilization) or {hosted}. "
+                f"{log_hint}"
+            )
+        if not any(sign in text for sign in _NO_MEMORY):
+            return None
+        smaller = f"--assistant-variant 4b (about {_HOLDS['4b']} GB)"
+        other_gpu = "another GPU (--assistant-gpu)"
+        ways = f"Use {smaller}, {other_gpu}"
+        if variant == "lightning":
+            needs = f"It needs about {math.ceil(_LIGHTNING_BUDGET / share)} GB free"
+            if share != 0.8:
+                needs += f" at its {share:.0%} share"
+            if share < 0.8:
+                # A small share is the first thing to change.
+                ways = f"Use a larger share (--assistant-gpu-memory-utilization), {smaller}"
+        else:
+            needs = f"It holds about {_HOLDS[variant]} GB"
+            if variant == "4b":
+                ways = f"Free memory on that GPU, or use {other_gpu}"
+        return (
+            f"{model} did not start: GPU {gpu} has too little free memory. {needs}. "
+            f"{ways} or {hosted}. {log_hint}"
+        )
+
     def _download(self, hub: Path, user_args: list[str]) -> None:
         self.detail = (
             f"Preparing Nemotron {self.config.variant}. First download/startup "
@@ -435,6 +497,8 @@ class CoordinatorRuntime:
         return "vllm", args
 
     def _provision(self) -> None:
+        # The engine's log of this start only; two seconds cover the clocks' rounding.
+        since = time.time() - 2
         config_id = hashlib.sha256(
             json.dumps(
                 [
@@ -533,7 +597,9 @@ class CoordinatorRuntime:
                     "Coordinator startup stopped. The cached runtime can be reused next time."
                 )
             runtime_info = json.loads(self._run(["docker", "inspect", self.name]))
-            if not runtime_info[0]["State"]["Running"] or time.monotonic() > deadline:
+            stopped = not runtime_info[0]["State"]["Running"]
+            if stopped or time.monotonic() > deadline:
                 raise RuntimeError(
-                    f"Coordinator did not become ready. Inspect with: docker logs {self.name}"
+                    (self._memory_advice(since) if stopped else None)
+                    or f"Coordinator did not become ready. Inspect with: docker logs {self.name}"
                 )
