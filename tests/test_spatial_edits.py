@@ -47,7 +47,7 @@ def hint(identifier="b", target="Spleen", kind="box", coordinates=None, **kwargs
     ).model_dump(mode="json")
 
 
-def invoke(http, fixture, args, objects=(), **context):
+def invoke(http, fixture, args, objects=(), *, message=None, **context):
     project, asset = fixture
     args = dict(args)
     positive = args.pop("positive", None)
@@ -67,7 +67,7 @@ def invoke(http, fixture, args, objects=(), **context):
     return http.post(
         f"/api/projects/{project['id']}/assistant",
         json={
-            "message": "Edit my SAM hints " + str(args.get("coordinates", "")),
+            "message": message or "Edit my SAM hints " + str(args.get("coordinates", "")),
             "context": {
                 "asset_id": asset["id"],
                 "base_revision": asset["revision"],
@@ -78,6 +78,25 @@ def invoke(http, fixture, args, objects=(), **context):
             },
         },
     )
+
+
+def test_a_single_box_request_cannot_clear_every_box(http, spatial_project):
+    args = {"operation": "clear", "kind": "box", "target": "Spleen", "scope": "full"}
+    boxes = [hint(), hint("other", coordinates=[[2, 3, 6], [12, 13, 6]])]
+    message = "Remove the bounding box for spleen"
+    response = invoke(http, spatial_project, args, boxes, message=message)
+    assert response.status_code == 422
+    assert "Select exactly one" in response.text
+    boxes[1]["selected"] = True
+    response = invoke(http, spatial_project, args, boxes, message=message)
+    assert response.json()["data"]["remove"] == ["other"]
+    point = hint("point", kind="point", coordinates=[[3, 4, 4]])
+    response = invoke(
+        http, spatial_project, dict(args, kind="all"), [*boxes, point], message=message
+    )
+    assert response.json()["data"]["remove"] == ["other"]
+    response = invoke(http, spatial_project, args, boxes, message="Remove all spleen boxes")
+    assert response.json()["data"]["remove"] == ["b", "other"]
 
 
 def test_box_point_move_and_clear_are_local_and_preserve_other_targets(

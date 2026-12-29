@@ -14,7 +14,7 @@ limitations under the License.
 import { samples, viewerButtons } from "./workspace-lists.js";
 import { trainingSettingLabel } from "./training-settings.js";
 import { promptProtocolNote } from "./learning-controls.js";
-import { readingOf, scoreCell } from "./model-library.js";
+import { evaluationMean, readingOf, scoreCell } from "./model-library.js";
 import {
   escapeHTML as esc,
   badge,
@@ -54,10 +54,12 @@ export function resultHTML(report, state) {
   return `<h3>Mean Dice: ${Number(report.metrics.mean_dice).toFixed(3)}</h3><p class="muted">${report.validation_assets.length} validation case${report.validation_assets.length === 1 ? "" : "s"} · ${esc(reference)}</p><table><thead><tr><th>Label</th><th>Dice</th><th>IoU</th></tr></thead><tbody>${report.labels.map((l) => `<tr><td>${labelTagOf(state.project, l.id, l.name)}</td><td>${Number(report.metrics.per_class[l.id]).toFixed(3)}</td><td>${Number(report.per_class_iou[l.id]).toFixed(3)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Each label’s score combines its voxels or pixels across the evaluation cases. Mean Dice averages the labels other than the background.</p>${promptProtocolNote(report)}${loss}<button type="button" data-download-report>Download report</button>`;
 }
 
-function caseComparisons(report, state, name) {
+function caseComparisons(report, state, name, reading) {
   if (!report.cases?.length) return "";
   const byId = new Map(samples(state).map((a) => [a.id, a]));
   const score = (value) => (value == null ? "—" : value.toFixed(3));
+  const candidateExcluded = new Set(reading?.candidate_excluded);
+  const baselineExcluded = new Set(reading?.baseline_excluded);
   const cases = report.cases.map((row, index) => {
     const sample = byId.get(row.asset_id);
     const location =
@@ -75,8 +77,16 @@ function caseComparisons(report, state, name) {
       sample && canReview && !row.region && sample.kind !== "video"
         ? `<div data-work-mode="review"><small>Inspect current revision ${sample.revision}</small>${viewerButtons(state, sample)}</div>`
         : "";
+    const ours = candidateExcluded.has(index);
+    const theirs = baselineExcluded.has(index);
+    const reason = ours
+      ? "This reference began as a mask of the candidate. The case score is excluded for both models."
+      : theirs
+        ? "This reference began as a mask of the baseline. Its case score is excluded."
+        : "";
     return `<details class="case-comparison" ${index === 0 ? "open" : ""}>
-      <summary>${esc(sample?.name || row.asset_id)} · ${score(row.candidate_dice)} vs ${score(row.baseline_dice)}</summary>
+      <summary>${esc(sample?.name || row.asset_id)} · ${ours ? "Not scored" : score(row.candidate_dice)} vs ${theirs ? "Not scored" : score(row.baseline_dice)}</summary>
+      ${reason ? `<p>${reason}</p>` : ""}
       <p class="muted">Reference revision ${row.revision}${location}</p>
       <div class="comparison-pair"><strong>${esc(name(report.candidate_id))}</strong><strong>${esc(name(report.baseline_id))}</strong></div>
       <img loading="lazy" alt="Candidate errors on the left and baseline errors on the right for the same reference" src="/api/evaluations/${encodeURIComponent(report.id)}/cases/${index}/preview.png">
@@ -95,13 +105,8 @@ export function comparisonHTML(report, state) {
   // A model's Dice on a mask that began as its own is agreement with itself. The table
   // gives each side's Dice where it counts, as the Models page does.
   const reading = readingOf(state, report);
-  const mean = (side) =>
-    !reading
-      ? Number(report[side].mean_dice).toFixed(3)
-      : reading[`${side}_mean`] == null
-        ? "Not scored"
-        : Number(reading[`${side}_mean`]).toFixed(3);
-  return `<h3>Model comparison</h3><p class="muted">${count} held-out evaluation ${count === 1 ? "case" : "cases"} · Dice scores</p><table><thead><tr><th>Label</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${mean("candidate")}</td><td>${mean("baseline")}</td></tr>${structures.map((id) => `<tr><td>${labelTagOf(state.project, id)}</td><td>${scoreCell(report.candidate.per_class[id], reading?.candidate[id], reading?.cases)}</td><td>${scoreCell(report.baseline.per_class[id], reading?.baseline[id], reading?.cases)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p>${promptProtocolNote(report)}${caseComparisons(report, state, name)}<button type="button" data-download-report>Download report</button>`;
+  const mean = (side) => evaluationMean(report, reading, side);
+  return `<h3>Model comparison</h3><p class="muted">${count} held-out evaluation ${count === 1 ? "case" : "cases"} · Dice scores</p><table><thead><tr><th>Label</th><th>${esc(name(report.candidate_id))}</th><th>${esc(name(report.baseline_id))}</th></tr></thead><tbody><tr><th>Mean Dice</th><td>${mean("candidate")}</td><td>${mean("baseline")}</td></tr>${structures.map((id) => `<tr><td>${labelTagOf(state.project, id)}</td><td>${scoreCell(report.candidate.per_class[id], reading?.candidate[id], reading?.cases)}</td><td>${scoreCell(report.baseline.per_class[id], reading?.baseline[id], reading?.cases)}</td></tr>`).join("")}</tbody></table><p class="muted">Scores range from 0 to 1; higher is better. Both models use the same fixed evaluation references.</p>${promptProtocolNote(report)}${caseComparisons(report, state, name, reading)}<button type="button" data-download-report>Download report</button>`;
 }
 
 export function trainingResults(initial, { state, api, modal, canManage }) {
@@ -220,10 +225,22 @@ export function trainingResults(initial, { state, api, modal, canManage }) {
           `<p>${batchSegmented(result).line}</p>`;
       }
       if (report && report.id !== reportId) {
+        // A comparison can finish before the next workspace refresh. Read its
+        // exclusions before showing the first result, even in the live log.
+        let current = state;
+        if (comparing && !readingOf(state, report)) {
+          const evaluationReadings = await api(
+            `/projects/${report.project_id}/evaluation-readings`,
+          );
+          if (!alive()) return;
+          current = { ...state, evaluationReadings };
+          if (!readingOf(current, report))
+            throw new Error("Comparison scores are unavailable. Reopen Results to try again.");
+        }
         reportId = report.id;
         host.querySelector("[data-report]").innerHTML = (
           comparing ? comparisonHTML : resultHTML
-        )(report, state);
+        )(report, current);
         const button = host.querySelector("[data-download-report]");
         if (button)
           button.onclick = () =>

@@ -270,6 +270,9 @@ def browser_session(video_stack, request):
     # Imported only for explicit E2E runs; ordinary pytest needs neither Playwright nor Docker.
     from playwright.sync_api import Error, sync_playwright
 
+    # A shared video server survives individual browser failures. An unused
+    # scripted reply belongs to that test, never to the next session.
+    video_stack.app.state.services.assistants.provider.queue.clear()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
             args=["--host-resolver-rules=MAP cvat.test 127.0.0.1", "--no-proxy-server"]

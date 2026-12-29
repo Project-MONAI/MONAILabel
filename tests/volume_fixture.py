@@ -111,9 +111,9 @@ def accept_reference(client: Client, asset: dict[str, Any], proposal_id: str | N
 def learning_cycle(client: Client) -> dict[str, Any]:
     """Take a new project through one learning cycle and the start of a second.
 
-    A model trained on one accepted case annotates the other training and validation
-    cases. A model trained on all of them is compared with it on the validation cases,
-    promoted, used for a pool case and trained again with that case.
+    A model trained on one accepted case annotates the other training cases.
+    A second model trains on all the training cases. It is compared with the first
+    on independent validation masks, promoted, used for a pool case and trained again.
     """
     setup = small_project(client)
     project_id = setup["project_id"]
@@ -135,6 +135,9 @@ def learning_cycle(client: Client) -> dict[str, Any]:
     )
     for asset in assets:
         if asset["split"] == "pool" or asset["id"] == first["id"]:
+            continue
+        if asset["split"] == "validation":
+            accept_reference(client, asset)
             continue
         job = client.post(f"/api/assets/{asset['id']}/annotate", {"model_id": baseline})
         accept_reference(client, asset, client.wait(job["id"])["proposal_id"])

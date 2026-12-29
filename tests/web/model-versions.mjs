@@ -973,3 +973,22 @@ test("a comparison that New label made is listed with its version", () => {
   assert.doesNotMatch(card(render(none), "v3"), /Dice/);
   assert.equal(cards(render({ ...none, modelsTab: "evaluation" })).length, 0);
 });
+
+test("catalog filters keep families intact and mark services without an endpoint as remote", () => {
+  const state = workspace("annotation", { searches: { models: "sPlEen" } });
+  state.models[0].supported_targets = ["kidney_left", "spleen"];
+  state.models.push(model("remote", "Hosted", { provider: "http-mask", config: {} }));
+  state.modelLocation = "local";
+  assert.equal(cards(render(state)).length, 2);
+  assert.match(card(render(state), "v3"), /3 versions/);
+  state.searches.models = "left kidney";
+  assert.equal(cards(render(state)).length, 1);
+  assert.match(card(render(state), "vista"), /VISTA3D/);
+  state.modelLocation = "remote";
+  assert.match(render(state), /Reset filters/);
+  state.searches.models = "";
+  const hosted = card(render(state), "remote");
+  assert.match(hosted, /Remote inference/);
+  assert.doesNotMatch(hosted, /Provider: Local/);
+  assert.equal(cards(render(state)).length, 1);
+});

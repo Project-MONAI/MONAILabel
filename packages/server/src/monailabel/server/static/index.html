@@ -126,8 +126,19 @@ limitations under the License.
         </div>
         <div id="sidebar-content">
           <div class="project-switch">
-            <label for="project-select">PROJECT</label
-            ><select id="project-select">
+            <div class="project-heading">
+              <label for="project-select">PROJECT</label>
+              <button
+                id="find-project"
+                type="button"
+                aria-label="Find a project"
+                aria-haspopup="dialog"
+                hidden
+              >
+                Find
+              </button>
+            </div>
+            <select id="project-select">
               <option value="">Select a project</option>
             </select>
             <div

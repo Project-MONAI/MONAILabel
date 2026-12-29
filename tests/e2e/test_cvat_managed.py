@@ -282,6 +282,9 @@ def test_annotator_adds_video_labels_without_losing_drafts(
     expect(native.locator("#cvat_canvas_background")).to_be_visible(timeout=30000)
     expect(native.locator(".cvat-spinner")).to_have_count(0)
     assert page.frames[1].evaluate("async () => (await window.monaiVideo.context()).labels") == []
+    # Only the person in the viewer can select this remote detector. A tool
+    # argument by itself never grants permission to send a frame.
+    page.locator("#detection-model").select_option(model.json()["id"])
 
     def annotate(label, box, count):
         detection_endpoint.box = box
@@ -490,7 +493,7 @@ def test_managed_real_tool_tracking_sample(
     expect(page.locator("#detection-model")).to_have_value(other_model["id"])
     native.locator(".cvat-annotation-header-undo-button").click()
     expect(native.locator(".cvat-objects-sidebar-state-item")).to_have_count(0)
-    page.locator("#detection-model").select_option("")
+    page.locator("#detection-model").select_option(model["id"])
     located = annotate(
         "Locate the snare and track for 16 frames",
         {
@@ -1072,10 +1075,25 @@ def test_polygon_annotation_and_whole_video_tracking(
         return proposal
 
     detection_endpoint.polygon = [(x + 1, y) for x, y in polygon]
+    # With no model selected, the hosted preset needs an explicit choice.
+    arguments = {"output": "polygon", "frame_count": 16, "label_name": "Grasper"}
+    tool = "find_and_track_video_tool"
+    stack.app.state.services.assistants.provider.queue.append(
+        ChatMessage(
+            role="assistant",
+            tool_calls=[ToolCall(id="no-choice", name=tool, arguments=arguments)],
+        )
+    )
+    page.locator("#prompt").fill("Segment tool and track for 16 frames")
+    with page.expect_response(lambda r: r.url.endswith("/assistant")) as refused:
+        page.locator("#prompt").press("Control+Enter")
+    assert refused.value.status == 422
+    assert refused.value.json()["code"] == "model_choice_required"
+    assert not detection_endpoint.calls
     automatic = ask(
-        "Segment tool and track for 16 frames",
-        "find_and_track_video_tool",
-        {"output": "polygon", "frame_count": 16, "label_name": "Grasper"},
+        "Segment tool using GPT-6 Astra and track for 16 frames",
+        tool,
+        {**arguments, "model_name": "GPT-6 Astra"},
     )
     assert automatic["provider"] == "sam2"
     assert automatic["detection"]["model_id"] == model["id"]
@@ -1090,6 +1108,7 @@ def test_polygon_annotation_and_whole_video_tracking(
     frame(cvat_frame, 0)
     draw_rectangle(cvat_frame, "Scissors", [180, 50, 250, 130])
     frame(cvat_frame, 3)
+    page.locator("#detection-model").select_option(model["id"])
     detection_endpoint.box = [41, 70, 121, 160]
     single_box = ask(
         "Put a bounding box around the grasper on this frame",
@@ -1115,6 +1134,7 @@ def test_polygon_annotation_and_whole_video_tracking(
     draw_rectangle(cvat_frame, "Scissors", [180, 50, 250, 130])
     frame(cvat_frame, 3)
     expect(page.locator("#detection-model")).to_have_value("")
+    page.locator("#detection-model").select_option(model["id"])
     detection_endpoint.polygon = [(x + 1, y) for x, y in polygon]
     single = ask(
         "Segment the grasper on this frame",

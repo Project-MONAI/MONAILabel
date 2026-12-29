@@ -17,12 +17,96 @@ read on the other cases. This is the reading that New label makes of its own com
 with the same account of where a mask began, and the evaluation stays as it was stored.
 """
 
+from collections.abc import Iterable
+
 from monailabel.core.evaluation import EvaluationReading, ScoreReading
-from monailabel.core.models import Evaluation, ModelRecord, Proposal
-from monailabel.server.label_agent import began_as
+from monailabel.core.inspection import Correction
+from monailabel.core.label_agent import LabelWork
+from monailabel.core.models import Annotation, Evaluation, ModelRecord, Proposal
 from monailabel.server.storage import Session
 
 Origins = dict[int, dict[tuple[str, int], frozenset[str]]]
+
+
+def began_as(
+    session: Session,
+    project_id: str,
+    label_id: int,
+    wanted: Iterable[tuple[str, int]],
+    known: Iterable[Annotation],
+    proposals: dict[str, Proposal],
+) -> dict[tuple[str, int], frozenset[str]]:
+    """The models whose generated mask of a label each revision of a case began as.
+
+    A revision began as a generated mask when that mask was submitted, as it was or after
+    a person changed it, and so did every later revision that a person made from it in a
+    viewer or by restoring it. However much was changed, the revision stays closer to the
+    model that drew first than to any other, so that model's Dice on it is agreement
+    with itself. A revision that came in another way, such as an imported mask, begins
+    anew. A mask that a local model drew again after a check began as the one it was
+    drawn from as well.
+    """
+    revisions = {(a.asset_id, a.revision): a for a in known}
+    every: dict[str, Annotation] = {}
+    changed: set[str] = set()
+    listed = False
+
+    def stored() -> dict[str, Annotation]:
+        # Earlier revisions are read only when a case was changed after its mask was sent.
+        if not every:
+            every.update({a.id: a for a in session.list(Annotation, project_id)})
+            revisions.update({(a.asset_id, a.revision): a for a in every.values()})
+        return every
+
+    def by_a_person(annotation: Annotation) -> bool:
+        """Whether a person made this revision from the one before: such a revision has
+        its time and edits kept, or is a reviewer's correction."""
+        nonlocal listed
+        if not listed:
+            listed = True
+            changed.update(c.annotation_id for c in session.list(Correction, project_id))
+        return annotation.id in changed
+
+    def makers(proposal: Proposal) -> frozenset[str]:
+        found, seen = set(proposal.model_ids), {proposal.id}
+        while proposal.corrected_from in proposals and proposal.corrected_from not in seen:
+            proposal = proposals[proposal.corrected_from]
+            seen.add(proposal.id)
+            found.update(proposal.model_ids)
+        return frozenset(found)
+
+    def origin(annotation: Annotation | None) -> frozenset[str]:
+        seen: set[str] = set()
+        while annotation is not None and annotation.id not in seen:
+            seen.add(annotation.id)
+            proposal = proposals.get(annotation.proposal_id or "")
+            if (
+                proposal is not None
+                and label_id in proposal.label_ids
+                and proposal.slice is None
+                and proposal.image_region is None
+            ):
+                return makers(proposal)
+            if annotation.restored_from:
+                annotation = stored().get(annotation.restored_from)
+            elif annotation.revision <= 1:
+                break
+            elif proposal is not None or by_a_person(annotation):
+                # A generated mask of other labels or of one slice, and a person's
+                # changes, leave the rest of the label as the revision before had it.
+                stored()
+                annotation = revisions.get((annotation.asset_id, annotation.revision - 1))
+            else:
+                break
+        return frozenset()
+
+    result: dict[tuple[str, int], frozenset[str]] = {}
+    for key in wanted:
+        if key not in result:
+            if key not in revisions:
+                stored()
+            result[key] = origin(revisions.get(key))
+    return result
 
 
 def _mean(values: list[float]) -> float | None:
@@ -58,6 +142,7 @@ def read(
     ours: dict[int, ScoreReading] = {}
     theirs: dict[int, ScoreReading] = {}
     left_out: set[int] = set()
+    baseline_own: set[int] = set()
     for label in labels:
         began = origins.get(label, {})
         skip = _own(evaluation, began, candidate)
@@ -73,6 +158,7 @@ def read(
         if label not in evaluation.baseline.per_class:
             continue
         begun = _own(evaluation, began, baseline) - skip
+        baseline_own |= begun
         if begun or skip:
             others = [
                 c.baseline_dice
@@ -108,12 +194,17 @@ def read(
         candidate_mean=mean(ours, evaluation.candidate.mean_dice),
         baseline_mean=mean(theirs, evaluation.baseline.mean_dice),
         candidate_lowest=min(each, default=None),
+        candidate_excluded=sorted(left_out),
+        baseline_excluded=sorted(left_out | baseline_own),
     )
 
 
-def readings(session: Session, project_id: str) -> list[EvaluationReading]:
+def readings(
+    session: Session, project_id: str, evaluations: list[Evaluation] | None = None
+) -> list[EvaluationReading]:
     """Every evaluation of a project as it is read, in the order they are listed."""
-    evaluations = session.list(Evaluation, project_id)
+    if evaluations is None:
+        evaluations = session.list(Evaluation, project_id)
     if not evaluations:
         return []
     models = {m.id: m for m in session.list(ModelRecord, project_id)}
@@ -142,4 +233,38 @@ def readings(session: Session, project_id: str) -> list[EvaluationReading]:
             [],
             proposals,
         )
-    return [read(e, origins, family(e.candidate_id), family(e.baseline_id)) for e in evaluations]
+    floors = {
+        (work.learner_id, work.label_id): work.case_floor
+        for work in session.list(LabelWork, project_id)
+        if work.learner_id and work.case_floor
+    }
+    result = []
+    for e in evaluations:
+        reading = read(e, origins, family(e.candidate_id), family(e.baseline_id))
+        candidate = models.get(e.candidate_id)
+        for label in e.eligible_labels:
+            # The stored pass used every reference. A partial reading is useful
+            # for inspection but does not establish a win on independent masks.
+            if reading.candidate[label].own or reading.baseline[label].own:
+                reading.promotion_blockers[label] = (
+                    "A reference began as a mask of one of the compared models. "
+                    "Compare on independent references before promoting."
+                )
+                continue
+            if not candidate or not candidate.learner_id:
+                continue
+            floor = floors.get((candidate.learner_id, label))
+            if not floor:
+                continue
+            # A case score combines all labels and cannot prove one label passed.
+            if len(e.candidate.per_class) != 1 or not e.cases:
+                reading.promotion_blockers[label] = (
+                    "New label requires per-case scores. Compare this label on its own."
+                )
+            elif reading.candidate_lowest is not None and reading.candidate_lowest < floor:
+                reading.promotion_blockers[label] = (
+                    f"The lowest held-out Dice ({reading.candidate_lowest:.3f}) is below "
+                    f"the New label requirement ({floor:.3f})."
+                )
+        result.append(reading)
+    return result

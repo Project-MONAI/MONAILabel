@@ -403,6 +403,7 @@ def main() -> None:
         native_command = direct_command(
             case["prompt"], context, project=case["context"] != "workspace", first=True
         )
+        opening = native_command or skill_session.initial_skill(case["prompt"])
         try:
             messages = [
                 ChatMessage(role="system", content=prompt),
@@ -418,8 +419,8 @@ def main() -> None:
             complete = False
             for _attempt in range(8):
                 response = (
-                    ChatMessage(role="assistant", tool_calls=[native_command])
-                    if _attempt == 0 and native_command
+                    ChatMessage(role="assistant", tool_calls=[opening])
+                    if _attempt == 0 and opening
                     else provider.complete(
                         messages,
                         skill_session.definitions(),

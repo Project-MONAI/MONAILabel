@@ -2,6 +2,8 @@
 
 [Reviews](assets/reviews.png)
 
+If you have several projects, choose **Find** above the project menu. Search by project name, label, or both. Press Enter to open a single match, or use the down arrow and Tab to reach a result. Switching projects clears selections and opens the new project's own lists.
+
 Choose a sample in **Datasets** or use **My Work → Open next**. Open volumes in **3D Slicer** or **OHIF**, images in **QuPath** and video in **CVAT**. The [viewer guide](viewers.md) covers manual tools, model assistance, draft recovery and launch requirements.
 
 1. Check the sample and the labels to annotate in the viewer. Inspect model suggestions and correct the mask with the viewer’s tools.
@@ -85,6 +87,8 @@ Inspect and correct annotations in the viewer, then submit. In **Reviews**, sele
 When you ask the assistant to change saved reviews, **Reviews** shows a preview. Check the decision, samples, revisions and current statuses. Edit the optional comment and confirm, or close to leave the reviews unchanged. If someone changed a decision or submitted a new revision, request a fresh preview.
 
 A reviewer can accept a partial checklist of labels from the [coverage form](#inspect-one-label-at-a-time) for a whole source. Check the requested labels in training readiness.
+
+A decision applies to every selected revision, including rows outside the current page. Choose **Show selected** to inspect the selection across filters, or **Clear selection** to start over. **Reset filters** shows all review states.
 
 ### Review regions and frame ranges
 

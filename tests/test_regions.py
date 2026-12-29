@@ -14,6 +14,7 @@ import gzip
 import nibabel as nib
 import numpy as np
 import pytest
+from chat_fixture import call
 from volume_fixture import small_project
 
 from monailabel.core.models import RegionProposal
@@ -128,6 +129,21 @@ def test_remove_box_prompt_returns_local_action_without_inference(
         else None,
     }
     assert client.get(f"/api/projects/{pid}/jobs") == before
+
+
+def test_removing_one_localization_box_does_not_authorize_all_matches(client, http, seeded):
+    setup, assets = seeded
+    http.app.state.services.assistants.provider.queue = [
+        call("remove_regions", target="liver", all_matches=True)
+    ]
+    reply = client.post(
+        f"/api/projects/{setup['project_id']}/assistant",
+        {
+            "message": "Please remove the liver box",
+            "context": {"asset_id": assets[0]["id"], "viewer_actions": ["remove_regions"]},
+        },
+    )
+    assert reply["data"]["all_matches"] is False
 
 
 def test_removal_requires_viewer_capability_and_checks_project_and_roles(client, http, seeded):

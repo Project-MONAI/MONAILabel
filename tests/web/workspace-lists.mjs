@@ -527,3 +527,45 @@ test("Activity names the job that annotates an area of a slide", () => {
   // A kind without a name of its own is shown as its words.
   assert.equal(jobName("some_new_kind"), "some new kind");
 });
+
+test("dataset selections stay inspectable across pages, searches and splits", () => {
+  const state = mixedState();
+  state.assets[10].split = "validation";
+  state.selectedFiles.add("image-10");
+  const render = () => datasets(state, true, () => "pending");
+  assert.match(render(), /2 selected.*1 outside this page/);
+  state.searches.datasets = "patient-5";
+  assert.match(render(), /2 outside this page.*Show selected/);
+  state.searches.datasets = "";
+  state.datasetFilter = "selected";
+  const selected = render();
+  assert.deepEqual(
+    visibleAssets(state, () => "pending").map((a) => a.id),
+    ["clip", "image-10"],
+  );
+  assert.doesNotMatch(selected, /outside this page|Show selected/);
+  state.selectedFiles.clear();
+  state.datasetFilter = "shared";
+  assert.match(render(), /11 of 12 samples/);
+});
+
+test("selected reviews match saved revisions, including filtered-out decisions", () => {
+  const state = mixedState();
+  state.assets[0].annotation_id = "one";
+  state.assets[1].annotation_id = "two";
+  state.selectedReviews = new Set(["two"]);
+  const render = () =>
+    reviewQueue(
+      state,
+      (a) => (a.annotation_id === "one" ? "pending" : "accepted"),
+      () => null,
+    );
+  assert.match(render(), /1 selected.*1 outside this page.*Show selected/);
+  state.reviewFilter = "selected";
+  const selected = render();
+  assert.match(selected, /data-review-selection="two"/);
+  assert.doesNotMatch(
+    selected,
+    /data-review-selection="one"|outside this page/,
+  );
+});

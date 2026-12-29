@@ -236,7 +236,12 @@ def test_stale_clear_and_unknown_labels_do_not_return_an_edit(http, client, seed
         ("Clear all annotations on this slice", {"all_targets": True}),
     ],
 )
-def test_misrouted_clear_cannot_return_a_viewer_edit(http, image_project, message, arguments):
+def test_misrouted_clear_cannot_return_a_viewer_edit(
+    http, image_project, message, arguments, monkeypatch
+):
+    # Exercise the clear tool's independent guard even for requests like "Fill holes"
+    # that the server normally answers before the coordinator can choose a tool.
+    monkeypatch.setattr("monailabel.server.assistants.direct_command", lambda *args, **kwargs: None)
     project, asset = image_project
     queue_clear(http, **arguments)
     response = http.post(
@@ -248,6 +253,23 @@ def test_misrouted_clear_cannot_return_a_viewer_edit(http, image_project, messag
     )
     assert response.status_code == 422
     assert "To clear annotations" in response.json()["detail"]
+
+
+def test_fill_holes_is_answered_without_offering_a_clear_action(http, image_project):
+    project, asset = image_project
+    queue_clear(http, targets=["Nuclei"])
+    response = http.post(
+        f"/api/projects/{project['id']}/assistant",
+        json={
+            "message": "Fill holes in this mask",
+            "context": {"asset_id": asset["id"], "viewer_actions": ["clear_segments"]},
+        },
+    )
+    assert response.status_code == 200
+    reply = response.json()
+    assert reply["tools"] == ["explain_unavailable"]
+    assert not reply["data"] and not reply["job_id"]
+    assert not http.app.state.services.assistants.provider.calls
 
 
 def test_pending_case_cannot_be_submitted_by_mistake(http, image_project):

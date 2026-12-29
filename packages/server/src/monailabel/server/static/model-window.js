@@ -31,6 +31,7 @@ import {
   modelScope,
   modelSymbol,
   providerName,
+  remoteModel,
   scoreRows,
   trained,
   versionOrigin,
@@ -100,7 +101,7 @@ function about(state, m, narrow) {
     "Connection",
     m.connection_mode === "manual" ? "Selected for this project" : "Automatic",
   ];
-  const weights = !url && [
+  const weights = !url && !remoteModel(m) && [
     "Weights",
     m.read_only
       ? "Pinned shared weights · reused locally"
@@ -129,6 +130,7 @@ function about(state, m, narrow) {
   return group(
     "About",
     lists +
+      (remoteModel(m) ? '<p class="remote-notice">Remote inference sends image data to the configured endpoint. Check the provider and URL before use.</p>' : "") +
       (m.preset === "gemini-flash" && m.connection_mode === "automatic"
         ? '<p class="muted small">For Gemini 4, automatic selection prefers Carbon when a connected provider offers it with image support. Otherwise it uses the next compatible model.</p>'
         : ""),

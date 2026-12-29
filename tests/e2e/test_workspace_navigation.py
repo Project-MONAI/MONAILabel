@@ -322,6 +322,13 @@ def test_export_selected_samples(tmp_path):
                 page.goto(f"{stack.url}/datasets?project={project['id']}")
                 expect(page.locator("#dataset-filter")).to_have_value("shared")
                 page.locator(f'[data-file-selection="{asset["id"]}"]').check()
+                page.locator('[data-search="datasets"]').fill("another sample")
+                expect(page.locator(".selection-bar")).to_contain_text("1 outside this page")
+                page.get_by_role("button", name="Show selected", exact=True).click()
+                expect(page.locator("#dataset-filter")).to_have_value("selected")
+                expect(page.locator("#dataset-filter")).to_be_focused()
+                expect(page.locator('[data-search="datasets"]')).to_have_value("")
+                expect(page.locator("[data-file-selection]")).to_be_checked()
                 page.get_by_role("button", name="Export selected", exact=True).click()
                 form = page.locator("#action-form")
                 form.get_by_label("Annotation versions").select_option("all")
@@ -428,6 +435,55 @@ def test_deleting_all_samples_clears_unused_structures_before_next_import(tmp_pa
                 ]
                 assert not errors
                 page.screenshot(path=str(tmp_path / "replaced-dataset.png"))
+            finally:
+                browser.close()
+    finally:
+        stack.stop_workspace()
+
+
+def test_find_project_by_label_and_reset_project_filters(tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            try:
+                page = browser.new_page(viewport={"width": 390, "height": 844})
+                api = page.request
+                api.post(
+                    stack.url + "/api/auth/setup",
+                    data={"username": stack.username, "password": stack.password},
+                )
+                url = stack.url + "/api/projects"
+                first = api.post(url, data={"name": "Control"}).json()
+                second = api.post(
+                    url,
+                    data={
+                        "name": "Study <b>two</b>",
+                        "labels": [{"id": 0, "name": "Background"}, {"id": 1, "name": "Liver"}],
+                    },
+                ).json()
+                page.goto(f"{stack.url}/reviews?project={first['id']}")
+                page.locator("#review-filter").select_option("accepted")
+                page.locator("#mobile-nav").click()
+                page.get_by_role("button", name="Find a project").click()
+                field = page.get_by_role("searchbox", name="Search projects")
+                expect(field).to_be_focused()
+                expect(page.locator(".project-results [aria-current]")).to_contain_text("Control")
+                field.fill("missing")
+                expect(page.locator("#dialog")).to_contain_text("No matches")
+                field.fill("LIVER study")
+                result = page.locator(".project-results button")
+                expect(result).to_have_count(1)
+                expect(result).to_contain_text(second["name"])
+                expect(result.locator("b")).to_have_count(0)
+                field.press("Enter")
+                expect(page.locator("#project-select")).to_have_value(second["id"])
+                expect(page.locator("#review-filter")).to_have_value("pending")
+                expect(page.locator("#mobile-nav")).to_have_attribute("aria-expanded", "false")
+                expect(page).to_have_url(f"{stack.url}/reviews?project={second['id']}")
             finally:
                 browser.close()
     finally:

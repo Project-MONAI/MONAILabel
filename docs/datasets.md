@@ -4,6 +4,8 @@
 
 A project takes uploaded files, series from a DICOM server, downloadable sample datasets and [video](video.md). Each sample is used for annotation and training or for evaluation only.
 
+The list opens on **Annotation & training**. The count shows how many samples match out of the whole project. Choose **All samples** to include evaluation data. Selections persist across pages and searches. When some selected samples are outside the current page, choose **Show selected** to check the full selection before assigning, exporting or deleting files. **Clear selection** unchecks every page.
+
 ## Import files
 
 In **Datasets → Import files**, choose **Annotation & training** or **Evaluation only**. Evaluation-only groups stay out of every model's training.

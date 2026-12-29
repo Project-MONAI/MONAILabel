@@ -42,7 +42,7 @@ from .base import (
     mentions_model,
     require_clear,
 )
-from .spatial import prompt_for
+from .spatial import asks_one_box, prompt_for
 from .workspace import generate_masks
 
 # The words with which a person asks for more than the slice in view.
@@ -552,7 +552,7 @@ def remove(ctx: ToolContext, args: RemoveRegionArgs) -> AssistantReply:
             "project_id": ctx.project_id,
             "asset_id": asset.id,
             "target": args.target,
-            "all_matches": args.all_matches,
+            "all_matches": args.all_matches and not asks_one_box(ctx.message),
             "slice": ctx.context.slice.model_dump(mode="json")
             if args.current_slice and ctx.context.slice
             else None,

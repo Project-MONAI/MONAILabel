@@ -215,6 +215,20 @@ def test_a_models_window_opens_from_its_card_and_follows_the_project(tmp_path, m
                 page = opened(credentials)
                 window = page.locator("#dialog.model-window")
                 spleen = card(page, "Spleen local model")
+                location = page.get_by_label("Inference location", exact=True)
+                location.select_option("remote")
+                expect(spleen).to_have_count(0)
+                expect(card(page, "GPT-6.2 Astra")).to_contain_text("Remote inference")
+                search = page.get_by_role(
+                    "searchbox", name="Search models in this project", exact=True
+                )
+                search.fill("astra")
+                expect(page.locator("#content article.card")).to_have_count(1)
+                location.select_option("local")
+                expect(page.locator("#content article.card")).to_have_count(0)
+                page.get_by_role("button", name="Reset filters").click()
+                expect(location).to_have_value("all")
+                expect(search).to_have_value("")
                 # One card for the model: its versions in one line, nothing to unfold.
                 expect(spleen).to_have_count(1)
                 expect(spleen.locator("[data-model-versions]")).to_have_text(
@@ -386,6 +400,7 @@ def test_a_models_window_opens_from_its_card_and_follows_the_project(tmp_path, m
                 # A hosted model: where it runs, and that its prompt names the labels. A
                 # click beside the window closes it.
                 details(page, "GPT-6.2 Astra").click()
+                expect(window.locator(".remote-notice")).to_contain_text("sends image data")
                 expect(window.locator("#dialog-kind")).to_have_text(
                     "Vision-language model · 2D / selected slice"
                 )

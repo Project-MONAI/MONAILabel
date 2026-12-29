@@ -72,6 +72,7 @@ import {
   begin,
   button,
   checkNotice,
+  counted,
   datasetImported,
   deletedProject,
   detailsState,
@@ -202,7 +203,8 @@ const state = {
   members: [],
   accounts: [],
   pages: { datasets: 1, review: 1, activity: 1 },
-  searches: { datasets: "", review: "", activity: "" },
+  searches: { datasets: "", review: "", activity: "", models: "" },
+  modelLocation: "all",
   datasetFilter: "shared",
   activityFilter: "all",
   modelsTab: "annotation",
@@ -473,6 +475,7 @@ if (viewerReturns)
   };
 async function loadProjects(id) {
   state.projects = await api("/projects");
+  $("#find-project").hidden = state.projects.length < 2;
   $("#project-select").innerHTML =
     '<option value="">Select a project</option>' +
     state.projects
@@ -492,13 +495,17 @@ async function selectProject(id) {
   state.selectedFiles.clear();
   state.selectedMasks.clear();
   state.pages = { datasets: 1, review: 1, activity: 1 };
-  state.searches = { datasets: "", review: "", activity: "" };
+  state.searches = { datasets: "", review: "", activity: "", models: "" };
+  state.modelLocation = "all";
   state.evaluations = [];
+  state.missingReadings = false;
   state.evaluationReadings = [];
   state.evaluationSets = [];
   state.modelSplits = [];
   state.evaluationVersions = [];
   state.selectedReviews.clear();
+  state.reviewFilter = "pending";
+  state.activityFilter = "all";
   state.datasetFilter = "shared";
   state.members = [];
   state.assets = [];
@@ -654,7 +661,7 @@ async function refresh({ automatic = false } = {}) {
       // list of labels its counts.
       api(`${prefix}/label-use`).catch(() => []),
       // Each evaluation's Dice as it counts: a model is not scored on a case whose
-      // scored mask began as its own. A failed read leaves the stored figures.
+      // scored mask began as its own. Never substitute unadjusted scores.
       api(`${prefix}/evaluation-readings`).catch(() => []),
     ]);
     const [credentials, members, agents] = permissions.roles.includes("manager")
@@ -699,6 +706,8 @@ async function refresh({ automatic = false } = {}) {
       (item) => item.value === project.id,
     );
     if (option) option.textContent = project.name;
+    const read = new Set(evaluationReadings.map((r) => r.evaluation_id));
+    const assessed = evaluations.filter((e) => read.has(e.id));
     Object.assign(state, {
       project,
       assets,
@@ -712,7 +721,8 @@ async function refresh({ automatic = false } = {}) {
       cancellableAnnotationJobs: permissions.cancellable_annotation_jobs,
       ownSubmissions: new Set(permissions.own_submissions || []),
       changeVersion: change.version,
-      evaluations,
+      evaluations: assessed,
+      missingReadings: assessed.length < evaluations.length,
       evaluationReadings,
       evaluationSets,
       modelSplits,
@@ -825,6 +835,10 @@ function render() {
     for (const id of state.selectedReviews)
       if (!submitted.has(id)) state.selectedReviews.delete(id);
   }
+  if (!state.selectedFiles.size && state.datasetFilter === "selected")
+    state.datasetFilter = "all";
+  if (!state.selectedReviews.size && state.reviewFilter === "selected")
+    state.reviewFilter = "all";
   for (const id of ["edit-project", "delete-project"])
     $(`#${id}`).classList.toggle("hidden", !state.project || !canManage());
   // A run or an agent that the Agents page shows is the page's title, under the way
@@ -2159,12 +2173,23 @@ async function action(name, id, mode, preparedMask) {
     state.selectedFiles.clear();
     return render();
   }
+  if (name === "show-selected") {
+    const files = state.page === "datasets";
+    if (files) state.datasetFilter = "selected";
+    else state.reviewFilter = "selected";
+    state.searches[state.page] = "";
+    state.pages[state.page] = 1;
+    render();
+    $(files ? "#dataset-filter" : "#review-filter").focus();
+    return;
+  }
   if (name === "reset-filters") {
     state.searches[state.page] = "";
-    if (state.page === "datasets") state.datasetFilter = "shared";
+    if (state.page === "datasets") state.datasetFilter = "all";
     if (state.page === "activity") state.activityFilter = "all";
-    if (state.page === "review") state.reviewFilter = "pending";
-    state.pages[state.page] = 1;
+    if (state.page === "models") state.modelLocation = "all";
+    if (state.page === "review") state.reviewFilter = "all";
+    if (state.page in state.pages) state.pages[state.page] = 1;
     return render();
   }
   if (name === "cancel") {
@@ -2287,15 +2312,78 @@ $("#chat-input").addEventListener("keydown", (event) => {
     $("#chat-form").requestSubmit();
   }
 });
+// A run, its selected tab and its case filters belong to the previous project.
+// Explicit URLs (including browser history) still open the run they name.
+async function switchProject(id) {
+  if (id !== state.project?.id) {
+    state.agent = state.agentTab = null;
+    state.agentCaseFilter = "all";
+    await selectProject(id);
+  }
+  if ($("#sidebar-content").classList.contains("mobile-open")) {
+    closeNavigation();
+    $("#page-title").focus();
+  }
+}
 $("#project-select").addEventListener("change", (event) =>
-  safely(async () => {
-    await selectProject(event.target.value);
-    if ($("#sidebar-content").classList.contains("mobile-open")) {
-      closeNavigation();
-      $("#page-title").focus();
-    }
-  }),
+  safely(() => switchProject(event.target.value)),
 );
+$("#find-project").addEventListener("click", () => {
+  plainDialog();
+  $("#dialog-title").textContent = "Find a project";
+  const form = $("#action-form");
+  form.onsubmit = (event) => event.preventDefault();
+  form.innerHTML = `<label class="search-field project-search">${icon("search")}<input type="search" autofocus aria-label="Search projects" placeholder="Search by project or label"></label>
+    <p class="muted" role="status"></p><div class="project-results"></div>`;
+  const input = form.querySelector("input");
+  const results = form.querySelector(".project-results");
+  const entries = state.projects.map((project) => {
+    const names = project.labels
+      .filter((label) => label.id)
+      .map((label) => label.name);
+    const text = [project.name, ...names].join(" ").toLocaleLowerCase();
+    return { project, names, text };
+  });
+  function filter() {
+    const terms = input.value.trim().toLocaleLowerCase().split(/\s+/);
+    const matches = entries.filter(({ text }) =>
+      terms.every((term) => text.includes(term)),
+    );
+    form.querySelector('[role="status"]').textContent = matches.length
+      ? counted(matches.length, "project")
+      : "No matches. Try another name or label.";
+    results.innerHTML = matches
+      .map(({ project, names }) => {
+        const current = project.id === state.project?.id;
+        return `<button type="button" data-project="${escapeHTML(project.id)}"${current ? ' aria-current="true"' : ""}>
+        <strong>${escapeHTML(project.name)}</strong>
+        <small>${escapeHTML(names.join(", ") || "No labels yet")}</small>
+        ${current ? "<span>Current</span>" : ""}
+      </button>`;
+      })
+      .join("");
+    results.scrollTop = 0;
+  }
+  results.onclick = (event) => {
+    const row = event.target.closest("[data-project]");
+    if (!row) return;
+    $("#dialog").close();
+    safely(() => switchProject(row.dataset.project));
+  };
+  input.oninput = filter;
+  input.onkeydown = (event) => {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      results.querySelector("button")?.focus();
+    }
+    if (event.key === "Enter" && results.childElementCount === 1)
+      results.firstElementChild.click();
+  };
+  filter();
+  $("#dialog").showModal();
+  input.focus();
+});
 $("#refresh").addEventListener("click", () => {
   notice("");
   safely(refresh);
@@ -2466,10 +2554,11 @@ document.addEventListener("change", (event) => {
     "review-filter": "reviewFilter",
     "dataset-filter": "datasetFilter",
     "activity-filter": "activityFilter",
+    "model-location": "modelLocation",
   };
   if (filters[event.target.id]) {
     state[filters[event.target.id]] = event.target.value;
-    state.pages[state.page] = 1;
+    if (state.page in state.pages) state.pages[state.page] = 1;
     render();
   }
 });
@@ -2504,7 +2593,7 @@ document.addEventListener("input", (event) => {
   const input = event.target;
   const position = input.selectionStart;
   state.searches[input.dataset.search] = input.value;
-  state.pages[input.dataset.search] = 1;
+  if (input.dataset.search in state.pages) state.pages[input.dataset.search] = 1;
   render();
   const replacement = document.querySelector(
     `[data-search="${input.dataset.search}"]`,

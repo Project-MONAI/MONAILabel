@@ -47,6 +47,10 @@ DIRECT = {
     "undo-nothing": "explain_unavailable",
     "undo-viewer": "viewer_edit",
     "annotator-accept": "review_annotation",
+    "annotator-train": "start_training",
+    "missing-learner": "start_training",
+    "command-train": "start_training",
+    "command-form": "open_form",
     "fix-it": "clarify_request",
     "fix-it-viewer": "clarify_request",
     "do-it": "clarify_request",
@@ -236,6 +240,99 @@ def test_an_opening_request_that_names_nothing_is_asked_about(http, client, seed
 )
 def test_a_request_that_names_its_work_is_not_treated_as_vague(message):
     assert direct_command(message, AssistantContext(), project=True, first=True) is None
+
+
+def test_start_training_resolves_an_existing_name_without_creating_one(http, client):
+    pid = project(client)
+    service = http.app.state.services
+    response = ask(
+        http,
+        pid,
+        "Could you start training the Kidney U-Net?",
+        call("create_learner", recipe="monai-unet", name="Kidney U-Net", targets=["Kidney"]),
+    )
+    assert response.status_code == 200
+    assert response.json()["tools"] == ["start_training"]
+    assert 'No training setup named "Kidney U-Net"' in response.json()["message"]
+    assert not service.assistants.provider.calls
+    assert service.store.list(Learner, pid) == []
+    assert not client.get(f"/api/projects/{pid}/jobs")
+    annotator(client, pid)
+    assert ask(http, pid, "Start training the Kidney U-Net").status_code == 403
+
+
+def test_only_unqualified_named_setup_requests_are_direct():
+    context = AssistantContext()
+    for prompt in (
+        "Start training the selected model",
+        "Start training it",
+        "Start training Lung U-Net for 20 epochs",
+        "Start training Lung U-Net with a fixed evaluation set",
+        "Should I start training Kidney U-Net?",
+        "Do not start training the Kidney U-Net",
+    ):
+        assert direct_command(prompt, context, project=True) is None
+    command = direct_command('Start training "My selected model"', context, project=True)
+    assert command.arguments == {"learner_name": "My selected model"}
+
+
+@pytest.mark.parametrize(
+    "source,prompt,workflow",
+    [
+        ("image2d", "Segment nuclei in this region using my model", "pathology"),
+        ("image2d", "Clear all input points and boxes", "pathology"),
+        ("volume3d", "Start nnInteractive for spleen", "radiology"),
+        ("video", "Segment the tool in this frame using SAM", "video"),
+        (None, "Rename evaluation set Holdout", "model-evaluation"),
+    ],
+)
+def test_opening_workflow_offers_instructions_only(source, prompt, workflow):
+    from monailabel.server.instructions import SkillSession
+
+    session = SkillSession(
+        [], viewer=bool(source), project=True, in_workspace=not source, source_kind=source
+    )
+    route = session.initial_skill(prompt)
+    assert route.name == "load_skill"
+    assert route.arguments == {"name": "monailabel-" + workflow, "purpose": "action"}
+    assert session.initial_skill("How do I " + prompt + "?") is None
+    assert not session.active
+
+
+@pytest.mark.parametrize(
+    "prompt", ["What happens if I accept this?", "Should I submit this for review?"]
+)
+def test_hypothetical_review_question_can_only_get_an_answer(http, client, prompt):
+    pid = project(client)
+    reply = ask(
+        http,
+        pid,
+        prompt,
+        call("review_annotation", verdict="accepted"),
+        ChatMessage(role="assistant", content="A reviewer records the decision."),
+    )
+    assert reply.json()["message"] == "A reviewer records the decision."
+    assert reply.json()["tools"] == []
+    assert not client.get(f"/api/projects/{pid}/decisions")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["Fill holes in this mask", "Copy this contour to the next slice", "Fill all holes"],
+)
+def test_an_unsupported_contour_edit_never_resegments_the_image(http, client, seeded, prompt):
+    setup, assets = seeded
+    pid = setup["project_id"]
+    response = ask(
+        http,
+        pid,
+        prompt,
+        call("annotate", model_id=setup["baseline_id"]),
+        context={"asset_id": assets[0]["id"], "viewer_actions": ["undo", "submit"]},
+    )
+    assert response.json()["message"] == UNAVAILABLE["mask_edit"]
+    assert not http.app.state.services.assistants.provider.calls
+    assert not client.get(f"/api/projects/{pid}/jobs")
 
 
 def test_a_review_asked_for_in_annotation_mode_says_where_it_is_given(http, client):

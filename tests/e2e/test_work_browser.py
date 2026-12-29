@@ -341,6 +341,27 @@ def test_comparison_from_dashboard_shows_matching_error_maps(tmp_path):
                     f"{report['cases'][0]['candidate_dice']:.3f}"
                 )
                 page.screenshot(path=tmp_path / "results.png")
+                page.keyboard.press("Escape")
+                page.locator('nav [data-page="models"]').click()
+                page.locator('[data-action="model-tab"][data-id="evaluation"]').click()
+                summary = page.locator(".evaluation-summary")
+                expect(summary).to_contain_text(f"{report['cases'][0]['candidate_dice']:.4f}")
+                summary.get_by_role("button", name="Inspect cases").click()
+                expect(comparisons).to_have_count(len(report["cases"]))
+                expect(comparisons.first).to_be_visible()
+
+                # If the exclusion information is unavailable, never silently switch
+                # back to the raw scores. A refresh restores the original results.
+                page.keyboard.press("Escape")
+                readings = "**/evaluation-readings"
+                page.route(readings, lambda route: route.fulfill(json=[]))
+                page.reload()
+                page.locator('[data-action="model-tab"][data-id="evaluation"]').click()
+                expect(page.locator("#content")).to_contain_text("Some scores are hidden")
+                expect(summary).to_have_count(0)
+                page.unroute(readings)
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                expect(summary).to_be_visible()
             finally:
                 browser.close()
     finally:

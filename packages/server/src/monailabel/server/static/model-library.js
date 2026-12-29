@@ -32,6 +32,7 @@ import {
   shortDay,
   versionName,
 } from "./ui.js";
+import { availableTargets } from "./model-targets.js";
 import { reviewItems } from "./review-items.js";
 import {
   evaluationSelection,
@@ -71,6 +72,17 @@ export const readingOf = (state, evaluation) =>
   (state.evaluationReadings || []).find(
     (reading) => reading.evaluation_id === evaluation?.id,
   );
+// A null reading is deliberately unscored. Use stored means only for old responses.
+export function evaluationMean(result, reading, side, digits = 3) {
+  const mean = reading ? reading[`${side}_mean`] : result[side].mean_dice;
+  return mean == null ? "Not scored" : mean.toFixed(digits);
+}
+
+export const evaluationJob = (state, result) =>
+  state.jobs?.find(
+    (job) => job.kind === "evaluate" && job.result?.evaluation_id === result.id,
+  );
+
 // What is known of a version on held-out cases: the mean Dice of its latest evaluation as
 // it is read, or what New label's latest comparison of it found, whichever is newer, and
 // the lowest Dice that one case has on its own. `evaluation` is set where the figures
@@ -155,6 +167,9 @@ const VISION = [
   "openai-chat-polygons",
   "anthropic-polygons",
 ];
+// A remote adapter is still remote when its endpoint needs configuration.
+const REMOTE = new Set([...VISION, "huggingface", "http-mask"]);
+export const remoteModel = (model) => REMOTE.has(model.provider);
 const TOTAL = ["totalsegmentator-ct", "totalsegmentator-mr"];
 export const trained = (model) =>
   Boolean(model.snapshot_id || model.learner_id || model.mode);
@@ -364,6 +379,31 @@ export function modelLibrary(state, canManage, latestDecision) {
         `<button data-action="model-tab" data-id="${id}" aria-pressed="${tab === id}" class="${tab === id ? "active" : ""}">${label}</button>`,
     )
     .join("")}</div>`;
+  const location = state.modelLocation || "all";
+  const query = state.searches?.models || "";
+  const terms = query
+    .trim()
+    .toLocaleLowerCase()
+    .replaceAll("_", " ")
+    .split(/\s+/);
+  function matches(family) {
+    const m = family.versions.at(-1);
+    if (location !== "all" && remoteModel(m) !== (location === "remote"))
+      return false;
+    if (!query.trim()) return true;
+    const names = m.supported_targets || availableTargets(state, m) || [];
+    const text = [
+      familyName(state.models, family),
+      m.provider,
+      providerName(m),
+      modelScope(m),
+      ...names,
+    ]
+      .join(" ")
+      .toLocaleLowerCase()
+      .replaceAll("_", " ");
+    return terms.every((term) => text.includes(term));
+  }
   const predefined = state.models.filter((m) => m.preset && !trained(m));
   // One card for a model: what it is and what it covers. Its window has the rest, and
   // opens from the card wherever it is clicked outside a control.
@@ -384,7 +424,7 @@ export function modelLibrary(state, canManage, latestDecision) {
     return `<article class="card" data-model-id="${escapeHTML(m.id)}"${several ? ` data-model-family="${escapeHTML(family.key)}"` : ""}>
       <div class="model-top"><span class="model-symbol${symbol.image ? " model-symbol-image" : ""}" aria-hidden="true">${symbol.html}</span><h3>${escapeHTML(name)}</h3></div>
       <p class="model-provenance">${escapeHTML(modelKind(m))} · Provider: ${escapeHTML(providerName(m))}${m.connection_mode ? ` · ${m.connection_mode === "manual" ? "Selected for this project" : "Automatic"}` : ""}</p>
-      <div class="model-meta">${modelCovers(state, m)}${badge(modelScope(m))}${m.unreviewed_training ? badge("Trained on unreviewed predictions") : ""}</div>
+      <div class="model-meta">${remoteModel(m) ? '<span class="badge remote-model">Remote inference</span>' : ""}${modelCovers(state, m)}${badge(modelScope(m))}${m.unreviewed_training ? badge("Trained on unreviewed predictions") : ""}</div>
       ${trained(m) ? versionsLine(state, family) : ""}
       <div class="model-card-footer">
         <button type="button" class="model-text-action model-open" data-action="model-window" data-id="${escapeHTML(m.id)}" aria-label="Details of ${escapeHTML(name)}">Details</button>
@@ -392,7 +432,8 @@ export function modelLibrary(state, canManage, latestDecision) {
       </div>
     </article>`;
   }
-  function group(id, title, description, list) {
+  function group(id, title, description, families) {
+    const list = families.filter(matches);
     return list.length
       ? `<section class="model-group" aria-labelledby="model-group-${id}"><header class="model-group-header"><h2 id="model-group-${id}">${title}<span class="model-group-count" aria-label="${counted(list.length, "model")}">${list.length}</span></h2><p>${description}</p></header><div class="model-grid">${list.map(card).join("")}</div></section>`
       : "";
@@ -410,6 +451,51 @@ export function modelLibrary(state, canManage, latestDecision) {
   const scored = (m) =>
     state.evaluations.some((e) => e.candidate_id === m.id) ||
     labelComparisons(state, m).length > 0;
+  const groups =
+    tab === "annotation"
+      ? [
+          group(
+            "project",
+            "Project models",
+            "Trained or fine-tuned in this project.",
+            modelFamilies(state.models.filter(trained), state.models),
+          ),
+          group(
+            "added",
+            "Added models",
+            "Models and services connected to this project.",
+            modelFamilies(state.models.filter((m) => !trained(m) && !m.preset)),
+          ),
+          group(
+            "radiology",
+            "Radiology segmentation",
+            "Predefined models for CT and MRI anatomy.",
+            modelFamilies(
+              predefined.filter((m) => category(m) === "radiology"),
+            ),
+          ),
+          group(
+            "interactive",
+            "Interactive segmentation",
+            "Guide segmentation with boxes or points.",
+            modelFamilies(
+              predefined.filter((m) => category(m) === "interactive"),
+            ),
+          ),
+          group(
+            "vision",
+            "Vision-language models",
+            "Use text prompts to annotate images, slices and video frames.",
+            modelFamilies(predefined.filter((m) => category(m) === "vision")),
+          ),
+          group(
+            "other",
+            "Other predefined models",
+            "Additional annotation models.",
+            modelFamilies(predefined.filter((m) => category(m) === "other")),
+          ),
+        ].join("")
+      : "";
   const subtitle = {
     annotation: "Choose a model in your viewer or ask the assistant.",
     training: "Train a new version from accepted annotations.",
@@ -418,56 +504,22 @@ export function modelLibrary(state, canManage, latestDecision) {
   }[tab];
   return `<div class="section-heading"><p class="muted">${subtitle}</p><div class="toolbar">${canManage() && tab !== "evaluation" ? button("API keys", "credential") + button("Add model", "model", "", "primary") : ""}</div></div>
     ${tabs}
+    ${tab === "evaluation" && state.missingReadings ? '<p role="status">Some scores are hidden while their references are unavailable. Refresh to try again.</p>' : ""}
     ${
-      tab === "annotation"
-        ? [
-            group(
-              "project",
-              "Project models",
-              "Trained or fine-tuned in this project.",
-              modelFamilies(state.models.filter(trained), state.models),
-            ),
-            group(
-              "added",
-              "Added models",
-              "Models and services connected to this project.",
-              modelFamilies(
-                state.models.filter((m) => !trained(m) && !m.preset),
-              ),
-            ),
-            group(
-              "radiology",
-              "Radiology segmentation",
-              "Predefined models for CT and MRI anatomy.",
-              modelFamilies(
-                predefined.filter((m) => category(m) === "radiology"),
-              ),
-            ),
-            group(
-              "interactive",
-              "Interactive segmentation",
-              "Guide segmentation with boxes or points.",
-              modelFamilies(
-                predefined.filter((m) => category(m) === "interactive"),
-              ),
-            ),
-            group(
-              "vision",
-              "Vision-language models",
-              "Use text prompts to annotate images, slices and video frames.",
-              modelFamilies(
-                predefined.filter((m) => category(m) === "vision"),
-              ),
-            ),
-            group(
-              "other",
-              "Other predefined models",
-              "Additional annotation models.",
-              modelFamilies(
-                predefined.filter((m) => category(m) === "other"),
-              ),
-            ),
-          ].join("")
+      tab === "annotation" && state.models.length
+        ? `<div class="list-filters model-filters">
+      <label class="search-field">${icon("search")}<input type="search" aria-label="Search models in this project" data-search="models" placeholder="Search models, providers or labels" value="${escapeHTML(query)}"></label>
+      <label><span class="sr-only">Inference location</span><select id="model-location" aria-label="Inference location">${[
+        ["all", "All locations"],
+        ["local", "Local only"],
+        ["remote", "Remote only"],
+      ]
+        .map(
+          ([key, text]) =>
+            `<option value="${key}"${location === key ? " selected" : ""}>${text}</option>`,
+        )
+        .join("")}</select></label>
+    </div>${groups || `<div class="empty"><p>No models match these filters.</p>${button("Reset filters", "reset-filters")}</div>`}`
         : ""
     }
     ${tab === "annotation" && !state.models.length ? '<div class="empty"><h3>No annotation models yet</h3><p>Connect a hosted model or an existing segmentation service.</p></div>' : ""}
@@ -533,7 +585,7 @@ export function modelLibrary(state, canManage, latestDecision) {
     `;
 }
 export function providerName(model) {
-  if (!model.config.url) return "Local";
+  if (!model.config.url) return remoteModel(model) ? "Remote service" : "Local";
   try {
     const host = new URL(model.config.url).hostname;
     if (host === "inference-api.nvidia.com") {
@@ -638,7 +690,32 @@ function evaluationDetails(state, model) {
   const compared = comparisonDetails(state, model);
   if (!result)
     return compared || '<p class="muted">No held-out evaluation yet.</p>';
-  return `<p><strong>Held-out Dice</strong> · 0–1, higher is better</p>
+  const reading = readingOf(state, result);
+  const job = evaluationJob(state, result);
+  const lowest = reading?.candidate_lowest;
+  const metric = (label, value) =>
+    `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+  // Subtract only comparable means. Removing a case can change both the
+  // population and the way individual case scores are combined.
+  const paired =
+    reading?.candidate_mean != null &&
+    reading.baseline_mean != null &&
+    !reading.candidate_excluded?.length &&
+    !reading.baseline_excluded?.length &&
+    Object.values(reading.baseline).every((side) => side.cases === reading.cases);
+  const delta = paired ? reading.candidate_mean - reading.baseline_mean : 0;
+  const difference = Math.abs(delta) < 0.00005
+    ? "0.0000"
+    : `${delta > 0 ? "+" : ""}${delta.toFixed(4)}`;
+  const summary = reading || result.candidate.mean_dice != null
+    ? `<div class="evaluation-summary"><dl>
+        ${metric("Mean Dice", evaluationMean(result, reading, "candidate", 4))}
+        ${metric("Baseline", evaluationMean(result, reading, "baseline", 4))}
+        ${paired ? metric("Difference", difference) : ""}
+        ${lowest == null ? "" : metric("Lowest case", lowest.toFixed(4))}
+      </dl>${job ? button("Inspect cases", "job-details", job.id) : ""}</div>`
+    : "";
+  return `${summary}<p><strong>Held-out Dice</strong> · 0–1, higher is better</p>
     <table class="score-table"><thead><tr><th>Label</th><th>This model</th><th>Baseline</th></tr></thead><tbody>${scoreRows(state, result)}</tbody></table>
     <p class="muted">${heldOutCases(state, result)} · Baseline: ${escapeHTML(modelTitle(state.models, result.baseline_id))}</p>${promptProtocolNote(result)}${compared}`;
 }

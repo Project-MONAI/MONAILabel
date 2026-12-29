@@ -132,3 +132,8 @@ class EvaluationReading(Contract):
     # The lowest Dice that the candidate has on one case of its own, among the cases on
     # which it counts for every label. None where no such case has a Dice.
     candidate_lowest: float | None = None
+    # Indexes in the immutable comparison. Each case score combines all labels.
+    candidate_excluded: list[int] = Field(default_factory=list)
+    baseline_excluded: list[int] = Field(default_factory=list)
+    # Reasons a label that met the stored thresholds cannot be promoted now.
+    promotion_blockers: dict[int, str] = Field(default_factory=dict)

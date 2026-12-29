@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
 from typing import Literal
+from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import yaml
@@ -42,7 +43,8 @@ WORKFLOW_TOOL_REMINDER = (
 # “How do I…” asks for an explanation and “List…” for the lookup itself, whichever
 # purpose a small model passes.
 EXPLANATION = re.compile(
-    r"\W*(?:how (?:do|can|should|would|could) (?:i|we|you)|how (?:to|does)|why|explain)\b",
+    r"\W*(?:how (?:do|can|should|would|could) (?:i|we|you)|how (?:to|does)|why|explain"
+    r"|what (?:happens|would happen) if|should (?:i|we))\b",
     re.IGNORECASE,
 )
 LISTING = re.compile(r"\W*(?:list|show|display)\b(?!.*\bhow\b)", re.IGNORECASE)
@@ -192,6 +194,7 @@ class SkillSession:
                 viewer=viewer, project=project, in_workspace=in_workspace, source_kind=source_kind
             )
         }
+        self.viewer_source = None if in_workspace else source_kind
         self.all_tools = definitions
         # Server policy can keep an account from creating projects. Its tool is then not
         # offered, and neither the skill list nor a loaded skill presents it.
@@ -201,6 +204,39 @@ class SkillSession:
         self.explanation = explanation
         self.inspect = inspect
         self.attached: set[str] = set()
+
+    def initial_skill(self, message: str) -> ToolCall | None:
+        """Offer the relevant tools first where the request identifies its workflow.
+
+        This loads instructions only. The coordinator must still choose an action
+        with its arguments, or ask for clarification.
+        """
+        command = " ".join(message.casefold().split()).rstrip(".!?").removeprefix("please ")
+        name = None
+        if self.explanation:
+            if command.startswith(("what happens if ", "what would happen if ")) and re.search(
+                r"\b(?:accept|reject|review|submit)\b", command
+            ):
+                name = "monailabel-review"
+        elif re.match(r"(?:delete|remove|archive|rename) (?:the )?evaluation set\b", command):
+            name = "monailabel-model-evaluation"
+        elif self.viewer_source and re.match(
+            r"(?:(?:segment|annotate) .+ (?:using|with) |"
+            r"start (?:sam|medsam|nninteractive)(?:\d|\b)|clear (?:all )?input )",
+            command,
+        ):
+            name = {
+                "image2d": "monailabel-pathology",
+                "volume3d": "monailabel-radiology",
+                "video": "monailabel-video",
+            }.get(self.viewer_source)
+        if not name or name not in self.catalog:
+            return None
+        return ToolCall(
+            id=uuid4().hex,
+            name="load_skill",
+            arguments={"name": name, "purpose": "answer" if self.explanation else "action"},
+        )
 
     def definitions(self) -> list[ToolDefinition]:
         exposed = (

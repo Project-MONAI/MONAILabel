@@ -21,7 +21,12 @@ from pydantic import ConfigDict, Field, JsonValue
 from monailabel.core.chat import ToolCall
 from monailabel.core.colors import normalize
 from monailabel.core.errors import DomainError
-from monailabel.core.evaluation import EvaluationSet, EvaluationSetVersion, ModelSplit
+from monailabel.core.evaluation import (
+    EvaluationReading,
+    EvaluationSet,
+    EvaluationSetVersion,
+    ModelSplit,
+)
 from monailabel.core.models import (
     Asset,
     AssistantContext,
@@ -40,7 +45,9 @@ from monailabel.core.review_units import ReviewUnit
 from monailabel.core.text import counted
 from monailabel.core.video import VideoAsset
 from monailabel.providers.spatial import capabilities
+from monailabel.server.evaluation_reading import readings
 from monailabel.server.labels import label_names
+from monailabel.server.models.anatomy import inherited, supports
 from monailabel.server.selection import remote_model
 from monailabel.server.training_samples import training_sources
 
@@ -303,13 +310,19 @@ class ClarifyArgs(Contract):
 # What chat cannot do for an account that server policy does not let create projects.
 class MemberUnavailableArgs(Contract):
     action: Literal[
-        "create_project", "delete_project", "delete_files", "delete_model", "undo", "other"
+        "create_project",
+        "delete_project",
+        "delete_files",
+        "delete_model",
+        "undo",
+        "mask_edit",
+        "other",
     ]
 
 
 # For every other account, creating a project is something chat does.
 class UnavailableArgs(MemberUnavailableArgs):
-    action: Literal["delete_project", "delete_files", "delete_model", "undo", "other"]
+    action: Literal["delete_project", "delete_files", "delete_model", "undo", "mask_edit", "other"]
 
 
 # Where the workspace keeps what chat has no tool for. Destructive actions stay in forms.
@@ -324,6 +337,8 @@ UNAVAILABLE = {
     "undo": "Chat cannot undo a workspace change. **Undo** reverses edits in an open viewer. "
     "A running job can be cancelled in **Activity**, and a saved review decision can be "
     "changed in **Reviews**.",
+    "mask_edit": "Chat cannot apply that contour edit. Use the viewer’s editing controls "
+    "and inspect the result before submitting. No new segmentation was started.",
     "other": "Chat has no action for that. It can set up projects, import data, annotate, "
     "review, train and compare models. Other changes are made on the workspace pages.",
 }
@@ -399,6 +414,15 @@ class InspectArgs(Contract):
         "progress",
     ]
     offset: int = Field(default=0, ge=0)
+    model_location: Literal["local", "remote"] | None = Field(
+        default=None, description="For models, restrict to local processing or remote endpoints."
+    )
+    model_target: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=80,
+        description="For models, one segmentation target.",
+    )
     template_id: str | None = Field(
         default=None,
         description="For dataset_templates, inspect one template and all its labels.",
@@ -475,6 +499,7 @@ def model_summary(model: ModelRecord) -> dict[str, JsonValue]:
         "id": model.id,
         "name": model.name,
         "provider": model.provider,
+        "execution": "remote" if remote_model(model) else "local",
         "label_ids": list[JsonValue](model.label_ids),
         "read_only": model.read_only,
         "spatial_prompts_required": interaction is not None,
@@ -718,9 +743,59 @@ def create_project(ctx: ToolContext, args: ProjectArgs) -> AssistantReply:
     )
 
 
+def evaluation_summary(
+    evaluation: Evaluation, reading: EvaluationReading, models: dict[str, str]
+) -> dict[str, JsonValue]:
+    """Use the same independent figures as the workspace, without case-level data."""
+
+    def score(value: float | None) -> str:
+        return "not scored" if value is None else f"{value:.3f}"
+
+    e = evaluation
+    return {
+        "id": e.id,
+        "name": f"{models.get(e.candidate_id, 'Candidate')} "
+        f"{score(reading.candidate_mean)} vs {models.get(e.baseline_id, 'baseline')} "
+        f"{score(reading.baseline_mean)} mean Dice"
+        + (f" under {e.prompt_protocol} prompts" if e.prompt_protocol else ""),
+        "prompt_protocol": e.prompt_protocol,
+        "candidate_id": e.candidate_id,
+        "baseline_id": e.baseline_id,
+        "candidate": {
+            "mean_dice": reading.candidate_mean,
+            "per_class": {str(k): v.dice for k, v in reading.candidate.items()},
+        },
+        "baseline": {
+            "mean_dice": reading.baseline_mean,
+            "per_class": {str(k): v.dice for k, v in reading.baseline.items()},
+        },
+        "eligible_labels": [k for k in e.eligible_labels if k not in reading.promotion_blockers],
+        "evaluation_version_id": e.evaluation_version_id,
+        "snapshot_id": e.snapshot_id,
+        "cases": reading.cases,
+        "created_at": e.created_at.isoformat(),
+    }
+
+
+def matches_model(model: ModelRecord, args: InspectArgs) -> bool:
+    if args.model_location and remote_model(model) != (args.model_location == "remote"):
+        return False
+    if not args.model_target:
+        return True
+    if inherited(model):
+        return supports(model.provider, args.model_target)
+    # available() gives fixed-label models their named targets. Promptable
+    # models without a fixed vocabulary can take a new label.
+    return model.supported_targets is None or args.model_target.casefold() in {
+        name.casefold() for name in model.supported_targets
+    }
+
+
 def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
     store = ctx.service.store
     items: list[JsonValue]
+    if (args.model_location or args.model_target) and args.collection != "models":
+        raise DomainError("Model filters apply only to models.")
     if args.collection == "training_recipes":
         recipes = [
             recipe
@@ -790,6 +865,7 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
             items = [
                 model_summary(m)
                 for m in ctx.service.models.available(project_id, ctx.context.asset_id)
+                if matches_model(m, args)
             ]
         elif args.collection == "assets":
             items = [
@@ -884,27 +960,13 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
                 for v in store.list(EvaluationSetVersion, project_id)
             ]
         elif args.collection == "evaluations":
-            models = {m.id: m.name for m in store.list(ModelRecord, project_id)}
+            with store.transaction() as session:
+                models = {m.id: m.name for m in session.list(ModelRecord, project_id)}
+                evaluations = session.list(Evaluation, project_id)
+                scores = readings(session, project_id, evaluations)
             items = [
-                {
-                    "id": e.id,
-                    "name": f"{models.get(e.candidate_id, 'Candidate')} "
-                    f"{e.candidate.mean_dice:.3f} vs {models.get(e.baseline_id, 'baseline')} "
-                    f"{e.baseline.mean_dice:.3f} mean Dice"
-                    # A prompted score means something only next to its protocol.
-                    + (f" under {e.prompt_protocol} prompts" if e.prompt_protocol else ""),
-                    "prompt_protocol": e.prompt_protocol,
-                    "candidate_id": e.candidate_id,
-                    "baseline_id": e.baseline_id,
-                    "candidate": e.candidate.model_dump(mode="json"),
-                    "baseline": e.baseline.model_dump(mode="json"),
-                    "eligible_labels": list[JsonValue](e.eligible_labels),
-                    "evaluation_version_id": e.evaluation_version_id,
-                    "snapshot_id": e.snapshot_id,
-                    "cases": len(e.cases),
-                    "created_at": e.created_at.isoformat(),
-                }
-                for e in store.list(Evaluation, project_id)
+                evaluation_summary(e, score, models)
+                for e, score in zip(evaluations, scores, strict=True)
             ]
         elif args.collection == "progress":
             return progress(ctx)
@@ -945,8 +1007,20 @@ def inspect(ctx: ToolContext, args: InspectArgs) -> AssistantReply:
         )
     # A collection is named in the plural; "review queue" has one form.
     kind = args.collection.replace("_", " ")
+    if args.model_location:
+        kind = f"{args.model_location} models"
     found = counted(len(items), kind.removesuffix("s"), kind)
-    listed = [str(i["name"]) for i in shown[:LISTED] if isinstance(i, dict) and i.get("name")]
+    listed = []
+    for item in shown[:LISTED]:
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        name = str(item["name"])
+        if args.collection == "models":
+            if item["execution"] == "remote":
+                name += " (sends images to a remote endpoint)"
+            elif item["spatial_prompts_required"]:
+                name += " (requires a spatial prompt)"
+        listed.append(name)
     more = len(items) - args.offset - len(listed)
     return AssistantReply(
         assistant="coordinator",
@@ -1096,6 +1170,17 @@ UNAVAILABLE_COMMANDS = (
         True,
     ),
     ("undo", rf"(?:undo|revert|roll ?back){_LAST}", True),
+    # A request to adjust an existing contour must not trigger fresh inference.
+    (
+        "mask_edit",
+        rf"fill (?:all )?(?:the )?holes?(?: in {_WHICH}(?:mask|contour|segmentation))?",
+        False,
+    ),
+    (
+        "mask_edit",
+        rf"copy {_WHICH}(?:mask|contour|segmentation) (?:to|onto) (?:the )?(?:next|previous) slice",
+        False,
+    ),
 )
 
 
@@ -1174,10 +1259,54 @@ def direct_command(
         return ToolCall(
             id=uuid4().hex, name="clarify_request", arguments={"question": VAGUE_QUESTION}
         )
+    # Execution location determines whether an image leaves the server. A
+    # direct inventory question gets the same classification as a job preview.
+    if project and (
+        match := re.fullmatch(
+            r"(?:list|show(?: me)?|which|what) (?:the |all )?(local|hosted|remote) "
+            r"(?:annotation |segmentation )?models(?: can i use| are available| do i have)?"
+            r"(?: for ([\w -]{1,80}?) segmentation)?(?: in this project)?",
+            command.rstrip("?").strip(),
+        )
+    ):
+        return ToolCall(
+            id=uuid4().hex,
+            name="inspect_workspace",
+            arguments={
+                "collection": "models",
+                "model_location": "local" if match[1] == "local" else "remote",
+                "model_target": match[2],
+            },
+        )
     if not viewer:
         if topic := GUIDE_COMMANDS.get(command.rstrip("?").strip()):
             return ToolCall(id=uuid4().hex, name="show_guide", arguments={"topic": topic})
-        form_name = FORM_COMMANDS.get(command)
+        # Preserve the setup name, including its case. "Start training the …"
+        # requests an existing learner, never creation of a different setup.
+        request = re.sub(
+            r"^(?:(?:can|could|would|will) you )?(?:please )?",
+            "",
+            " ".join(message.split()).rstrip(".!?"),
+            flags=re.IGNORECASE,
+        )
+        training = re.fullmatch(
+            r'start training (?:the )?(?:"([^"]{1,120})"|([\w][\w .-]{0,119}))',
+            request,
+            re.IGNORECASE,
+        )
+        if project and training:
+            name = training[1] or training[2]
+            # Leave pronouns, compound instructions and overrides to the coordinator.
+            if training[1] or not re.search(
+                r"\b(?:the|it|this|that|selected|current|new|a|an|model|learner|setup|"
+                r"with|without|and|or|for|using|on|from|in|epochs?|steps?|now)\b",
+                name,
+                re.IGNORECASE,
+            ):
+                return ToolCall(
+                    id=uuid4().hex, name="start_training", arguments={"learner_name": name}
+                )
+        form_name = FORM_COMMANDS.get(request.casefold().removesuffix(" for me"))
         if form_name and (project or form_name == "project"):
             return ToolCall(id=uuid4().hex, name="open_form", arguments={"form": form_name})
         return None

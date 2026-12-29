@@ -86,6 +86,12 @@ def on_slice(item: SpatialObject, scope: SliceScope | None) -> bool:
     return all(len(p) == 3 and abs(p[scope.axis] - scope.index) <= 0.5 for p in item.coordinates)
 
 
+def asks_one_box(message: str) -> bool:
+    """A coordinator's choice of target or scope cannot turn one box into a bulk edit."""
+    words = set(re.findall(r"\w+", message.casefold()))
+    return "box" in words and words.isdisjoint({"boxes", "every", "each", "all", "both"})
+
+
 def choose(items: list[SpatialObject]) -> SpatialObject:
     selected = [item for item in items if item.selected]
     candidates = selected or items
@@ -219,6 +225,9 @@ def edit(ctx: ToolContext, args: SpatialArgs) -> AssistantReply:
         if not args.target and not args.all_targets and not args.object_id:
             # A uniquely selected hint is an explicit scope; never silently clear everything.
             matches = [choose([i for i in matches if i.selected])]
+        if asks_one_box(ctx.message):
+            # A broad tool call may also match points or strokes. Keep them untouched.
+            matches = [choose([i for i in matches if i.kind == "box"])]
         remove = [i.id for i in matches]
     else:
         if args.kind in {"scribble", "lasso"}:

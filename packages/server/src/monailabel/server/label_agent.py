@@ -113,6 +113,7 @@ from monailabel.server import mask_corrections as corrections
 from monailabel.server.batch_annotation import BatchAnnotations, generated_masks, submit_mask
 from monailabel.server.comparisons import Comparisons
 from monailabel.server.data import Datasets
+from monailabel.server.evaluation_reading import began_as
 from monailabel.server.evaluation_sets import components, reserved
 from monailabel.server.hosted_use import HostedLedger
 from monailabel.server.jobs import JobContext, Jobs, Outcome
@@ -578,87 +579,6 @@ def _lowest(facts: Facts, scores: list[tuple[str, float | None]]) -> tuple[str, 
         return None
     dice, name = min(kept)
     return name, dice
-
-
-def began_as(
-    session: Session,
-    project_id: str,
-    label_id: int,
-    wanted: Iterable[tuple[str, int]],
-    known: Iterable[Annotation],
-    proposals: dict[str, Proposal],
-) -> dict[tuple[str, int], frozenset[str]]:
-    """The models whose generated mask of a label each revision of a case began as.
-
-    A revision began as a generated mask when that mask was submitted, as it was or after
-    a person changed it, and so did every later revision that a person made from it in a
-    viewer or by restoring it. However much was changed, the revision stays closer to the
-    model that drew first than to any other, so that model's Dice on it is agreement
-    with itself. A revision that came in another way, such as an imported mask, begins
-    anew. A mask that a local model drew again after a check began as the one it was
-    drawn from as well.
-    """
-    revisions = {(a.asset_id, a.revision): a for a in known}
-    every: dict[str, Annotation] = {}
-    changed: set[str] = set()
-    listed = False
-
-    def stored() -> dict[str, Annotation]:
-        # Earlier revisions are read only when a case was changed after its mask was sent.
-        if not every:
-            every.update({a.id: a for a in session.list(Annotation, project_id)})
-            revisions.update({(a.asset_id, a.revision): a for a in every.values()})
-        return every
-
-    def by_a_person(annotation: Annotation) -> bool:
-        """Whether a person made this revision from the one before: such a revision has
-        its time and edits kept, or is a reviewer's correction."""
-        nonlocal listed
-        if not listed:
-            listed = True
-            changed.update(c.annotation_id for c in session.list(Correction, project_id))
-        return annotation.id in changed
-
-    def makers(proposal: Proposal) -> frozenset[str]:
-        found, seen = set(proposal.model_ids), {proposal.id}
-        while proposal.corrected_from in proposals and proposal.corrected_from not in seen:
-            proposal = proposals[proposal.corrected_from]
-            seen.add(proposal.id)
-            found.update(proposal.model_ids)
-        return frozenset(found)
-
-    def origin(annotation: Annotation | None) -> frozenset[str]:
-        seen: set[str] = set()
-        while annotation is not None and annotation.id not in seen:
-            seen.add(annotation.id)
-            proposal = proposals.get(annotation.proposal_id or "")
-            if (
-                proposal is not None
-                and label_id in proposal.label_ids
-                and proposal.slice is None
-                and proposal.image_region is None
-            ):
-                return makers(proposal)
-            if annotation.restored_from:
-                annotation = stored().get(annotation.restored_from)
-            elif annotation.revision <= 1:
-                break
-            elif proposal is not None or by_a_person(annotation):
-                # A generated mask of other labels or of one slice, and a person's
-                # changes, leave the rest of the label as the revision before had it.
-                stored()
-                annotation = revisions.get((annotation.asset_id, annotation.revision - 1))
-            else:
-                break
-        return frozenset()
-
-    result: dict[tuple[str, int], frozenset[str]] = {}
-    for key in wanted:
-        if key not in result:
-            if key not in revisions:
-                stored()
-            result[key] = origin(revisions.get(key))
-    return result
 
 
 @dataclass(frozen=True)

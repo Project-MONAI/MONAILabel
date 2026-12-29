@@ -278,6 +278,42 @@ test("a score from prompts is always shown with its protocol and window", () => 
     agents: null,
   };
   assert.match(dashboard(overview, () => "unannotated"), /<small>vs SAM 2\.1 · box-v1 prompts<\/small>/);
+  overview.evaluationReadings = [
+    {
+      evaluation_id: comparison.id,
+      candidate_mean: 0.82,
+      candidate_lowest: 0.71,
+      baseline_mean: null,
+      candidate: side(0.82, 1, 0),
+      baseline: side(null, 0, 1),
+      cases: 1,
+      baseline_excluded: [0],
+    },
+  ];
+  assert.match(dashboard(overview, () => "unannotated"), /<td>0\.820<\/td><td>Not scored<\/td>/);
+  overview.jobs = [{ id: "compare1", kind: "evaluate", result: { evaluation_id: comparison.id } }];
+  const detail = modelLibrary({ ...overview, modelsTab: "evaluation" }, () => true, () => null);
+  assert.match(detail, /Lowest case<\/dt><dd>0\.7100<\/dd>/);
+  assert.doesNotMatch(detail, /<dt>Difference/);
+  const paired = modelLibrary({
+    ...overview,
+    modelsTab: "evaluation",
+    evaluationReadings: [{
+      ...overview.evaluationReadings[0],
+      baseline: side(0.8196, 1, 0),
+      baseline_mean: 0.8196,
+      baseline_excluded: [],
+    }],
+  }, () => true, () => null);
+  assert.ok(paired.includes("<dt>Difference</dt><dd>+0.0004</dd>"));
+  assert.match(detail, /data-action="job-details" data-id="compare1".*Inspect cases/);
+  const one = { ...comparison, cases: [{ asset_id: "a", revision: 1, candidate_dice: 0.82, baseline_dice: 1 }] };
+  const summary = comparisonHTML(one, overview);
+  assert.match(summary, /a.png · 0\.820 vs Not scored/);
+  assert.match(summary, /reference began as a mask of the baseline/);
+  assert.doesNotMatch(summary, /1\.000/);
+  overview.evaluationReadings[0].candidate_excluded = [0];
+  assert.match(comparisonHTML(one, overview), /a.png · Not scored vs Not scored/);
   overview.evaluations = [comparison];
   assert.match(dashboard(overview, () => "unannotated"), /<small>vs SAM 2\.1<\/small>/);
 });

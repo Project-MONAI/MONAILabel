@@ -15,6 +15,7 @@ import configparser
 import os
 import stat
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -112,7 +113,7 @@ def test_socket_directory_needs_a_parent_that_others_cannot_rearrange(tmp_path):
 
 
 @pytest.mark.parametrize("planted", ["link", "file", "missing"])
-def test_display_connects_only_to_the_desktops_own_socket(tmp_path, planted):
+def test_display_connects_only_to_the_desktops_own_socket(tmp_path, planted, monkeypatch):
     import socketserver
     import threading
 
@@ -122,19 +123,21 @@ def test_display_connects_only_to_the_desktops_own_socket(tmp_path, planted):
         def handle(self):
             self.request.sendall(b"another service")
 
+    # AF_UNIX limits the address length, even if pytest uses a long temp root.
+    monkeypatch.chdir(tmp_path)
     runtime = BrowserDesktop(tmp_path / "sessions", "fixture", tmp_path / "tools")
-    runtime.sockets = tmp_path / "sockets"
+    runtime.sockets = Path("sockets")
     runtime.private_sockets(create=True)
     entry = runtime.socket("viewer")
     entry.parent.mkdir(mode=0o700)
-    elsewhere = tmp_path / "service.sock"
+    elsewhere = Path("service.sock")
     with socketserver.ThreadingUnixStreamServer(str(elsewhere), Other) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             # The viewer can write its socket directory, so it can plant anything there.
             if planted == "link":
-                entry.symlink_to(elsewhere)
+                entry.symlink_to(elsewhere.absolute())
             elif planted == "file":
                 entry.touch()
             with pytest.raises((DomainError, OSError)):

@@ -71,7 +71,7 @@ export const samples = (state) =>
 export const sampleType = (a) =>
   a.slide
     ? "Whole slide"
-    : ({ image2d: "Image", volume3d: "Volume", video: "Video" })[a.kind] ||
+    : { image2d: "Image", volume3d: "Volume", video: "Video" }[a.kind] ||
       "Image";
 // Readings, label map import and pinned locations work on a complete image.
 // The server refuses them for a whole slide, which has work for its regions only.
@@ -105,11 +105,32 @@ export function reviewButtons(state, a) {
 }
 const sampleActions = (asset) =>
   `<button class="sample-actions" data-action="sample-details" data-id="${esc(asset.id)}" type="button" title="Sample actions" aria-haspopup="dialog" aria-label="Actions for ${esc(asset.name)}"><span aria-hidden="true">⋯</span></button>`;
+// Bulk actions include selections from other pages and filters. Show the scope
+// beside the action, even when nothing on this page is checked.
+function selectionSummary(state, list, rows, matching, total) {
+  const files = list === "datasets";
+  const selected = files ? state.selectedFiles : state.selectedReviews;
+  if (!selected?.size) {
+    const count = counted(total, files ? "sample" : "review");
+    return `<span role="status">${matching === total ? count : `${matching} of ${count}`}</span>`;
+  }
+  const key = files ? "id" : "annotation_id";
+  const outside =
+    selected.size - rows.filter((row) => selected.has(row[key])).length;
+  const filter = files ? state.datasetFilter : state.reviewFilter;
+  const show =
+    outside && (filter !== "selected" || state.searches[list].trim());
+  return (
+    `<span role="status">${selected.size} selected${outside ? `<strong class="outside-selection">${outside} outside this page</strong>` : ""}</span>` +
+    (show ? button("Show selected", "show-selected") : "")
+  );
+}
 export function visibleAssets(state, statusOf) {
   return samples(state).filter(
     (a) =>
       matches(`${a.name} ${a.group_id}`, state.searches.datasets) &&
       (state.datasetFilter === "all" ||
+        (state.datasetFilter === "selected" && state.selectedFiles.has(a.id)) ||
         a.split === state.datasetFilter ||
         (state.datasetFilter === "shared" && a.split !== "validation") ||
         statusOf(a) === state.datasetFilter ||
@@ -142,6 +163,7 @@ export function datasets(state, manage, statusOf) {
       .map((s) => [`set:${s.id}`, s.name]),
   );
   const selected = state.selectedFiles.size;
+  if (selected) options.splice(1, 0, ["selected", `Selected (${selected})`]);
   return (
     `${manage ? `<div class="toolbar import-tools">${button("Import files", "dataset", "", "primary")}${button("Import video", "video-import")}${button("Import from DICOM server", "dicom")}${button("Sample datasets", "dataset-template")}</div>` : ""}` +
     filters(
@@ -152,7 +174,7 @@ export function datasets(state, manage, statusOf) {
       "Search samples, patients, slides or procedures",
     ) +
     (all.length
-      ? `<div class="selection-bar"><span>${selected ? `${selected} selected` : `${items.length} ${items.length === 1 ? "sample" : "samples"}`}</span>${selected ? button("Clear selection", "clear-selection") : ""}${items.length > PAGE_SIZES.datasets ? button(`Select all ${items.length} matching`, "select-filtered") : ""}${selected ? button("Export selected", "export-dataset") : ""}${selected && manage ? button("Assign work", "work-assign") : ""}${selected && manage ? button("Delete selected files", "delete-files", "", "danger") : ""}</div>`
+      ? `<div class="selection-bar">${selectionSummary(state, "datasets", rows, items.length, all.length)}${selected ? button("Clear selection", "clear-selection") : ""}${items.length > PAGE_SIZES.datasets && state.datasetFilter !== "selected" ? button(`Select all ${items.length} matching`, "select-filtered") : ""}${selected ? button("Export selected", "export-dataset") : ""}${selected && manage ? button("Assign work", "work-assign") : ""}${selected && manage ? button("Delete selected files", "delete-files", "", "danger") : ""}</div>`
       : "") +
     (rows.length
       ? table(
@@ -183,7 +205,10 @@ export function visibleReviews(
 ) {
   return submitted.filter(
     (a) =>
-      (state.reviewFilter === "all" || statusOf(a) === state.reviewFilter) &&
+      (state.reviewFilter === "all" ||
+        (state.reviewFilter === "selected" &&
+          state.selectedReviews.has(a.annotation_id)) ||
+        statusOf(a) === state.reviewFilter) &&
       matches(`${a.name} ${a.group_id}`, state.searches.review),
   );
 }
@@ -206,6 +231,7 @@ export function reviewQueue(state, statusOf, latestDecision) {
     ["changes_requested", "Needs changes"],
     ["all", "All reviews"],
   ].map(([id, label]) => [id, `${label} (${counts[id]})`]);
+  if (selected.size) options.push(["selected", `Selected (${selected.size})`]);
   return (
     `<p class="muted">${canReview ? "Inspect annotations in a viewer, then select rows to record a decision." : "Open submitted annotations to inspect them in a viewer."}${canReview && state.project?.different_reviewer_required ? " This project requires a different reviewer: revisions you submitted are left for someone else." : ""}</p>` +
     filters(
@@ -216,7 +242,7 @@ export function reviewQueue(state, statusOf, latestDecision) {
       "Search review samples",
     ) +
     (canReview && (items.length || selected.size)
-      ? `<div class="selection-bar"><span>${selected.size} selected · ${counts.pending} pending</span>${selected.size ? reviewDecisionControl() + button("Clear selection", "clear-review-selection") : ""}${items.length > PAGE_SIZES.review ? button(`Select all ${items.length} matching`, "select-filtered-reviews") : ""}</div>`
+      ? `<div class="selection-bar">${selectionSummary(state, "review", rows, items.length, submitted.length)}${selected.size ? reviewDecisionControl() + button("Clear selection", "clear-review-selection") : ""}${items.length > PAGE_SIZES.review && state.reviewFilter !== "selected" ? button(`Select all ${items.length} matching`, "select-filtered-reviews") : ""}</div>`
       : "") +
     (rows.length
       ? table(

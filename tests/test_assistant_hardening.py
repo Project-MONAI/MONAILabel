@@ -1120,3 +1120,25 @@ def test_polygons_fill_the_pixels_whose_centres_they_contain():
     triangle = {"label_id": 1, "points": [{"x": 0.0, "y": 0.0}, {"x": 8.0, "y": 0.0}]}
     triangle["points"].append({"x": 0.0, "y": 8.0})
     assert mask(triangle).sum() == 28
+
+
+def test_model_location_questions_use_the_project_inventory(http, seeded):
+    setup, _ = seeded
+    pid = setup["project_id"]
+    service = http.app.state.services
+    external = remote(service, pid, "External segmenter")
+    service.assistants.provider.calls.clear()
+    local_models = ask(
+        http, pid, "Which local models can I use for Region A segmentation in this project?"
+    ).json()
+    assert local_models["tools"] == ["inspect_workspace"]
+    assert [m["execution"] for m in local_models["data"]["models"]] == ["local"]
+    assert "Test segmenter" in local_models["message"] and "External" not in local_models["message"]
+    hosted = ask(
+        http, pid, "List hosted models", conversation_id=local_models["conversation_id"]
+    ).json()
+    assert [m["id"] for m in hosted["data"]["models"]] == [external.id]
+    assert "sends images to a remote endpoint" in hosted["message"]
+    absent = ask(http, pid, "Show local models for unknown segmentation").json()
+    assert absent["data"]["models"] == [] and "0 local models" in absent["message"]
+    assert not service.assistants.provider.calls

@@ -51,6 +51,7 @@ from monailabel.providers.sam import PROMPT_PROTOCOL, VOLUME_TRAINING_ONLY, volu
 from monailabel.server.comparisons import Comparisons
 from monailabel.server.data import Datasets
 from monailabel.server.deletion import Deletion
+from monailabel.server.evaluation_reading import readings
 from monailabel.server.evaluation_sets import EvaluationSets, check_training
 from monailabel.server.jobs import JobContext, Jobs, Outcome
 from monailabel.server.models import Models
@@ -1020,6 +1021,10 @@ class Learning:
                 project.defaults.get(label) != evaluation.baseline_id for label in request.label_ids
             ):
                 raise Conflict("Evaluate against the currently selected baseline before promotion.")
+            (reading,) = readings(session, project_id, [evaluation])
+            for label in request.label_ids:
+                if reason := reading.promotion_blockers.get(label):
+                    raise DomainError(f"Cannot promote label {label}. {reason}")
             return self.record_promotion(
                 session,
                 project,

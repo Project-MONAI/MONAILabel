@@ -104,6 +104,7 @@ export function paginationButton(direction, attributes) {
 }
 export function staticIcons() {
   for (const [id, name] of [
+    ["find-project", "search"],
     ["new-project", "plus"],
     ["edit-project", "edit"],
     ["delete-project", "trash"],

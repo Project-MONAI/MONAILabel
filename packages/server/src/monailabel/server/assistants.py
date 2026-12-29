@@ -246,6 +246,7 @@ class Assistants:
             first=not conversation.turns,
             creates=creates,
         )
+        opening = native_command or skill_session.initial_skill(request.message)
         for step in range(8):
             if step == 0 and request.continue_tool:
                 if (
@@ -264,8 +265,8 @@ class Assistants:
                 if len(pending) != 1 or context.classification is None:
                     raise DomainError("The classification continuation is incomplete or stale.")
                 response = ChatMessage(role="assistant", tool_calls=pending)
-            elif step == 0 and native_command:
-                response = ChatMessage(role="assistant", tool_calls=[native_command])
+            elif step == 0 and opening:
+                response = ChatMessage(role="assistant", tool_calls=[opening])
             else:
                 try:
                     response = self.provider.complete(
@@ -503,6 +504,9 @@ class Assistants:
             fed += len(output.content)
             current.append(output)
             messages.append(output)
+            if native_command and step == 0:
+                reply = result
+                break
             if call.name in {"inspect_workspace", "list_videos"}:
                 complete = call.arguments.get("collection") in COMPLETE
                 # A corrected lookup can resume planning. A failed write still requires

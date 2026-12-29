@@ -2705,6 +2705,10 @@ def test_models_reads_an_evaluation_as_new_label_does(lab):
     # The specialist is scored on the two cases that people drew.
     assert reading["baseline"][str(SPLEEN)] == {"dice": pytest.approx(6 / 7), "cases": 2, "own": 1}
     assert reading["baseline_mean"] == pytest.approx(6 / 7)
+    assert reading["candidate_excluded"] == []
+    assert reading["baseline_excluded"] == [
+        i for i, case in enumerate(evaluation.cases) if case.asset_id == held[0]
+    ]
     # New label says the same of the same comparison.
     (version,) = made.record()["versions"]
     score = version["scores"][-1]
@@ -2788,6 +2792,7 @@ def test_models_scores_no_model_on_masks_that_began_as_its_own(lab):
         r["evaluation_id"]: r for r in made.client.get(made.prefix + "/evaluation-readings")
     }
     reading = readings[one.id]
+    assert reading["candidate_excluded"] == reading["baseline_excluded"] == [0]
     assert reading["candidate"][str(SPLEEN)] == {"dice": pytest.approx(0.89), "cases": 2, "own": 1}
     assert reading["baseline"][str(SPLEEN)] == {"dice": pytest.approx(0.85), "cases": 2, "own": 0}
     assert (reading["candidate_mean"], reading["baseline_mean"]) == (
@@ -2897,6 +2902,70 @@ def test_a_mask_keeps_its_beginning_through_the_changes_that_people_make(http, l
     )
     made.client.post(f"/api/annotations/{restored['id']}/decision", {"verdict": "accepted"})
     assert made.preview("compare")["sentence"] == every
+
+
+def test_promotion_rechecks_the_labels_current_case_floor(lab):
+    made = lab(volumes=12)
+    made.start(min_held_out=3)
+    made.shift = {made.specialist.id: 2}
+    model, held, _ = trained(made, held_out=3)
+    made.off = {made.number(held[1]): 3}
+    made.run("compare")
+    (evaluation,) = made.store.list(Evaluation, made.pid)
+    assert evaluation.eligible_labels == [SPLEEN]
+    made.rewrite(Project, made.pid, lambda p: p.update(defaults={SPLEEN: made.specialist.id}))
+    project = made.store.get(Project, made.pid)
+    request = {
+        "evaluation_id": evaluation.id,
+        "label_ids": [SPLEEN],
+        "base_version": project.version,
+    }
+    refused = made.http.post(made.prefix + "/promote", json=request)
+    assert refused.status_code == 422
+    assert "lowest held-out Dice (0.571)" in refused.json()["detail"]
+    assert made.store.get(Project, made.pid) == project
+    assert made.store.list(Promotion, made.pid) == []
+    made.settings(case_floor=4 / 7)
+    assert made.client.post(made.prefix + "/promote", request)["model_id"] == model.id
+    assert made.store.get(Evaluation, evaluation.id) == evaluation
+
+
+def test_promotion_requires_independent_evaluation_masks(lab):
+    made = lab(volumes=12)
+    made.start()
+    held, training = made.places()
+    made.shift = {made.specialist.id: 2}
+    made.run("first", asset_ids=[held[0]])
+    (proposal,) = made.store.list(Proposal, made.pid)
+    send(made, held[0], proposal.id)
+    for asset_id in [*held[1:], *training[:4]]:
+        made.accept(asset_id)
+    made.run("train")
+    made.run("compare")
+    (evaluation,) = made.store.list(Evaluation, made.pid)
+    assert evaluation.eligible_labels == [SPLEEN]
+    made.rewrite(Project, made.pid, lambda p: p.update(defaults={SPLEEN: made.specialist.id}))
+    project = made.store.get(Project, made.pid)
+    refused = made.http.post(
+        made.prefix + "/promote",
+        json={
+            "evaluation_id": evaluation.id,
+            "label_ids": [SPLEEN],
+            "base_version": project.version,
+        },
+    )
+    assert refused.status_code == 422
+    assert "independent references" in refused.json()["detail"]
+    from chat_fixture import request_tool
+
+    reply = request_tool(
+        made.http, made.pid, "Show evaluations", "inspect_workspace", collection="evaluations"
+    )
+    (listed,) = reply.json()["data"]["evaluations"]
+    assert listed["eligible_labels"] == []
+    assert listed["baseline"]["mean_dice"] == pytest.approx(5 / 7)
+    assert listed["baseline"]["per_class"][str(SPLEEN)] == pytest.approx(5 / 7)
+    assert made.store.get(Project, made.pid) == project
 
 
 def test_a_promotion_rests_on_one_evaluation_or_one_comparison():

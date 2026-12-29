@@ -17,6 +17,7 @@ import {
   maskQueue,
   shapeFlags,
 } from "./agents.js";
+import { evaluationJob, evaluationMean, readingOf } from "./model-library.js";
 import { home } from "./overview.js";
 import { fromNewLabel } from "./label-agent.js";
 import {
@@ -147,11 +148,10 @@ export function dashboard(state, statusOf) {
   const evaluations = state.evaluations.slice(-4).reverse();
   const comparison = (e) => {
     const title = (id) => esc(modelTitle(state.models, id));
-    const job = state.jobs.find(
-      (j) => j.kind === "evaluate" && j.result?.evaluation_id === e.id,
-    );
+    const job = evaluationJob(state, e);
+    const reading = readingOf(state, e);
     return `<tr><td>${title(e.candidate_id)}<small>vs ${title(e.baseline_id)}${e.prompt_protocol ? ` · ${esc(e.prompt_protocol)} prompts` : ""}</small></td>
-      <td>${e.candidate.mean_dice.toFixed(3)}</td><td>${e.baseline.mean_dice.toFixed(3)}</td>
+      <td>${evaluationMean(e, reading, "candidate")}</td><td>${evaluationMean(e, reading, "baseline")}</td>
       <td>${new Set(e.validation_assets).size}</td><td>${job ? button("Results", "job-details", job.id) : ""}</td></tr>`;
   };
   const hasMasks = state.assets.some(
