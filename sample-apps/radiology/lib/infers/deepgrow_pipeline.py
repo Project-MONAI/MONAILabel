@@ -81,6 +81,8 @@ class InferDeepgrowPipeline(BasicInferTask):
         self.output_largest_cc = output_largest_cc
 
     def pre_transforms(self, data=None) -> Sequence[Callable]:
+        # the depth depends on the image of the request (see __call__); it is not kept on this shared object
+        model_size = data.get("model_size", self.model_size) if data else self.model_size
         t = [
             LoadImaged(keys="image", image_only=False),
             Transposed(keys="image", indices=[2, 0, 1]),
@@ -88,7 +90,7 @@ class InferDeepgrowPipeline(BasicInferTask):
             AddGuidanceFromPointsd(ref_image="image", guidance="guidance", spatial_dims=3),
             EnsureChannelFirstd(keys="image", channel_dim="no_channel"),
             SpatialCropGuidanced(keys="image", guidance="guidance", spatial_size=self.spatial_size),
-            Resized(keys="image", spatial_size=self.model_size, mode="area"),
+            Resized(keys="image", spatial_size=model_size, mode="area"),
             ResizeGuidanced(guidance="guidance", ref_image="image"),
             NormalizeIntensityd(keys="image", subtrahend=208, divisor=388),
             AddGuidanceSignald(image="image", guidance="guidance"),
@@ -120,9 +122,9 @@ class InferDeepgrowPipeline(BasicInferTask):
         request["foreground"] = foreground
         request["slices"] = slices
 
-        # TODO:: fix multi-thread issue
-        self.model_size = (label.shape[0], self.model_size[-2], self.model_size[-1])
-        logger.info(f"Model Size: {self.model_size}")
+        # per request (requests can run in parallel): the size goes with the request, not on self
+        request["model_size"] = (int(label.shape[0]), self.model_size[-2], self.model_size[-1])
+        logger.info(f"Model Size: {request['model_size']}")
 
         result_file, j = super().__call__(request)
         result_json.update(j)

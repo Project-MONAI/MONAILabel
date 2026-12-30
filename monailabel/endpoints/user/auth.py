@@ -13,14 +13,15 @@ from typing import List, Sequence, Union
 
 import jwt
 import requests
-from cachetools import cached
+from cachetools import TTLCache, cached
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import OAuth2PasswordBearer
-from jwt import InvalidTokenError
+from jwt import InvalidAudienceError, InvalidTokenError
 from passlib.context import CryptContext
 from pydantic import BaseModel
 
 from monailabel.config import settings
+from monailabel.interfaces.datastore import DatastoreUser, current_user
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,8 @@ class Token(BaseModel):
     token_type: str
 
 
-@cached(cache={})
+# re-fetched hourly, so a rotated or revoked realm key does not stay trusted until the server restarts
+@cached(cache=TTLCache(maxsize=8, ttl=3600))
 def get_public_key(realm_uri) -> str:
     logger.info(f"Fetching public key for: {realm_uri}")
     r = requests.get(url=realm_uri, timeout=settings.MONAI_LABEL_AUTH_TIMEOUT)
@@ -46,10 +48,16 @@ def get_public_key(realm_uri) -> str:
 
 @cached(cache={})
 def open_id_configuration(realm_uri):
+    """Fetch and cache the OpenID discovery configuration for ``realm_uri``.
+
+    HTTP errors propagate before JSON parsing, so failed responses are not
+    cached and a later call can retry discovery.
+    """
     response = requests.get(
         url=f"{realm_uri}/.well-known/openid-configuration",
         timeout=settings.MONAI_LABEL_AUTH_TIMEOUT,
     )
+    response.raise_for_status()
     return response.json()
 
 
@@ -77,18 +85,42 @@ DEFAULT_USER = User(
 )
 
 
+def check_audience(payload) -> None:
+    """The token has to be issued for this application, not only by the same realm.
+
+    Every client of a realm gets tokens that are signed with the same key, so a token of another application
+    of the realm would otherwise be accepted here with the roles it carries. A token names the client it was
+    issued to in ``azp`` and the services it is meant for in ``aud``; one of them has to be this application's
+    client id (or one of MONAI_LABEL_AUTH_AUDIENCE). Raises :class:`InvalidAudienceError` (an InvalidTokenError).
+    """
+    accepted = settings.MONAI_LABEL_AUTH_AUDIENCE or settings.MONAI_LABEL_AUTH_CLIENT_ID
+    allowed = {a.strip() for a in accepted.split(",") if a.strip()}
+    if not allowed or "*" in allowed:
+        return
+
+    aud = payload.get("aud")
+    named = set(aud) if isinstance(aud, (list, tuple)) else {aud}
+    named.add(payload.get("azp"))
+    if not allowed.intersection(n for n in named if isinstance(n, str)):
+        raise InvalidAudienceError(f"Token is not issued for this application (expected one of: {sorted(allowed)})")
+
+
 def from_token(token: str):
     if not settings.MONAI_LABEL_AUTH_ENABLE:
         return DEFAULT_USER
 
     options = {
         "verify_signature": True,
-        "verify_aud": False,
+        "verify_aud": False,  # checked by check_audience (accepts "azp" as well as "aud")
         "verify_exp": True,
+        "require": ["exp"],  # a token without an expiry would be valid forever
     }
 
+    # PyJWT >= 2 requires the accepted algorithms. The realm key is an RSA public key, so only the RSA
+    # signature algorithms are accepted (never "none" or the HMAC ones, which would take that key as a secret).
     key = get_public_key(settings.MONAI_LABEL_AUTH_REALM_URI)
-    payload = jwt.decode(token, key, options=options)
+    payload = jwt.decode(token, key, algorithms=["RS256", "RS384", "RS512"], options=options)
+    check_audience(payload)
 
     username: str = payload.get(settings.MONAI_LABEL_AUTH_TOKEN_USERNAME)
     email: str = payload.get(settings.MONAI_LABEL_AUTH_TOKEN_EMAIL)
@@ -120,11 +152,28 @@ async def get_current_user(token: str = Depends(oauth2_scheme) if settings.MONAI
         raise credentials_exception
 
 
+def can_annotate(user: User) -> bool:
+    """True if the user may write labels (the role required by ``PUT /datastore/label``); always True without auth."""
+    return not settings.MONAI_LABEL_AUTH_ENABLE or settings.MONAI_LABEL_AUTH_ROLE_ANNOTATOR in user.roles
+
+
+async def _request_user(user: User = Security(get_current_user)):
+    """Carry the authenticated identity through app callbacks and inference saves."""
+    if not settings.MONAI_LABEL_AUTH_ENABLE:
+        yield user
+        return
+    token = current_user.set(DatastoreUser(user.username, settings.MONAI_LABEL_AUTH_ROLE_ADMIN in user.roles))
+    try:
+        yield user
+    finally:
+        current_user.reset(token)
+
+
 class RBAC:
     def __init__(self, roles: Union[str, Sequence[str]]):
         self.roles = roles
 
-    async def __call__(self, user: User = Security(get_current_user)):
+    async def __call__(self, user: User = Security(_request_user)):
         if not settings.MONAI_LABEL_AUTH_ENABLE:
             return user
 

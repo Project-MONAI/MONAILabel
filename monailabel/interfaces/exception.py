@@ -55,6 +55,10 @@ class MONAILabelException(Exception):
         super().__setattr__("msg", msg)
 
 
+class DatastorePermissionError(PermissionError):
+    """The authenticated user cannot change this datastore object."""
+
+
 class ImageNotFoundException(MONAILabelException):
     def __init__(self, msg: str):
         super().__init__(MONAILabelError.APP_ERROR, msg)

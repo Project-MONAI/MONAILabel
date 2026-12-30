@@ -9,15 +9,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from monailabel.endpoints import ohif
 
 from .context import BasicEndpointTestSuite
 
 
-class TestEndPointLogs(BasicEndpointTestSuite):
+class TestEndPointOHIF(BasicEndpointTestSuite):
     def test_ohif(self):
-        response = self.client.get("/ohif/")
-        assert response.status_code == 404
+        # The checkout may lack a built viewer. The wheel includes it.
+        with tempfile.TemporaryDirectory() as directory, patch.object(ohif, "OHIF_DIR", directory):
+            self.assertEqual(self.client.get("/ohif/").status_code, 404)
+            Path(directory, "index.html").write_text("<html>viewer</html>")
+            response = self.client.get("/ohif/")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.text, "<html>viewer</html>")
 
 
 if __name__ == "__main__":

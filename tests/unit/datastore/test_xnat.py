@@ -35,6 +35,15 @@ xml_response = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 """
 
 
+# the experiment of the image id used below (abcd/xyz/1234/def), as XNAT reports it
+experiment_response = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xnat:MRSession ID="1234" project="abcd" xmlns:xnat="http://nrg.wustl.edu/xnat">
+<xnat:subject_ID>xyz</xnat:subject_ID>
+<xnat:scan ID="def" type="AX FRFSE-XL T2"/>
+</xnat:MRSession>
+"""
+
+
 class XNATDatastorMocked(XNATDatastore):
     def _request_get(self, url):
         if "JSESSION?CSRF=true" in url:
@@ -45,6 +54,8 @@ class XNATDatastorMocked(XNATDatastore):
             return ExperimentResponse()
         if "experiment1?format=xml" in url:
             return argparse.Namespace(content=xml_response)
+        if "/data/experiments/1234?format=xml" in url:
+            return argparse.Namespace(ok=True, status_code=200, content=experiment_response)
         if "format=zip" in url:
             with open(os.path.join(base_dir, "downloads", "dicom.zip"), mode="rb") as file:
                 content = file.read()

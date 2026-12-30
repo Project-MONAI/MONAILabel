@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -189,11 +190,34 @@ public class MonaiLabelClient {
 			response = RequestUtils.request("POST", uri, jsonBody);
 		}
 
-		DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-		DocumentBuilder builder = factory.newDocumentBuilder();
+		DocumentBuilder builder = newDocumentBuilder();
 		InputStream inputStream = new ByteArrayInputStream(response.getBytes(StandardCharsets.UTF_8));
 		Document dom = builder.parse(inputStream);
 		return dom;
+	}
+
+	/**
+	 * Parser for XML sent by the server. The annotations never need a DTD, so a document type declaration is
+	 * refused and nothing external (entities, DTDs, schemas, XInclude) is ever resolved: a response must not be
+	 * able to make this workstation read local files or contact other hosts.
+	 */
+	static DocumentBuilder newDocumentBuilder() throws ParserConfigurationException {
+		DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+		factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+		factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+		factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+		factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+		factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+		factory.setXIncludeAware(false);
+		factory.setExpandEntityReferences(false);
+		try {
+			factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+			factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+		} catch (IllegalArgumentException e) {
+			// not known to this parser implementation; document type declarations are refused above
+			logger.debug("MONAILabel:: XML parser does not support the external access properties");
+		}
+		return factory.newDocumentBuilder();
 	}
 
 	public static String train(String model, String params) throws IOException, InterruptedException {

@@ -120,9 +120,9 @@ class EpistemicScoring(ScoringMethod):
             model = copy.deepcopy(network)
             if model_file:
                 if torch.cuda.is_available():
-                    checkpoint = torch.load(model_file)
+                    checkpoint = torch.load(model_file, weights_only=True)
                 else:
-                    checkpoint = torch.load(model_file, map_location=torch.device("cpu"))
+                    checkpoint = torch.load(model_file, map_location=torch.device("cpu"), weights_only=True)
                 model_state_dict = checkpoint.get("model", checkpoint)
                 model.load_state_dict(model_state_dict, strict=self.load_strict)
         else:

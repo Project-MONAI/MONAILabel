@@ -10,8 +10,22 @@
 # limitations under the License.
 
 from abc import ABCMeta, abstractmethod
+from contextvars import ContextVar
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
+
+
+class DatastoreUser(NamedTuple):
+    username: str
+    is_admin: bool
+
+
+# Set by the HTTP authentication dependency, never by client-supplied metadata.
+current_user: ContextVar[Optional[DatastoreUser]] = ContextVar("datastore_user", default=None)
+
+
+class DatastoreImageId(str):
+    """An image to resolve through the datastore even if its ID matches a local file."""
 
 
 class DefaultLabelTag(str, Enum):

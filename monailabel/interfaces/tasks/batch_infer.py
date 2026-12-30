@@ -14,12 +14,13 @@ import logging
 import multiprocessing
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from enum import Enum
 from typing import Callable
 
 import torch
 
-from monailabel.interfaces.datastore import Datastore, DefaultLabelTag
+from monailabel.interfaces.datastore import Datastore, DatastoreImageId, DefaultLabelTag
 from monailabel.utils.others.generic import handle_torch_linalg_multithread, name_to_device, remove_file
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,7 @@ class BatchInferTask:
             req["_id"] = idx
             req["_image_id"] = image_id
 
-            req["image"] = image_id
+            req["image"] = DatastoreImageId(image_id)
             req["save_label"] = True
             req["label_tag"] = label_tag
             req["logging"] = request.get("logging", "INFO")
@@ -98,7 +99,7 @@ class BatchInferTask:
             futures = {}
             with ThreadPoolExecutor(max_workers if max_workers else None, "WSI Infer") as executor:
                 for t in infer_tasks:
-                    futures[t["_id"]] = t, executor.submit(run_infer_task, t, datastore, infer)
+                    futures[t["_id"]] = t, executor.submit(copy_context().run, run_infer_task, t, datastore, infer)
 
                 for tid, (t, future) in futures.items():
                     image_id = t["_image_id"]

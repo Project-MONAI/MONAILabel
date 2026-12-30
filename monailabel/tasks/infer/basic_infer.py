@@ -27,7 +27,7 @@ from monailabel.interfaces.tasks.infer_v2 import InferTask, InferType
 from monailabel.interfaces.utils.transform import dump_data, run_transforms
 from monailabel.transform.cache import CacheTransformDatad
 from monailabel.transform.writer import ClassificationWriter, DetectionWriter, Writer
-from monailabel.utils.others.generic import device_list, device_map, name_to_device, strtobool
+from monailabel.utils.others.generic import device_list, device_map, is_plain_filename, name_to_device, strtobool
 
 logger = logging.getLogger(__name__)
 
@@ -435,7 +435,7 @@ class BasicInferTask(InferTask):
             model_filename = data.get("model_filename")
             model_filename = model_filename if isinstance(model_filename, str) else model_filename[0]
             user_path = os.path.join(os.path.dirname(self.path[0]), model_filename)
-            if user_path and os.path.exists(user_path):
+            if is_plain_filename(model_filename) and os.path.exists(user_path):
                 path = user_path
                 logger.info(f"Using <User> provided model_file: {user_path}")
             else:
@@ -450,14 +450,19 @@ class BasicInferTask(InferTask):
                 f"Model Path ({self.path}) does not exist/valid",
             )
 
+        # One network is kept per device. It is only reused for the same checkpoint file: a request can select
+        # another file of the model (model_filename), and two files can have the same modification time.
         cached = self._networks.get(device)
         statbuf = os.stat(path) if path else None
         network = None
         if cached:
-            if statbuf and statbuf.st_mtime == cached[1]:
+            if statbuf and statbuf.st_mtime == cached[1] and path == cached[2]:
                 network = cached[0]
             elif statbuf:
-                logger.warning(f"Reload model from cache.  Prev ts: {cached[1]}; Current ts: {statbuf.st_mtime}")
+                logger.warning(
+                    f"Reload model from cache.  Prev: {cached[2]} (ts: {cached[1]}); "
+                    f"Current: {path} (ts: {statbuf.st_mtime})"
+                )
 
         if network is None:
             if self.network:
@@ -465,7 +470,7 @@ class BasicInferTask(InferTask):
                 network.to(torch.device(device))
 
                 if path:
-                    checkpoint = torch.load(path, map_location=torch.device(device))
+                    checkpoint = torch.load(path, map_location=torch.device(device), weights_only=True)
                     model_state_dict = checkpoint.get(self.model_state_dict, checkpoint)
                     if set(self.network.state_dict().keys()) != set(model_state_dict.keys()):
                         logger.warning(
@@ -484,7 +489,7 @@ class BasicInferTask(InferTask):
                 network.train()
             else:
                 network.eval()
-            self._networks[device] = (network, statbuf.st_mtime if statbuf else 0)
+            self._networks[device] = (network, statbuf.st_mtime if statbuf else 0, path)
 
         return network
 

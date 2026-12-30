@@ -14,6 +14,7 @@ import os
 import pathlib
 import shutil
 import tempfile
+import threading
 from datetime import timedelta
 from time import time
 from typing import Any, Dict, Tuple, Union
@@ -134,6 +135,7 @@ class Sam2InferTask(InferTask):
         self.predictors = {}
         self.image_cache = {}
         self.inference_state = None
+        self._lock = threading.Lock()
 
     def info(self) -> Dict[str, Any]:
         d = super().info()
@@ -349,6 +351,11 @@ class Sam2InferTask(InferTask):
         return writer(data)
 
     def __call__(self, request, debug=False) -> Tuple[Union[str, None], Dict]:
+        # the image cache and the predictor state on this object are for one image session: one request at a time
+        with self._lock:
+            return self._run(request, debug)
+
+    def _run(self, request, debug=False) -> Tuple[Union[str, None], Dict]:
         start_ts = time()
 
         logger.info(f"Infer Request: {request}")

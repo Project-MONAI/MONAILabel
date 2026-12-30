@@ -16,6 +16,7 @@ import os
 from typing import Any, Dict
 
 from monailabel.config import settings
+from monailabel.interfaces.datastore import DatastoreUser, current_user
 from monailabel.interfaces.exception import MONAILabelError, MONAILabelException
 from monailabel.utils.others.class_utils import get_class_of_subclass_from_file
 
@@ -73,6 +74,7 @@ def run_main():
     parser.add_argument("-s", "--studies", type=str, default=None)
     parser.add_argument("-m", "--method", required=True, choices=["infer", "train", "info", "batch_infer", "scoring"])
     parser.add_argument("-r", "--request", type=str, default="{}")
+    parser.add_argument("--batch-user", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("-o", "--output", type=str, default=None)
     parser.add_argument("-d", "--debug", action="store_true")
     parser.add_argument("--multi_gpu", action="store_true")
@@ -112,7 +114,12 @@ def run_main():
     elif args.method == "info":
         result = a.info(request)
     elif args.method == "batch_infer":
-        result = a.batch_infer(request)
+        user = DatastoreUser(*json.loads(args.batch_user)) if args.batch_user else None
+        token = current_user.set(user)
+        try:
+            result = a.batch_infer(request)
+        finally:
+            current_user.reset(token)
     elif args.method == "scoring":
         result = a.scoring(request)
     else:

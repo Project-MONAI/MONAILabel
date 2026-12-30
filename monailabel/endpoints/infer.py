@@ -16,7 +16,7 @@ import pathlib
 import shutil
 import tempfile
 from enum import Enum
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.background import BackgroundTasks
@@ -26,10 +26,12 @@ from requests_toolbelt import MultipartEncoder
 from monailabel.config import RBAC_USER, settings
 from monailabel.datastore.dicom import DICOMWebDatastore
 from monailabel.datastore.utils.convert import binary_to_image, nifti_to_dicom_seg
-from monailabel.endpoints.user.auth import RBAC, User
+from monailabel.endpoints.session import session_for_user
+from monailabel.endpoints.user.auth import RBAC, User, can_annotate
 from monailabel.interfaces.app import MONAILabelApp
+from monailabel.interfaces.datastore import DatastoreImageId
 from monailabel.interfaces.utils.app import app_instance
-from monailabel.utils.others.generic import get_mime_type, remove_file
+from monailabel.utils.others.generic import UnsafeRequestError, get_mime_type, is_plain_filename, remove_file
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +115,23 @@ def send_response(datastore, result, output, background_tasks):
     return Response(content=return_message.to_string(), media_type=return_message.content_type)
 
 
+def parse_infer_params(params):
+    """Only the endpoint selects the image, uploaded files and session."""
+    if not isinstance(params, dict) or "image" in params or "session" in params:
+        raise HTTPException(status_code=400, detail="Use the image, file or session_id input for inference")
+    if "label_tag" in params and not is_plain_filename(params["label_tag"]):
+        raise HTTPException(status_code=400, detail="Invalid label tag")
+    # Slicer sends the active segment name in JSON. Keep names separate from the
+    # label file consumed by image readers, including for a bare filename.
+    params = params.copy()
+    label = params.pop("label", None)
+    if label is not None and label != "":
+        if not isinstance(label, str):
+            raise HTTPException(status_code=400, detail="The active segment name must be text")
+        params["label_name"] = label
+    return params
+
+
 def run_inference(
     background_tasks: BackgroundTasks,
     model: str,
@@ -122,13 +141,18 @@ def run_inference(
     file: UploadFile = File(None),
     label: UploadFile = File(None),
     output: Optional[ResultType] = None,
+    can_save_label: bool = True,
+    user: Optional[User] = None,
 ):
-    request = {"model": model, "image": image}
+    request: Dict[str, Any] = {"model": model, "image": DatastoreImageId(image)}
 
     if not file and not image and not session_id:
         raise HTTPException(status_code=500, detail="Neither Image nor File not Session ID input is provided")
 
+    p = parse_infer_params(json.loads(params) if params else {})
     instance: MONAILabelApp = app_instance()
+    request.update(instance.info().get("config", {}).get("infer", {}))
+    request.update(p)
 
     if file:
         file_ext = "".join(pathlib.Path(file.filename).suffixes) if file.filename else ".nii.gz"
@@ -154,20 +178,24 @@ def run_inference(
 
         request["label"] = label_file
 
-    config = instance.info().get("config", {}).get("infer", {})
-    request.update(config)
-
-    p = json.loads(params) if params else {}
-    request.update(p)
+    # saving the result as a label of the image is a datastore write: same role as PUT /datastore/label
+    if not can_save_label:
+        request["save_label"] = False
 
     if session_id:
-        session = instance.sessions().get_session(session_id)
+        # only the user who created the session (or an admin) can run inference on its image
+        session = session_for_user(instance.sessions(), session_id, user, update_ts=True)
         if session:
             request["image"] = session.image
             request["session"] = session.to_json()
+        elif not request.get("image"):
+            raise HTTPException(status_code=404, detail=f"Session ({session_id}) Not Found")
 
     logger.info(f"Infer Request: {request}")
-    result = instance.infer(request)
+    try:
+        result = instance.infer(request)
+    except UnsafeRequestError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if result is None:
         raise HTTPException(status_code=500, detail="Failed to execute infer")
 
@@ -201,4 +229,6 @@ async def api_run_inference(
     output: Optional[ResultType] = None,
     user: User = Depends(RBAC(settings.MONAI_LABEL_AUTH_ROLE_USER)),
 ):
-    return run_inference(background_tasks, model, image, session_id, params, file, label, output)
+    return run_inference(
+        background_tasks, model, image, session_id, params, file, label, output, can_annotate(user), user
+    )

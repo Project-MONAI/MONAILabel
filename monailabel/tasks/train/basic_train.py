@@ -54,9 +54,15 @@ from monai.transforms import Compose
 
 from monailabel.config import settings
 from monailabel.interfaces.datastore import Datastore
-from monailabel.interfaces.tasks.train import TrainTask
+from monailabel.interfaces.tasks.train import TrainTask, check_tracking_uri, get_tracking_backend
 from monailabel.tasks.train.handler import PublishStatsAndModel, prepare_stats
-from monailabel.utils.others.generic import device_list, name_to_device, path_to_uri, remove_file
+from monailabel.utils.others.generic import (
+    device_list,
+    is_plain_filename,
+    name_to_device,
+    path_to_sqlite_uri,
+    remove_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +173,7 @@ class BasicTrainTask(TrainTask):
             "gpus": "all",
             "dataset": ["SmartCacheDataset", "CacheDataset", "PersistentDataset", "Dataset"],
             "dataloader": ["ThreadDataLoader", "DataLoader"],
-            "tracking": ["mlflow", "None"] if settings.MONAI_LABEL_TRACKING_ENABLED else ["None", "mlflow"],
-            "tracking_uri": tracking_uri if tracking_uri else "",
+            "tracking": ["mlflow", "None"] if settings.MONAI_LABEL_TRACKING_ENABLED else ["None"],
             "tracking_experiment_name": "",
         }
         if config:
@@ -191,7 +196,8 @@ class BasicTrainTask(TrainTask):
         self._disable_meta_tracking = disable_meta_tracking
 
         self._tracking = tracking
-        self._tracking_uri = tracking_uri
+        # Keep application configuration private, including any credentials in the URI.
+        self._tracking_uri = self._config.pop("tracking_uri", tracking_uri)
         self._tracking_experiment_name = tracking_experiment_name
 
     def info(self):
@@ -433,11 +439,15 @@ class BasicTrainTask(TrainTask):
         raise ValueError(f"{step} {name}-transforms are not of `list` or `Compose` type")
 
     def __call__(self, request, datastore: Datastore):
+        check_tracking_uri(request)
         logger.info(f"Train Request (input): {request}")
 
         req = copy.deepcopy(self._config)
         req.update(copy.deepcopy(request))
         req["run_id"] = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # how the workers find each other is decided here (see below), never by the client
+        req.pop("distributed_backend", None)
+        req.pop("distributed_url", None)
 
         device = name_to_device(req.get("device", "cuda"))
         req["device"] = device
@@ -515,28 +525,26 @@ class BasicTrainTask(TrainTask):
         context.dataset_type = request["dataset"]
         context.dataloader_type = request["dataloader"]
 
-        name = request["name"]
-        context.output_dir = os.path.join(self._model_dir, name)
+        context.output_dir = self.get_output_dir(request)
         context.cache_dir = os.path.join(context.output_dir, f"cache_{context.run_id}")
         context.events_dir = os.path.join(context.output_dir, f"events_{context.run_id}")
         logger.info(f"Run/Output Path: {context.output_dir}")
 
-        tracking_uri = request.get("tracking_uri", self._tracking_uri)
+        tracking_uri = self._tracking_uri
         if not tracking_uri:
-            tracking_uri = path_to_uri(os.path.join(context.output_dir, "mlruns"))
+            # MLflow >= 3.13 (and MONAI's MLFlowHandler) no longer accept the file store, so use SQLite
+            tracking_uri = path_to_sqlite_uri(os.path.join(context.output_dir, "mlruns.db"))
         experiment_name = request.get("tracking_experiment_name")
         experiment_name = experiment_name if experiment_name else request.get("model")
         run_name = request.get("tracking_run_name")
         run_name = run_name if run_name else f"run_{context.run_id}"
 
-        context.tracking = request.get("tracking", self._tracking)
-        context.tracking = context.tracking[0] if isinstance(context.tracking, list) else context.tracking
+        context.tracking = get_tracking_backend(request, self._tracking)
         context.tracking_uri = tracking_uri
         context.tracking_experiment_name = experiment_name
         context.tracking_run_name = run_name
 
         logger.info(f"Tracking: {context.tracking} ")
-        logger.info(f"Tracking URI: {context.tracking_uri}; ")
         logger.info(f"Tracking Experiment Name: {experiment_name}; Run Name: {run_name}")
 
         if not os.path.exists(context.output_dir):
@@ -603,10 +611,16 @@ class BasicTrainTask(TrainTask):
     def pre_process(self, request, datastore: Datastore):
         return datastore.datalist()
 
+    def get_output_dir(self, request):
+        # "name" can be set by the client; it has to stay a single folder inside the model dir
+        name = request["name"]
+        if not is_plain_filename(name):
+            raise ValueError(f"Invalid name: {name!r} must be a folder name, not a path")
+        return os.path.join(self._model_dir, name)
+
     def get_cache_dir(self, request):
         run_id = request["run_id"]
-        output_dir = os.path.join(self._model_dir, request["name"])
-        return os.path.join(output_dir, f"cache_{run_id}")
+        return os.path.join(self.get_output_dir(request), f"cache_{run_id}")
 
     def cleanup(self, request):
         logger.info("Running cleanup...")

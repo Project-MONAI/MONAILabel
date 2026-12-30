@@ -32,7 +32,7 @@ jobs:
     strategy:
       matrix:
         os: [windows-latest, ubuntu-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python
@@ -42,7 +42,8 @@ jobs:
       - if: runner.os == 'Linux'
         name: Cleanup (Linux only)
         run: |
-          rm -rf /opt/hostedtoolcache
+          # keep the interpreter installed by setup-python; drop the rest of the tool cache to free disk
+          find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
@@ -54,7 +55,7 @@ jobs:
       MONAI_ZOO_AUTH_TOKEN: ${{ github.token }}
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python
@@ -63,7 +64,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          rm -rf /opt/hostedtoolcache
+          # keep the interpreter installed by setup-python; drop the rest of the tool cache to free disk
+          find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --upgrade pip wheel
           pip install -r requirements-dev.txt
@@ -90,7 +92,7 @@ jobs:
       MONAI_ZOO_AUTH_TOKEN: ${{ github.token }}
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -114,10 +116,11 @@ jobs:
           key: ${{ runner.os }}-pip-${{ steps.pip-cache.outputs.datew }}
       - name: Install dependencies
         run: |
-          rm -rf /opt/hostedtoolcache
+          # keep the interpreter installed by setup-python; drop the rest of the tool cache to free disk
+          find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --user --upgrade pip setuptools wheel
-          python -m pip install torch torchvision
+          python -m pip install "torch>=2.6,<2.16" torchvision
       - name: Build Package
         run: |
           ./runtests.sh --clean
@@ -131,8 +134,13 @@ jobs:
 
           # install from wheel
           python -m pip install "$tmp_dir"/monailabel*.whl
-          python -c 'import monailabel; monailabel.print_config()' 2>&1 | grep -iv "unknown"
-          python -c 'import monailabel; print(monailabel.__file__)'
+          # Verify the installed distribution outside the source tree.
+          (
+            cd "$tmp_dir"
+            python -m pip check
+            python -c 'import monailabel; monailabel.print_config(); print(monailabel.__file__)'
+            monailabel --version
+          )
 
           # install test utilities
           python -m pip install pytest
@@ -152,7 +160,7 @@ jobs:
       MONAI_ZOO_AUTH_TOKEN: ${{ github.token }}
     strategy:
       matrix:
-        python-version: ["3.10"]
+        python-version: ["3.11"]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Python
@@ -173,7 +181,8 @@ jobs:
           key: ${{ runner.os }}-pip-${{ steps.pip-cache.outputs.datew }}
       - name: Install dependencies
         run: |
-          rm -rf /opt/hostedtoolcache
+          # keep the interpreter installed by setup-python; drop the rest of the tool cache to free disk
+          find /opt/hostedtoolcache -mindepth 1 -maxdepth 1 ! -name Python -exec rm -rf {} +
           sudo apt-get install openslide-tools -y
           python -m pip install --upgrade pip wheel
           python -m pip install -r docs/requirements.txt

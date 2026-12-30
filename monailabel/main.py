@@ -51,7 +51,8 @@ class Main:
             help="config for the app.  Example: --conf key1 value1 --conf key2 value2",
         )
 
-        parser.add_argument("-i", "--host", default="0.0.0.0", type=str, help="Server IP")
+        host = "0.0.0.0" if settings.MONAI_LABEL_AUTH_ENABLE else "127.0.0.1"
+        parser.add_argument("-i", "--host", default=host, type=str, help=f"Server IP (default: {host})")
         parser.add_argument("-p", "--port", default=8000, type=int, help="Server Port")
 
         parser.add_argument("--uvicorn_app", default="monailabel.app:app", type=str, help="Uvicorn App (<path>:<app>)")
@@ -240,6 +241,13 @@ class Main:
         if args.dryrun:
             return
 
+        if not settings.MONAI_LABEL_AUTH_ENABLE and args.host not in ("127.0.0.1", "::1", "localhost"):
+            logger.warning(
+                "Authentication is disabled. Anyone who can reach %s may read, modify or delete studies. "
+                "Restrict network access or enable MONAI_LABEL_AUTH_ENABLE.",
+                args.host,
+            )
+
         uvicorn.run(
             args.uvicorn_app,
             host=args.host,
@@ -283,7 +291,8 @@ class Main:
             args.studies = os.path.realpath(args.studies)
 
         for arg in vars(args):
-            logger.info(f"USING:: {arg} = {getattr(args, arg)}")
+            value = getattr(args, arg)
+            logger.info(f"USING:: {arg} = {'*****' if arg == 'ssl_keyfile_password' and value else value}")
 
         sensitive = [
             "MONAI_LABEL_DICOMWEB_PASSWORD",
@@ -312,7 +321,8 @@ class Main:
                 os.makedirs(d)
 
         os.environ["PATH"] += os.pathsep + os.path.join(args.app, "bin")
-        os.environ["PYTHONPATH"] = os.environ.get("PYTHONPATH", "") + os.pathsep + os.path.join(args.app)
+        # an empty entry would put the current working directory (possibly the studies folder) on the module path
+        os.environ["PYTHONPATH"] = os.pathsep.join(p for p in (os.environ.get("PYTHONPATH"), args.app) if p)
 
         if args.dryrun:
             export_key = "set " if any(platform.win32_ver()) else "export "

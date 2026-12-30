@@ -107,8 +107,7 @@ class MONAILabelClient:
             )
 
         response = bytes_to_str(response)
-        logger.debug(f"Response: {response}")
-        return json.loads(response)
+        return json.loads(response)  # the access token: not logged
 
     def auth_valid_token(self) -> bool:
         selector = "/auth/token/valid"
@@ -492,6 +491,44 @@ class MONAILabelClientException(Exception):
 
 class MONAILabelUtils:
     @staticmethod
+    def tls_verify():
+        """How the certificate of an https server is checked: True (default), False, or the path of a CA bundle.
+
+        The environment variable MONAI_LABEL_CLIENT_TLS_VERIFY can name a CA certificate file (or directory) for
+        a server with a private or self-signed certificate. "false" skips the check: anyone on the network path
+        can then pose as the server and read or change the credentials, images and labels that are sent.
+        """
+        value = os.environ.get("MONAI_LABEL_CLIENT_TLS_VERIFY", "").strip()
+        if value.lower() in ("", "1", "true", "yes", "on"):
+            return True
+        if value.lower() in ("0", "false", "no", "off"):
+            return False
+        return value
+
+    @staticmethod
+    def https_connection(parsed):
+        verify = MONAILabelUtils.tls_verify()
+        context = ssl.create_default_context()
+        if verify is False:
+            logger.warning("The server certificate is NOT verified (MONAI_LABEL_CLIENT_TLS_VERIFY)")
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        elif verify is not True:
+            if os.path.isdir(verify):
+                context.load_verify_locations(capath=verify)
+            else:
+                context.load_verify_locations(cafile=verify)
+        return http.client.HTTPSConnection(parsed.hostname, parsed.port, context=context)
+
+    @staticmethod
+    def tls_error(server_url, e):
+        return (
+            f"The certificate of {server_url} could not be verified ({e}). For a server with a private or "
+            "self-signed certificate set the environment variable MONAI_LABEL_CLIENT_TLS_VERIFY to its CA "
+            'certificate file (or to "false" to skip the check, which is not safe on an untrusted network).'
+        )
+
+    @staticmethod
     def http_method(method, server_url, selector, body=None, headers=None, content_type=None):
         logging.debug(f"{method} {server_url}{selector}")
 
@@ -503,8 +540,7 @@ class MONAILabelUtils:
         parsed = urlparse(server_url)
         if parsed.scheme == "https":
             logger.debug("Using HTTPS mode")
-            # noinspection PyProtectedMember
-            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, context=ssl._create_unverified_context())
+            conn = MONAILabelUtils.https_connection(parsed)
         else:
             conn = http.client.HTTPConnection(parsed.hostname, parsed.port)
 
@@ -518,7 +554,12 @@ class MONAILabelUtils:
                     content_type = "text/plain"
             headers.update({"content-type": content_type, "content-length": str(len(body))})
 
-        conn.request(method, selector, body=body, headers=headers)
+        try:
+            conn.request(method, selector, body=body, headers=headers)
+        except ssl.SSLCertVerificationError as e:
+            raise MONAILabelClientException(
+                MONAILabelError.SERVER_ERROR, MONAILabelUtils.tls_error(server_url, e)
+            ) from e
         return MONAILabelUtils.send_response(conn)
 
     @staticmethod
@@ -530,10 +571,11 @@ class MONAILabelUtils:
 
         files = [("files", (os.path.basename(f), open(f, "rb"))) for f in files]
         headers = headers if headers else {}
+        verify = MONAILabelUtils.tls_verify()
         response = (
-            requests.post(url, files=files, headers=headers)
+            requests.post(url, files=files, headers=headers, verify=verify)
             if method == "POST"
-            else requests.put(url, files=files, data=fields, headers=headers)
+            else requests.put(url, files=files, data=fields, headers=headers, verify=verify)
         )
         return response.status_code, response.text, None
 
@@ -552,12 +594,16 @@ class MONAILabelUtils:
 
         if parsed.scheme == "https":
             logger.debug("Using HTTPS mode")
-            # noinspection PyProtectedMember
-            conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, context=ssl._create_unverified_context())
+            conn = MONAILabelUtils.https_connection(parsed)
         else:
             conn = http.client.HTTPConnection(parsed.hostname, parsed.port)
 
-        conn.request(method, selector, body, headers)
+        try:
+            conn.request(method, selector, body, headers)
+        except ssl.SSLCertVerificationError as e:
+            raise MONAILabelClientException(
+                MONAILabelError.SERVER_ERROR, MONAILabelUtils.tls_error(server_url, e)
+            ) from e
         return MONAILabelUtils.send_response(conn, content_type)
 
     @staticmethod
@@ -586,7 +632,8 @@ class MONAILabelUtils:
     def save_result(files, tmpdir):
         for name in files:
             data = files[name]
-            result_file = os.path.join(tmpdir, name)
+            # the name is chosen by the server: only its file name part is used, so the file stays inside tmpdir
+            result_file = os.path.join(tmpdir, os.path.basename(str(name).replace("\\", "/")).lstrip(".") or "result")
 
             logging.debug(f"Saving {name} to {result_file}; Size: {len(data)}")
             dir_path = os.path.dirname(os.path.realpath(result_file))
