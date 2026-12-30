@@ -21,7 +21,7 @@ from collections.abc import Iterable
 
 from monailabel.core.evaluation import EvaluationReading, ScoreReading
 from monailabel.core.inspection import Correction
-from monailabel.core.label_agent import LabelWork
+from monailabel.core.label_agent import LabelModelFloor, LabelWork
 from monailabel.core.models import Annotation, Evaluation, ModelRecord, Proposal
 from monailabel.server.storage import Session
 
@@ -234,6 +234,9 @@ def readings(
             proposals,
         )
     floors = {
+        (floor.id, floor.label_id): floor.case_floor
+        for floor in session.list(LabelModelFloor, project_id)
+    } | {
         (work.learner_id, work.label_id): work.case_floor
         for work in session.list(LabelWork, project_id)
         if work.learner_id and work.case_floor

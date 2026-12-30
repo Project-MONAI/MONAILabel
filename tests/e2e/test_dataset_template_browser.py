@@ -45,7 +45,20 @@ def test_template_terms_and_import_choices(tmp_path):
                 page.locator('#workspace nav [data-page="datasets"]').click()
                 page.get_by_role("button", name="Sample datasets", exact=True).click()
                 form = page.locator("#action-form")
-                form.locator('[name="template_id"]').select_option("tnbc-nuclei")
+                dataset = form.locator('[name="template_id"]')
+                use = form.get_by_label("Dataset use")
+                expect(dataset).to_have_value("Task09_Spleen")
+                expect(use).to_have_value("combined")
+                tasks = dataset.locator('option[value^="Task"]')
+                expect(tasks).to_have_count(10)
+                for task in tasks.evaluate_all("options => options.map(o => o.value)"):
+                    use.select_option("pool")
+                    dataset.select_option(task)
+                    expect(use).to_have_value("combined")
+                    expect(form.get_by_label("For annotation")).to_have_value("no")
+                    expect(form.get_by_label("Reserve for evaluation (%)")).to_have_value("20")
+                dataset.select_option("tnbc-nuclei")
+                expect(use).to_have_value("pool")
                 expect(form).to_contain_text("CC BY 4.0")
                 expect(form).to_contain_text("Naylor")
                 expect(form).to_contain_text("11 published patient groups")
@@ -62,8 +75,17 @@ def test_template_terms_and_import_choices(tmp_path):
                 expect(form.locator("#dataset-mask-summary")).to_contain_text(
                     "Review them before training"
                 )
-                form.locator('[name="split"]').select_option("validation")
+                form.locator('[name="split"]').select_option("combined")
+                expect(form.locator("#dataset-import-summary")).to_contain_text(
+                    "20% for evaluation"
+                )
                 form.locator('[name="template_id"]').select_option("kvasir-instrument")
+                expect(form.locator('[name="split"]')).to_have_value("pool")
+                expect(form.locator('option[value="combined"]')).to_have_js_property(
+                    "disabled", True
+                )
+                expect(form.locator('[name="evaluation_percentage"]')).to_be_disabled()
+                form.locator('[name="split"]').select_option("validation")
                 expect(form).to_contain_text("commercial use requires prior written permission")
                 expect(form).to_contain_text("no patient/procedure mapping")
                 expect(form.get_by_role("link", name="List of labels")).to_have_attribute(
@@ -76,6 +98,89 @@ def test_template_terms_and_import_choices(tmp_path):
                 assert not errors
             finally:
                 browser.close()
+    finally:
+        stack.stop_workspace()
+
+
+def test_one_spleen_import_reserves_labeled_cases_for_evaluation(tmp_path, monkeypatch):
+    import gzip
+    import io
+    import tarfile
+
+    import httpx
+    import nibabel as nib
+    import numpy as np
+    from playwright.sync_api import expect, sync_playwright
+
+    from monailabel.client.client import Client
+
+    path = tmp_path / "spleen.tar"
+    with tarfile.open(path, "w") as archive:
+
+        def add(name, data):
+            info = tarfile.TarInfo("Task09_Spleen/" + name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+
+        add("dataset.json", b'{"labels":{"0":"background","1":"spleen"}}')
+        for i in range(5):
+            for folder, value in [("imagesTr", i + 1), ("labelsTr", 1)]:
+                values = np.full((8, 9, 10), value, dtype=np.int16)
+                image = nib.Nifti1Image(values, np.eye(4))
+                add(f"{folder}/spleen_{i}.nii.gz", gzip.compress(image.to_bytes()))
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        downloads = stack.app.state.services.dataset_templates.downloads
+        monkeypatch.setattr(downloads, "fetch", lambda *_: path)
+        with httpx.Client(base_url=stack.url) as http, sync_playwright() as playwright:
+            client = Client(http=http)
+            account = {"username": stack.username, "password": stack.password}
+            client.post("/api/auth/setup", account)
+            pid = client.post("/api/projects", {"name": "Spleen"})["id"]
+            prefix = f"/api/projects/{pid}"
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            assert page.request.post(stack.url + "/api/auth/login", data=account).ok
+            page.goto(stack.url + f"/datasets?project={pid}")
+            page.get_by_role("button", name="Sample datasets", exact=True).click()
+            form = page.locator("#action-form")
+            expect(form.get_by_label("Dataset use")).to_have_value("combined")
+            form.get_by_label("Dataset use").select_option("pool")
+            form.get_by_label("What to import").select_option("test")
+            form.get_by_label("Dataset use").select_option("combined")
+            expect(form.get_by_label("For annotation")).to_have_value("no")
+            expect(form.locator('option[value="test"]')).to_have_js_property("disabled", True)
+            share = form.get_by_label("Reserve for evaluation (%)")
+            expect(share).to_have_value("20")
+            summary = form.locator("#dataset-import-summary")
+            expect(summary).to_contain_text("4 images for annotation")
+            expect(summary).to_contain_text("1 image for evaluation")
+            submit = form.get_by_role("button", name="Import samples")
+            share.fill("100")
+            expect(submit).to_be_disabled()
+            share.fill("30")
+            expect(summary).to_contain_text("2 images for evaluation")
+            form.get_by_text("Advanced options", exact=True).click()
+            form.get_by_label("Number of samples").fill("1")
+            expect(submit).to_be_disabled()
+            form.get_by_label("How much to import").select_option("all")
+            expect(summary).to_contain_text("70% for annotation")
+            with page.expect_response("**/dataset-imports") as response:
+                submit.click()
+            job = response.value.json()
+            result = client.wait(job["id"])
+            assert len(client.get(prefix + "/jobs")) == 1
+            assert not result["failed"]
+            assert len(result["annotation_asset_ids"]) == 3
+            assert len(result["evaluation_asset_ids"]) == 2
+            assets = client.get(prefix + "/assets")
+            assert len(assets) == 5
+            assert all(bool(a["annotation_id"]) == (a["split"] == "validation") for a in assets)
+            decisions = client.get(prefix + "/decisions")
+            assert len(decisions) == 2 and all(d["verdict"] == "accepted" for d in decisions)
+            browser.close()
     finally:
         stack.stop_workspace()
 

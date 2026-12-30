@@ -294,6 +294,20 @@ test("a stopped batch and a dataset import count one annotation, case and mask a
   );
 });
 
+test("a combined import reports actual case counts and failed cases", () => {
+  assert.equal(
+    datasetImported({
+      evaluation_percentage: 20,
+      annotation_asset_ids: ["a", "b", "c"],
+      evaluation_asset_ids: ["d"],
+      annotation_ids: ["x"],
+      evaluation_annotation_ids: ["x"],
+      failed: [{}],
+    }),
+    "Dataset import finished: 3 cases for annotation, 1 case for evaluation only, 1 failed.",
+  );
+});
+
 test("a sample's group is shown as a person named it, never as a storage key", () => {
   assert.equal(groupName("patient-07"), "patient-07");
   assert.equal(groupName("spleen_10"), "spleen_10");

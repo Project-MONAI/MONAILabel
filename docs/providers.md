@@ -13,6 +13,8 @@ In **Models → Annotation**, choose **Details** on a hosted model's card to ope
 
 For the NVIDIA gateway, select **NVIDIA gateway → Open NVIDIA Inference Hub** in the model form or [open Inference Hub](https://inference.nvidia.com/) directly. Sign in with NVIDIA SSO. MONAI Label uses `https://inference-api.nvidia.com/v1/models` to list models available to the key.
 
+For Claude through NVIDIA, open **Add model → Use a hosted vision model → NVIDIA gateway**. The picker includes Claude Sonnet 5.6 and Opus 5.6 when the account lists a compatible route. A route listed only in `completion` mode is excluded. Connections added here are separate from the Claude Fable preset. To use one for a label, choose it under [**New label → Advanced → Hosted vision**](agents.md#going-on-by-itself).
+
 Alternatively, save an encrypted project key in the import form. Rotate it under **Models → API keys**. Imported models retain their endpoint and credential reference. Names must be unique within the project; duplicate connections are marked **Already added**.
 
 Discovery requires image input and structured annotation output. NVIDIA shows the two newest versions per family, keeping hosting routes separate. Project managers can import from the catalog. A workspace administrator can use **Connect another vision API** with an explicit endpoint and model ID or connect a segmentation service. Annotation models are independent of the [conversation coordinator](coordinator.md).
@@ -95,6 +97,8 @@ Connect a deployed [image-segmentation endpoint](https://huggingface.co/docs/inf
 | Anthropic Messages | PNG image blocks and `output_config.format` at `/v1/messages` | `max_tokens` |
 
 `max_output_tokens` in model configuration maps to the field above. `reasoning_effort` is supported only by compatible adapters; Anthropic rejects GPT-specific settings. Gemini uses `max_tokens` at `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
+
+For Bedrock Claude routes using Chat Completions, the adapter expresses unsupported numeric, length and array limits in schema descriptions. MONAI Label enforces the original limits when it reads the result. See the [Bedrock structured output requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html).
 
 For Gemini model IDs, including gateway routes, array upper limits are sent as schema descriptions instead of `maxItems` constraints. Large nested array limits can cause Gemini to reject an otherwise valid request with HTTP 400. MONAI Label still validates the full contract locally, including the maximum of 64 polygons and 512 points per polygon. See [Google's schema complexity guidance](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/capabilities/control-generated-output#considerations).
 

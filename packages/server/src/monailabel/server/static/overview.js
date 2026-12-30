@@ -22,7 +22,7 @@ import {
 } from "./ui.js";
 import { generatedMasks } from "./agents.js";
 import { projectAgents, runningRows } from "./agent-page.js";
-import { runState } from "./agent-parts.js";
+import { labelFinished } from "./agent-parts.js";
 import { agentEntry } from "./label-agent.js";
 import { labelsCard } from "./project-labels.js";
 
@@ -146,9 +146,7 @@ function recommendations(state, accepted) {
   // The runs that are under way, as the Agents page shows them, in short.
   const rows = runningRows(state, agents, true);
   // A label with a row above is not said again under New label.
-  const ended = (state.labelAgents || []).filter(
-    (item) => runState(item).tone === "done",
-  );
+  const ended = (state.labelAgents || []).filter(labelFinished);
   const actions = agents
     .map((agent) =>
       agent.key === "label"

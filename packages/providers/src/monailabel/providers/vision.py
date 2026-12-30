@@ -83,10 +83,15 @@ def vision_request(
 ) -> dict[str, Any]:
     if not config.model:
         raise DomainError("The vision provider requires an explicit model ID.")
-    if config.model.rsplit("/", 1)[-1].startswith("gemini-"):
+    model = config.model.rsplit("/", 1)[-1]
+    if model.startswith("gemini-"):
         # Direct Gemini and gateway routes share this schema restriction. The original
         # contracts still enforce every limit when parsing the returned annotation.
         specification = {**specification, "schema": gemini_schema(specification["schema"])}
+    elif provider == "openai-chat-polygons" and model.startswith("bedrock-claude-"):
+        # The gateway speaks Chat Completions, but Bedrock validates Claude's
+        # schema subset. Keep all bounds in the local response validators.
+        specification = {**specification, "schema": anthropic_schema(specification["schema"])}
     encoded = [base64.b64encode(image).decode() for image in images]
     urls = ["data:image/png;base64," + content for content in encoded]
     if provider == "anthropic-polygons":

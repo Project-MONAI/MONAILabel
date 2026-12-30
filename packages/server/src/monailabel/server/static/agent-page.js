@@ -36,6 +36,7 @@ import {
   jobRow,
   jobState,
   labelCells,
+  labelFinished,
   labelDot,
   labelRow,
   pill,
@@ -173,7 +174,7 @@ export function projectAgents(state, accepted = false) {
           need(volumes, "3D volumes in this project"),
           need(manager, "A manager of this project to start it"),
         ],
-        sends: "Nothing where a local model of the project segments the label. For a label that none segments yet, slices go to the host of a hosted vision model, each time under a manager’s approval.",
+        sends: "Local annotation stays on this server. Hosted annotation and mask checks send slices to the vision model in Advanced. A manager approves each step or allows automatic sharing with that model and endpoint.",
         ready: started.length
           ? `${counted(started.length, "label")} started`
           : "Ready",
@@ -416,17 +417,41 @@ export async function agentDetail(state, api) {
   const [status, record] = manager
     ? await Promise.all([api(base), api(`${base}/record`)])
     : [null, null];
-  // The cases are read while their part of the page is open.
+  // Older servers don't mark independent references in the label-wide record.
+  // For mixed datasets, use the server's own patient-group assignments.
+  const needsMembership =
+    status?.cases.evaluation_only &&
+    record.corrections.some((c) => c.evaluation_only == null) &&
+    (!state.agentTab || ["overview", "activity"].includes(state.agentTab));
   const cases =
-    manager && state.agentTab === "cases"
+    manager && (state.agentTab === "cases" || needsMembership)
       ? await api(`${base}/cases`).catch(() => null)
       : null;
+  let runRecord = record;
+  if (needsMembership) {
+    const included = new Set(
+      (cases || [])
+        .filter((c) => c.membership !== "evaluation_only")
+        .map((c) => c.asset_id),
+    );
+    runRecord = {
+      ...record,
+      corrections: record.corrections.filter((c) => included.has(c.asset_id)),
+    };
+  }
   const job = (status?.agent || chosen.item).job;
   // An account that may not read the log is shown the progress without it.
   const log = job
     ? await api(`/jobs/${job.id}/logs?limit=${LOG_LINES}`).catch(() => null)
     : null;
-  return { key: chosen.key, status, record, cases, job: job?.id || null, log };
+  return {
+    key: chosen.key,
+    status,
+    record: runRecord,
+    cases,
+    job: job?.id || null,
+    log,
+  };
 }
 
 // The runs that are not finished, as rows. `compact` is how Overview shows them.
@@ -473,7 +498,7 @@ function agentCard(state, agent) {
 function catalogue(state, agents) {
   const auto = agents.find((agent) => agent.key === "label");
   const labels = (state.labelAgents || []).filter(
-    (item) => runState(item).tone !== "done",
+    (item) => !labelFinished(item),
   ).length;
   const columns = agentGroups
     .map(
@@ -503,7 +528,7 @@ function finished(state) {
     .slice(0, FINISHED)
     .map((job) => jobCells(state, job, true));
   const labels = (state.labelAgents || [])
-    .filter((item) => runState(item).tone === "done")
+    .filter(labelFinished)
     .map((item) => labelCells(item));
   const rows = [...labels, ...jobs].slice(0, FINISHED);
   if (!rows.length) return "";

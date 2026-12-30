@@ -481,11 +481,14 @@ def test_every_route_is_a_managers_whatever_its_method(http, client, lab):
     made = lab(volumes=2)
     routes = sorted((method, route.path) for route in router.routes for method in route.methods)
     assert routes == [
+        ("DELETE", LABEL_AGENT),
         ("GET", LABEL_AGENT),
         ("GET", LABEL_AGENT + "/cases"),
         ("GET", LABEL_AGENT + "/record"),
         ("POST", LABEL_AGENT + "/preview"),
+        ("POST", LABEL_AGENT + "/resume"),
         ("POST", LABEL_AGENT + "/run"),
+        ("POST", LABEL_AGENT + "/stop"),
         ("PUT", LABEL_AGENT + "/settings"),
     ]
     other = client.post(
@@ -516,13 +519,13 @@ def test_every_route_is_a_managers_whatever_its_method(http, client, lab):
     # Reading a label's status is refused too: it lists held-out cases and model scores.
     for name in ("annotator", "reviewer", "both", "elsewhere"):
         sign_in(http, name)
-        assert answers() == [403] * 6, name
+        assert answers() == [403] * len(routes), name
     http.post("/api/auth/logout")
-    assert answers() == [401] * 6
+    assert answers() == [401] * len(routes)
     assert made.store.change_version(made.pid) == before
     sign_in(http, "manager")
     # A manager gets through to the routes: the reads answer, the empty bodies are refused.
-    assert answers() == [200, 200, 200, 422, 422, 422]
+    assert answers() == [200 if method == "GET" else 422 for method, _ in routes]
     assert made.status()["step"] == "start"
     assert made.settings(train_at=6)["train_at"] == 6
     assert made.preview("start")["blocker"] is None
@@ -796,6 +799,8 @@ def test_start_creates_the_training_setup_and_places_every_patient_group_first(l
         "project_id": made.pid,
         "label_id": SPLEEN,
         "treat_as_new": False,
+        "batch_size": 5,
+        "paused": False,
         "train_at": 10,
         "held_out_percent": 20,
         "retrain_growth_percent": 50,
@@ -815,6 +820,8 @@ def test_start_creates_the_training_setup_and_places_every_patient_group_first(l
         "continues": True,
         "continues_by": None,
         "continues_at": None,
+        "vision_model_id": None,
+        "sends_target": None,
         "sends": False,
         "sends_by": None,
         "sends_at": None,
@@ -843,8 +850,7 @@ def test_start_creates_the_training_setup_and_places_every_patient_group_first(l
         "round by round until every case has a mask: it makes the first annotations, waits for "
         "the review, trains at 10 accepted patient groups and compares the trained version on "
         "held-out cases. It says how that version scored and does not change which model is "
-        "used: people choose. A step that sends images waits for a manager’s approval of the "
-        "host."
+        "used: people choose. A manager must approve the model and endpoint before images are sent."
     )
     assert (plan["leaves"], plan["remote"], plan["destinations"]) == (NOTHING_LEAVES, False, [])
     assert (plan["blocker"], plan["held_out"], plan["route"]) == (None, 3, "known")
@@ -2904,7 +2910,8 @@ def test_a_mask_keeps_its_beginning_through_the_changes_that_people_make(http, l
     assert made.preview("compare")["sentence"] == every
 
 
-def test_promotion_rechecks_the_labels_current_case_floor(lab):
+@pytest.mark.parametrize("delete_run", [False, True])
+def test_promotion_rechecks_the_labels_current_case_floor(lab, delete_run):
     made = lab(volumes=12)
     made.start(min_held_out=3)
     made.shift = {made.specialist.id: 2}
@@ -2925,6 +2932,18 @@ def test_promotion_rechecks_the_labels_current_case_floor(lab):
     assert "lowest held-out Dice (0.571)" in refused.json()["detail"]
     assert made.store.get(Project, made.pid) == project
     assert made.store.list(Promotion, made.pid) == []
+    if delete_run:
+        settings = made.status()["settings"]
+        made.client.request(
+            "DELETE",
+            made.agent(),
+            {"base_version": settings["version"], "learner_id": settings["learner_id"]},
+        )
+        # A new run cannot relax the promotion rule on the previous model.
+        made.start(case_floor=0)
+        repeated = made.http.post(made.prefix + "/promote", json=request)
+        assert repeated.status_code == 422 and repeated.json() == refused.json()
+        return
     made.settings(case_floor=4 / 7)
     assert made.client.post(made.prefix + "/promote", request)["model_id"] == model.id
     assert made.store.get(Evaluation, evaluation.id) == evaluation
@@ -4244,6 +4263,20 @@ def test_auto_accept_holds_only_while_the_account_that_turned_it_on_manages_the_
     switch_on(made)
     assert made.status()["auto_accept_by"] == "owner"
     assert made.preview("check")["blocker"] is None
+
+
+def test_label_record_distinguishes_independent_references_from_run_acceptances(lab):
+    made = lab(volumes=5)
+    (independent,) = made.add(1, split="validation")
+    made.accept(independent["id"])
+    made.start()
+    _, training = made.places()
+    made.accept(training[0])
+    assert [(c["asset_id"], c["evaluation_only"]) for c in made.record()["corrections"]] == [
+        (independent["id"], True),
+        (training[0], False),
+    ]
+    assert made.status()["cases"]["accepted"]["total"] == 1
 
 
 def test_the_record_keeps_what_a_label_cost_and_what_it_produced(lab):

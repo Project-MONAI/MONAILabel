@@ -587,6 +587,10 @@ limitations under the License.
 }
 .run-head .toolbar {
   flex: none;
+  max-width: 100%;
+}
+.run-rules [data-action="agent-batch-size"] {
+  margin-top: 10px;
 }
 /* Going on by itself is a switch, and looks like one. */
 .run-head .label-going-switch input {
@@ -776,6 +780,7 @@ limitations under the License.
 }
 .pipe-node {
   position: relative;
+  z-index: 1;
   display: grid;
   place-items: center;
   width: 28px;
@@ -908,7 +913,7 @@ limitations under the License.
     "happened happened made";
   gap: 14px;
   margin: 14px 0 0;
-  align-items: start;
+  align-items: stretch;
 }
 .run-cards.few {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1396,7 +1401,7 @@ limitations under the License.
 .run-settings {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: 14px;
 }
 .run-settings .kv dd {

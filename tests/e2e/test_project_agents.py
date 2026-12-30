@@ -1135,6 +1135,107 @@ PASSED = {
 }
 
 
+def test_new_label_selects_a_vision_model_on_a_shared_gateway(tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    from monailabel.providers.catalog import SERVICES
+
+    stack = VideoStack(tmp_path, tmp_path)
+    stack.start_workspace()
+    try:
+        with httpx.Client(base_url=stack.url) as http, sync_playwright() as playwright:
+            client = Client(http=http)
+            account = {"username": stack.username, "password": stack.password}
+            client.post("/api/auth/setup", account)
+            pid = client.post(
+                "/api/projects",
+                {
+                    "name": "Abdomen",
+                    "labels": [{"id": 0, "name": "Background"}, {"id": 1, "name": "Spleen"}],
+                },
+            )["id"]
+            prefix = "/api/projects/" + pid
+            path = prefix + "/labels/1/agent"
+            image = nib.Nifti1Image(slab(0), np.eye(4))
+            assert (
+                http.post(
+                    prefix + "/assets/upload",
+                    params={"name": "scan.nii.gz"},
+                    content=gzip.compress(image.to_bytes()),
+                ).status_code
+                == 201
+            )
+            # No keys or inference. Only the connection metadata is used in this dialog.
+            with stack.app.state.services.store.transaction() as session:
+                for name in ("Vision A", "Vision B"):
+                    session.insert(
+                        ModelRecord(
+                            project_id=pid,
+                            name=name,
+                            provider="openai-chat-polygons",
+                            label_ids=[0],
+                            config={"url": SERVICES["nvidia"].inference_url, "model": name},
+                        )
+                    )
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.set_default_timeout(7000)
+            assert page.request.post(stack.url + "/api/auth/login", data=account).ok
+            page.goto(stack.url + "/agents?agent=label&project=" + pid)
+            page.get_by_role("button", name="Start for a label").click()
+            form = page.locator("#action-form")
+            # Confirm the model with Start, keeping every later step manual.
+            form.locator('[name="continues"]').uncheck()
+            form.locator(".label-settings summary").click()
+            panel = form.locator(".label-sends")
+            model = panel.get_by_role("combobox", name="Vision model", exact=True)
+            save = form.get_by_role("button", name="Save settings")
+            expect(save).to_have_count(0)
+            expect(form).not_to_contain_text("Save settings")
+            allow = panel.locator('[name="sends"]')
+            confirm = panel.locator('[name="confirm_sends"]')
+            expect(panel).to_contain_text("NVIDIA gateway")
+            expect(panel).to_contain_text("inference-api.nvidia.com")
+            expect(allow).not_to_be_checked()
+            expect(confirm).to_be_hidden()
+            allow.check()
+            confirm.check()
+            model.select_option(label="Vision B")
+            expect(allow).not_to_be_checked()
+            expect(confirm).to_be_hidden()
+            allow.check()
+            expect(confirm).not_to_be_checked()
+            expect(panel).to_contain_text("Vision B at inference-api.nvidia.com")
+            for width in (390, 1280):
+                page.set_viewport_size({"width": width, "height": 900})
+                assert panel.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            confirm.check()
+            assert not client.get(path)["sharing_approved"]
+            start = form.get_by_role("button", name="Start New label")
+            expect(start).to_be_enabled()
+            start.scroll_into_view_if_needed()
+            page.locator("#dialog").screenshot(path=tmp_path / "start-advanced.png")
+            start.click()
+            expect(form.locator('.label-steps [aria-current="step"]')).to_have_text(
+                "First annotations"
+            )
+            form.locator(".label-settings summary").click()
+            expect(save).to_be_visible()
+            expect(panel).to_contain_text("Approved by")
+            current = client.get(path)
+            assert current["sharing_approved"] and current["hosted"]["name"] == "Vision B"
+            model.select_option(label="Vision A")
+            expect(panel).to_contain_text("revokes the previous approval")
+            save.click()
+            expect(panel).to_contain_text("Automatic sharing is off")
+            current = client.get(path)
+            assert not current["settings"]["sends"] and current["hosted"]["name"] == "Vision A"
+            assert not client.get(prefix + "/jobs")
+            browser.close()
+    finally:
+        stack.stop_workspace()
+
+
 def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
     tmp_path, monkeypatch, advice_endpoint
 ):
@@ -1291,14 +1392,18 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                 )
                 # The known route: the specialist makes the first annotations here.
                 expect(form.locator(".label-route")).to_have_text(
-                    'VISTA3D supports "Spleen" and makes its first annotations on this server.'
+                    "First annotations · VISTA3D (local)"
                 )
                 switch = form.get_by_role("switch", name="Treat as a new label")
                 expect(switch).not_to_be_checked()
                 expect(form.locator(".label-override-state")).to_have_text(
-                    "Off. Turn it on to leave VISTA3D out and make the first annotations with "
-                    "a hosted vision model’s help."
+                    "Skips VISTA3D for annotation and comparison."
                 )
+                switch.check()
+                expect(form.locator(".label-route")).to_contain_text("Stand-in vision at 127.0.0.1")
+                expect(submit).to_be_enabled()
+                assert not client.get(agent)["settings"]["treat_as_new"]
+                switch.uncheck()
                 expect(steps.locator("li")).to_have_text(
                     [
                         "Start",
@@ -1310,15 +1415,15 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                     ]
                 )
                 expect(current).to_have_text("Start")
-                expect(form.locator(".label-step-sentence")).to_have_text(
-                    'Start New label for "Spleen". It creates the training setup and chooses '
-                    "the held-out patient groups, which a person always reviews."
-                )
-                expect(plan).to_contain_text(
-                    'Creates the training setup "Spleen local model" (U-Net) and holds out 2 '
-                    "of 10 patient groups to score it."
-                )
-                expect(plan).to_contain_text("Nothing leaves this server.")
+                expect(form.locator(".label-step-sentence")).to_be_hidden()
+                expect(plan.locator("strong")).to_have_text("Spleen local model")
+                expect(plan.locator(".chip")).to_have_text("U-Net")
+                expect(plan).to_contain_text("2 of 10 patient groups")
+                expect(plan).to_contain_text("No images sent at Start.")
+                expect(plan.locator("details ul")).to_be_hidden()
+                plan.get_by_text("Training details").click()
+                expect(plan.locator("details ul")).to_contain_text("1 epoch of 1 step")
+                plan.get_by_text("Training details").click()
                 # Settings stay closed until a manager opens them, and the record too.
                 assert form.locator("details.label-settings").get_attribute("open") is None
                 assert form.locator("details.label-record").get_attribute("open") is None
@@ -1332,6 +1437,7 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                 expect(current).to_have_text("First annotations")
                 held = client.get(agent)["held_out_assets"]
                 assert len(held) == 2
+                expect(form.locator('[name="limit"]')).to_have_attribute("placeholder", "5")
                 form.locator('[name="limit"]').fill("6")
                 expect(plan).to_contain_text("6 cases · 2 held out")
                 expect(plan).to_contain_text("Nothing leaves this server.")
@@ -1351,13 +1457,24 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                 expect(plan).to_contain_text("Nothing is accepted or submitted.")
                 settings = form.locator("details.label-settings")
                 settings.locator("summary").click()
+                expect(settings.locator('[name="batch_size"]')).to_have_value("5")
+                settings.locator('[name="batch_size"]').fill("10")
                 settings.locator('[name="train_at"]').fill("4")
                 settings.locator('[name="min_held_out"]').fill("2")
                 # The floor for each held-out case is a setting beside the pooled one.
                 floor = settings.get_by_label("Dice every held-out case needs")
                 expect(floor).to_have_value("0.7")
                 floor.fill("0.6")
-                settings.locator('[name="auto_accept"]').check()
+                slices = settings.locator('[name="check_slices"]')
+                auto = settings.locator('[name="auto_accept"]')
+                expect(slices).to_have_value("few")
+                auto.check()
+                expect(slices).to_be_disabled()
+                expect(slices).to_have_value("every")
+                auto.uncheck()
+                expect(slices).to_be_enabled()
+                expect(slices).to_have_value("few")
+                auto.check()
                 save = settings.get_by_role("button", name="Save settings")
                 save.click()
                 # Without its confirmation the setting stays off, and the page says why.
@@ -1370,6 +1487,10 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                 assert not advice_endpoint.calls
                 settings.locator('[name="confirm_auto_accept"]').check()
                 save.click()
+                expect(settings.locator("[data-settings-status]")).to_have_text("Settings saved.")
+                expect(slices).to_be_disabled()
+                expect(slices).to_have_value("every")
+                assert client.get(agent)["settings"]["check_slices"] == "few"
                 expect(settings).to_contain_text("On since ")
                 expect(settings).to_contain_text(f"(UTC), turned on by {stack.username}.")
                 saved = client.get(agent)["settings"]
@@ -1379,6 +1500,7 @@ def test_new_label_takes_a_label_to_a_local_model_on_both_routes(
                     2,
                 )
                 assert saved["case_floor"] == 0.6
+                assert saved["batch_size"] == 10
                 settings.locator("summary").click()
                 # The preview now says what auto-accept does, and what it costs.
                 expect(plan).to_contain_text("6 cases · 48 slices · up to 72 images")
@@ -2155,7 +2277,7 @@ def test_new_label_adds_the_first_label_of_a_project(tmp_path, monkeypatch):
                 expect(choice.locator("option")).to_have_text(["Spleen", "Add a label…"])
                 expect(choice).to_have_value("1")
                 expect(name).to_have_count(0)
-                expect(form.locator(".label-route")).to_contain_text('"Spleen"')
+                expect(form.locator(".label-route")).to_contain_text("Annotate by hand")
                 expect(form.locator('.label-steps [aria-current="step"]')).to_have_text("Start")
                 expect(submit).to_have_text("Start New label")
                 expect(form.locator(".label-record")).to_be_visible()
@@ -2181,12 +2303,55 @@ def test_new_label_adds_the_first_label_of_a_project(tmp_path, monkeypatch):
                 # Back on the label, its start is confirmed like any other step.
                 choice.select_option("1")
                 expect(submit).to_have_text("Start New label")
-                expect(plan).to_contain_text("After that New label goes on by itself")
+                expect(plan.locator(".label-start")).to_contain_text("Automatic")
+                batch = form.get_by_role("spinbutton", name="Cases per batch")
+                expect(batch).to_have_value("5")
+                batch.fill("")
+                batch.press_sequentially("10")
+                expect(plan.locator(".label-start")).to_contain_text("Up to 10 cases")
+                form.locator("details.label-settings summary").click()
+                expect(
+                    form.get_by_role(
+                        "checkbox", name="Automatically fix flagged mask errors", exact=True
+                    )
+                ).to_be_checked()
+                form.locator('[name="train_at"]').fill("3")
+                form.locator("details.label-settings summary").click()
+                mode = form.locator('[name="continues"]')
+                mode.uncheck()
+                expect(plan).to_contain_text("Confirm each step")
+                mode.check()
+                expect(plan).to_contain_text("Automatic")
+                expect(plan).to_contain_text("3 accepted groups")
+                expect(batch).to_have_value("10")
+                agent = prefix + "/labels/1/agent"
+                assert client.get(agent)["settings"]["batch_size"] == 5
+                assert client.get(agent)["settings"]["train_at"] == 10
+                dialog.screenshot(path=tmp_path / "new-label-batch.png")
+                recipe = form.get_by_role("combobox", name="Training model")
+                modality = form.locator('[name="modality"]')
+                expect(modality).to_be_hidden()
+                recipe.select_option("nnunet-v2")
+                expect(plan).to_contain_text("Choose CT or MRI")
+                expect(submit).to_be_disabled()
+                modality.select_option("CT")
+                expect(plan.locator(".chip")).to_have_text("nnU-Net v2 · CT")
+                expect(submit).to_be_enabled()
+                dialog.screenshot(path=tmp_path / "nnunet-start.png")
+                page.set_viewport_size({"width": 390, "height": 844})
+                assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth + 1")
+                plan.locator(".label-start").screenshot(path=tmp_path / "batch-preview-mobile.png")
+                page.set_viewport_size({"width": 1536, "height": 864})
+                recipe.select_option("monai-unet")
+                expect(modality).to_be_hidden()
+                expect(plan.locator(".chip")).to_have_text("U-Net")
                 submit.click()
                 expect(form.locator('.label-steps [aria-current="step"]')).to_have_text(
                     "First annotations"
                 )
                 assert len(client.get(prefix + "/learners")) == 1
+                assert client.get(agent)["settings"]["batch_size"] == 10
+                assert client.get(agent)["settings"]["train_at"] == 3
                 # From here it goes on by itself, under the manager who confirmed Start.
                 # This project has no model that could make a first annotation, so it
                 # waits for a manager and says what is missing instead of offering a step.
@@ -2346,6 +2511,17 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                 # The run as a row: on the Agents page, and in short on the overview.
                 going_row = page.locator('.agent-list .run-row[data-run="label-1"]')
 
+                def check_rows(grid, expected):
+                    # Cards in a row share both edges even when only one has a chart.
+                    boxes = section.locator(f"{grid} > .run-card").evaluate_all(
+                        "cards => cards.map(c => [c.offsetTop, c.offsetHeight])"
+                    )
+                    rows = {}
+                    for top, height in boxes:
+                        rows.setdefault(top, []).append(height)
+                    assert [len(rows[top]) for top in sorted(rows)] == expected
+                    assert all(len(set(heights)) == 1 for heights in rows.values()), rows
+
                 def my_work():
                     page.locator('nav [data-page="work"]').click()
                     expect(page.locator("#page-title")).to_have_text("My Work")
@@ -2383,14 +2559,17 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                 expect(current).to_have_text("Start")
                 expect(switch).to_be_checked()
                 expect(said).to_have_text("On. After Start, New label goes on by itself.")
-                expect(plan).to_contain_text(
-                    "After that New label goes on by itself, round by round until every case "
-                    "has a mask: it makes the first annotations, waits for the review, trains "
-                    "at 4 accepted patient groups"
+                expect(plan.locator(".label-start dd")).to_have_text(
+                    [
+                        "Automatic",
+                        "Up to 5 cases",
+                        "2 of 10 patient groups",
+                        "4 accepted groups",
+                        "Human review",
+                        "Approval required",
+                    ]
                 )
-                expect(plan).to_contain_text(
-                    "A step that sends images waits for a manager’s approval of the host."
-                )
+                dialog.screenshot(path=tmp_path / "start-preview.png")
                 submit.click()
                 # Started. No step is offered for confirmation: it says what it will do.
                 expect(current).to_have_text("First annotations")
@@ -2478,16 +2657,50 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                 expect(section.locator('.run-tab[data-tab="settings"]')).to_contain_text(
                     "4 accepted patient groups"
                 )
+                check_rows(".run-settings", [2, 2])
                 section.locator('.run-tabs [data-id="overview"]').click()
                 expect(section.locator("#run-cases-title")).to_be_visible()
                 page.screenshot(path=tmp_path / "going-agents.png", full_page=True)
-                for width in (390, 1536):
+                for width, rows in [(390, [1] * 5), (1024, [2, 1, 2]), (1920, [3, 2])]:
                     page.set_viewport_size({"width": width, "height": 864})
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    check_rows(".run-cards", rows)
                 # The address names the label, so a link to it opens the page on it.
                 page.goto(stack.url + "/agents?agent=label-1&project=" + project)
                 expect(page.locator("#page-title")).to_contain_text("New label · Spleen")
                 expect(section.locator('[name="continues"]')).to_be_checked()
+                section.get_by_role("button", name="Change batch size").click()
+                size = form.get_by_role("spinbutton", name="Cases per batch")
+                expect(size).to_have_value("5")
+                size.fill("2")
+                expect(form.locator("[data-batch-estimate]")).to_have_text(
+                    "About 3 rounds for the remaining 5 cases."
+                )
+                size.fill("10")
+                dialog.screenshot(path=tmp_path / "batch-size.png")
+                submit.click()
+                expect(dialog).not_to_be_visible()
+                expect(section.locator(".run-rules")).to_contain_text("Up to 10")
+                assert client.get(agent)["settings"]["min_held_out"] == 2
+                section.get_by_role("button", name="Stop run").click()
+                expect(dialog).to_contain_text("Spleen")
+                submit.click()
+                expect(state).to_have_text("Stopped")
+                page.set_viewport_size({"width": 390, "height": 844})
+                expect(section.get_by_role("button", name="Resume run")).to_be_visible()
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                page.screenshot(path=tmp_path / "stopped-mobile.png")
+                page.set_viewport_size({"width": 1920, "height": 864})
+                assert look() is None
+                page.locator('nav [data-page="agents"]').click()
+                expect(listed.locator('.run-row[data-run="label-1"]')).to_have_count(0)
+                stopped = listed.locator('.finished-runs [data-run="label-1"]')
+                expect(stopped).to_contain_text("Stopped")
+                stopped.get_by_role("button", name="Open").click()
+                section.get_by_role("button", name="Resume run").click()
+                submit.click()
+                expect(state).to_have_text("Waiting for review")
+                expect(section.locator(".handoff")).to_contain_text("5 generated masks")
                 # The overview shows the run as a row, in short, and says it once.
                 overview()
                 expect(going_row).to_contain_text("New label · Spleen")
@@ -2514,11 +2727,20 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                     timeout=15000,
                 )
                 expect(row.locator('.run-tabs [data-id="model"] b')).to_have_text("1")
+                check_rows(".run-cards", [3, 2])
                 version = next(
                     m for m in client.get(prefix + "/models") if m["provider"] == "monai-unet"
                 )
                 assert version["id"] not in client.get(prefix)["defaults"].values()
                 page.screenshot(path=tmp_path / "going-compared.png", full_page=True)
+                section.locator('.run-made [data-id="accepted"]').click()
+                expect(section.locator('.case-chips [aria-pressed="true"]')).to_have_text(
+                    "Accepted5"
+                )
+                expect(section.locator(".case-table tbody tr")).to_have_count(5)
+                section.locator('.run-tabs [data-id="overview"]').click()
+                section.get_by_role("button", name="All cases", exact=True).click()
+                expect(section.locator(".case-table tbody tr")).to_have_count(10)
 
                 # The version is a model of the project like any other: Generate masks
                 # offers it by name.
@@ -2611,6 +2833,8 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                 expect(guest.locator("#page-title")).to_contain_text("New label · Spleen")
                 mine = guest.locator('.run[data-agent="label-1"]')
                 expect(mine).to_contain_text("1 submitted case")
+                expect(mine.get_by_role("button", name="Delete run")).to_have_count(0)
+                expect(mine.get_by_role("button", name="Stop run")).to_have_count(0)
                 expect(mine.get_by_role("button", name=re.compile("Inspect"))).to_have_count(0)
                 expect(
                     mine.locator('[name="continues"], .run-tabs, [data-action="agent-label"]')
@@ -2618,6 +2842,22 @@ def test_new_label_goes_on_by_itself_and_my_work_follows_it(tmp_path, monkeypatc
                 mine.locator(".handoff").get_by_role("button", name="Review 1 case").click()
                 expect(guest.locator("#page-title")).to_have_text("Reviews")
                 other.close()
+                agents()
+                delete = section.get_by_role("button", name="Delete run")
+                delete.click()
+                expect(dialog).to_contain_text("Spleen")
+                dialog.screenshot(path=tmp_path / "delete-run.png")
+                page.locator("#close-dialog").click()
+                expect(delete).to_be_visible()
+                delete.click()
+                submit.click()
+                expect(page.locator("#page-title")).to_have_text("Agents")
+                expect(listed.locator('[data-run="label-1"]')).to_have_count(0)
+                assert "agent=label-1" not in page.url
+                assert client.get(agent)["agent"] is None
+                assert any(m["id"] == version["id"] for m in client.get(prefix + "/models"))
+                my_work()
+                expect(page.locator(".generated-masks .mask-row")).to_have_count(4)
                 assert not errors, errors
             finally:
                 release.set()

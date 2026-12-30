@@ -238,6 +238,11 @@ export const batchStopped = (result) =>
 export function datasetImported(result) {
   const references = result.evaluation_annotation_ids?.length || 0;
   const pending = result.annotation_ids.length - references;
+  if (result.evaluation_percentage != null) {
+    const annotation = counted(result.annotation_asset_ids.length, "case");
+    const evaluation = counted(result.evaluation_asset_ids.length, "case");
+    return `Dataset import finished: ${annotation} for annotation, ${evaluation} for evaluation only${pending ? `, ${counted(pending, "reference mask")} pending review` : ""}, ${result.failed.length} failed.`;
+  }
   return `Dataset import finished: ${counted(result.asset_ids.length, "case")} available, ${references ? `${counted(references, "evaluation reference")} ready, ` : ""}${counted(pending, "reference mask")} pending review, ${result.failed.length} failed.`;
 }
 

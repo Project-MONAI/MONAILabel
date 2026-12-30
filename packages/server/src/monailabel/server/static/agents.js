@@ -1156,6 +1156,91 @@ function correction(ui, id) {
   limits();
 }
 
+// Capture the run and its revision when the manager opens the confirmation.
+function manageRun(task, id, { state, modal, api, field }) {
+  const { status, key } = state.agentDetail || {};
+  if (
+    !status?.agent ||
+    status.project_id !== state.project.id ||
+    key !== `label-${id}` ||
+    state.agent !== key
+  )
+    throw new Error("Refresh the page to see the current run.");
+  const { settings, agent, label } = status;
+  if (settings.batch_size == null)
+    throw new Error(
+      "Restart the MONAI Label server to enable these run controls.",
+    );
+  const base = `/projects/${status.project_id}/labels/${status.label_id}/agent`;
+  const base_version = settings.version;
+  if (task === "batch-size") {
+    modal(
+      `Batch size · ${label}`,
+      field(
+        "Cases per batch",
+        "batch_size",
+        "number",
+        `min="1" max="100" required value="${settings.batch_size}"`,
+        "Choose 1–100 cases for each new batch of first annotations. Each volume counts as one case.",
+      ) +
+        '<p role="status" data-batch-estimate></p>' +
+        '<p class="muted">Applies from the next batch. Pending masks and evaluation settings stay the same.</p>',
+      async (form) => {
+        await api(`${base}/settings`, "PUT", {
+          base_version,
+          batch_size: Number(form.get("batch_size")),
+        });
+      },
+      "Save batch size",
+    );
+    const form = document.querySelector("#action-form");
+    const input = form.elements.batch_size;
+    const estimate = () => {
+      form.querySelector("[data-batch-estimate]").textContent =
+        input.validity.valid && agent.left
+          ? `About ${counted(Math.ceil(agent.left / input.valueAsNumber), "round")} for the remaining ${counted(agent.left, "case")}.`
+          : "";
+    };
+    input.oninput = estimate;
+    estimate();
+    return;
+  }
+  const remove = task === "delete";
+  const title = remove
+    ? "Delete run"
+    : task === "stop"
+      ? "Stop run"
+      : "Resume run";
+  const message = remove
+    ? "This cancels any work started by this run and removes the run, its settings and its automatic approvals. You can start a fresh run later."
+    : task === "stop"
+      ? "This cancels queued and running steps for this run and prevents further steps until you resume. The run will be listed under Finished runs."
+      : settings.continues
+        ? `The run will continue automatically under your account.${status.sharing_approved ? ` It can send images to ${status.hosted.name} at ${status.sends_host} under the saved approval.` : ""}${settings.auto_accept ? " Auto-accept is enabled for eligible training cases." : ""}`
+        : "The run will return to manual mode. A manager confirms each step.";
+  modal(
+    `${title} · ${label}?`,
+    `<p>${esc(message)}</p>` +
+      (task === "resume"
+        ? ""
+        : "<p>The project, label, images, masks, drafts, reviews, training setup and models are kept.</p>"),
+    async () => {
+      await api(remove ? base : `${base}/${task}`, remove ? "DELETE" : "POST", {
+        base_version,
+        learner_id: settings.learner_id,
+      });
+      if (
+        remove &&
+        state.project?.id === status.project_id &&
+        state.agent === key
+      ) {
+        state.agent = state.agentTab = state.agentDetail = null;
+      }
+    },
+    title,
+  );
+}
+
 export async function agentAction(task, id, ui) {
   const { state } = ui;
   const params = typeof id === "object" && id ? id : {};
@@ -1178,6 +1263,11 @@ export async function agentAction(task, id, ui) {
           !edited && state.selectedMasks.has(check.proposal_id),
       ),
     );
+  if (
+    ["stop", "resume", "delete", "batch-size"].includes(task) &&
+    state.roles.includes("manager")
+  )
+    return manageRun(task, id, ui);
   if (!state.agents || (task !== "prepare" && !state.roles.includes("manager")))
     throw new Error("This action is unavailable for your project role.");
   if (task === "label") {

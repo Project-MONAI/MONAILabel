@@ -26,7 +26,7 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from difflib import get_close_matches
 from typing import Literal
@@ -50,6 +50,7 @@ from monailabel.core.label_agent import (
     CheckOutcome,
     DefaultChange,
     HeldOutScore,
+    HostedVision,
     JobProgress,
     LabelCase,
     LabelCases,
@@ -57,11 +58,14 @@ from monailabel.core.label_agent import (
     LabelComparison,
     LabelCourse,
     LabelGroups,
+    LabelModelFloor,
     LabelPreview,
     LabelProgress,
     LabelRecord,
     LabelRun,
+    LabelRunTarget,
     LabelSettingsUpdate,
+    LabelStartPreview,
     LabelStatus,
     LabelStepRequest,
     LabelWork,
@@ -106,6 +110,7 @@ from monailabel.core.models import (
 )
 from monailabel.core.video import VideoAsset
 from monailabel.core.work import AgentRequest, Assignment, TrainingReadiness
+from monailabel.providers.catalog import SERVICES
 from monailabel.providers.remote import parse_config
 from monailabel.providers.vision import VISION_PROVIDERS
 from monailabel.server import first_annotation, mask_checks
@@ -116,7 +121,7 @@ from monailabel.server.data import Datasets
 from monailabel.server.evaluation_reading import began_as
 from monailabel.server.evaluation_sets import components, reserved
 from monailabel.server.hosted_use import HostedLedger
-from monailabel.server.jobs import JobContext, Jobs, Outcome
+from monailabel.server.jobs import JobContext, Jobs, Outcome, label_run
 from monailabel.server.label_course import (
     AFTER_START,
     AFTER_START_OFF,
@@ -157,6 +162,9 @@ NOTHING_LEAVES = "Nothing leaves this server."
 TRAINING_STAYS = (
     "Nothing is sent to a hosted model. Training runs on this server, or on a training "
     "worker registered with it."
+)
+VISION_UNAVAILABLE = (
+    "The selected vision model is unavailable. Choose another in Advanced or reconnect it."
 )
 NO_HOSTED = (
     "No hosted vision model is set up. Add one under Models or annotate the first cases by hand."
@@ -199,7 +207,7 @@ ONE_MASK = (
     "A case holds one mask, so one is generated only where nothing is submitted or under way."
 )
 RECIPES = {"monai-unet": "U-Net", "nnunet-v2": "nnU-Net"}
-FIRST_LIMIT = 5
+PAUSED = "A manager stopped this run. Resume it in Agents to continue."
 CHECK_LIMIT = 100
 # The steps of a round in the order the pages draw them, and the step of a label that
 # each is. A round ends with the comparison: which model is used is for people to choose.
@@ -373,6 +381,7 @@ class Planned:
     facts: Facts
     routing: Routing
     preview: LabelPreview
+    start_settings: LabelWork | None = None
     division: Division | None = None
     selection: AgentRequest | None = None
     model: ModelRecord | None = None
@@ -1179,24 +1188,50 @@ class LabelAgent:
             )
         return Routing("override" if facts.settings.treat_as_new else "known", chosen, [])
 
-    def _hosted(self, models: list[ModelRecord]) -> tuple[ModelRecord, str] | None:
-        """The hosted vision model that would help, and the host its images go to.
+    @staticmethod
+    def _vision(model: ModelRecord) -> HostedVision:
+        config = parse_config(model)
+        host = httpx.URL(config.url).host
+        provider = next(
+            (
+                service.name
+                for service in SERVICES.values()
+                if config.url in (service.inference_url, service.responses_url)
+            ),
+            "Custom endpoint",
+        )
+        identity = [model.id, model.provider, config.url, config.model]
+        return HostedVision(
+            id=model.id,
+            name=model.name,
+            provider=provider,
+            host=host,
+            target=hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+        )
 
-        Called outside a transaction: a saved key is read from the store.
-        """
-        for model in models:
-            if (
-                not model.archived
-                and model.provider in VISION_PROVIDERS
-                and self.models.configured(model)
-            ):
-                return model, httpx.URL(parse_config(model).url).host
-        return None
+    def _vision_models(self, facts: Facts) -> list[HostedVision]:
+        # Read saved credentials outside the workspace transaction. A configured
+        # project default comes first, followed by the existing catalog order.
+        choices = [
+            self._vision(model)
+            for model in facts.models
+            if not model.archived
+            and model.provider in VISION_PROVIDERS
+            and self.models.configured(model)
+        ]
+        return sorted(choices, key=lambda m: m.id != facts.project.annotation_model_id)
+
+    def _hosted(
+        self, facts: Facts, choices: list[HostedVision] | None = None
+    ) -> HostedVision | None:
+        options = self._vision_models(facts) if choices is None else choices
+        selected = facts.settings.vision_model_id
+        if selected:
+            return next((item for item in options if item.id == selected), None)
+        return options[0] if options else None
 
     @staticmethod
-    def _route_sentence(
-        facts: Facts, routing: Routing, hosted: tuple[ModelRecord, str] | None
-    ) -> str:
+    def _route_sentence(facts: Facts, routing: Routing, hosted: HostedVision | None) -> str:
         name = facts.label.name
         if routing.route == "known" and routing.specialist:
             return (
@@ -1209,14 +1244,15 @@ class LabelAgent:
             else f'No local specialist model in this project supports "{name}"'
         )
         if hosted is None:
+            if facts.settings.vision_model_id:
+                return f"{start}. {VISION_UNAVAILABLE}"
             return (
                 f"{start}, and no hosted vision model is set up to help with its first annotations."
             )
-        model, host = hosted
         joint = " and" if routing.specialist else ", so"
         return (
-            f"{start}{joint} {model.name} helps make its first annotations, which sends "
-            f"images to {host}."
+            f"{start}{joint} {hosted.name} helps make its first annotations, which sends "
+            f"images to {hosted.host}."
         )
 
     @staticmethod
@@ -1536,7 +1572,7 @@ class LabelAgent:
         self,
         facts: Facts,
         routing: Routing,
-        hosted: tuple[ModelRecord, str] | None,
+        hosted: HostedVision | None,
         tallies: LabelCases,
         groups: LabelGroups,
         verdict: Verdict | None,
@@ -1583,7 +1619,11 @@ class LabelAgent:
                 else (False, False, none_now)
             )
         elif hosted is None:
-            offers["first"] = False, False, NO_HOSTED
+            offers["first"] = (
+                False,
+                False,
+                VISION_UNAVAILABLE if facts.settings.vision_model_id else NO_HOSTED,
+            )
         elif not (drawers := first_annotation.segmenters(facts.models)):
             offers["first"] = False, False, NO_SEGMENTER
         elif not ready.total:
@@ -1592,16 +1632,20 @@ class LabelAgent:
             offers["first"] = (
                 True,
                 True,
-                f"{_without(name, tallies)} {hosted[0].name} can find it on a few slices of "
+                f"{_without(name, tallies)} {hosted.name} can find it on a few slices of "
                 f"each and {drawers[0].name} draw the mask on this server, which sends images "
-                f"to {hosted[1]}.",
+                f"to {hosted.host}.",
             )
 
         unchecked = checks.unchecked
         if not unchecked:
             offers["check"] = False, False, f'No generated mask of "{name}" waits for a check.'
         elif hosted is None:
-            offers["check"] = False, False, NO_MODEL
+            offers["check"] = (
+                False,
+                False,
+                VISION_UNAVAILABLE if facts.settings.vision_model_id else NO_MODEL,
+            )
         elif "check" in busy:
             offers["check"] = False, False, busy["check"]
         else:
@@ -1611,8 +1655,8 @@ class LabelAgent:
                 True,
                 routing.route == "known",
                 f'{_plural(unchecked, "generated mask")} of "{name}" '
-                f"{_verb(unchecked, 'has', 'have')} had no check. {hosted[0].name} can look "
-                f"at {_verb(unchecked, 'it', 'them')}, which sends images to {hosted[1]}.",
+                f"{_verb(unchecked, 'has', 'have')} had no check. {hosted.name} can look "
+                f"at {_verb(unchecked, 'it', 'them')}, which sends images to {hosted.host}.",
             )
 
         accepted = groups.accepted
@@ -1769,7 +1813,7 @@ class LabelAgent:
         self,
         facts: Facts,
         routing: Routing,
-        hosted: tuple[ModelRecord, str] | None,
+        hosted: HostedVision | None,
         tallies: LabelCases,
         checks: LabelChecks,
         verdict: Verdict | None,
@@ -1786,8 +1830,7 @@ class LabelAgent:
         if learner is None:
             return None, None
         busy = self._under_way(facts)
-        on = settings.continues and facts.continuing is not None
-        host = hosted[1] if hosted else None
+        on = not settings.paused and settings.continues and facts.continuing is not None
         # Every case without a mask may be held by other work: a draft that a person has
         # open, an assignment, a mask of another label. Then New label waits for those
         # people and for no manager, and says how many cases and why.
@@ -1811,8 +1854,8 @@ class LabelAgent:
             busy=list(busy.values()),
             waiting=tallies.waiting.total,
             sends_first=not (routing.route == "known" and routing.specialist),
-            host=host,
-            approved=approves(settings, facts.sender, [host] if host else []),
+            destination=f"{hosted.name} at {hosted.host}" if hosted else None,
+            approved=approves(settings, facts.sender, hosted),
             auto_accept=settings.auto_accept,
             course=facts.course,
             ended=facts.ended,
@@ -1824,7 +1867,9 @@ class LabelAgent:
         if moved:
             at = moved
         after = None
-        if not on:
+        if settings.paused:
+            state, said, takes, note, at = "paused", PAUSED, None, None, step
+        elif not on:
             # A manager confirms each step: where the label stands is what the steps say.
             state, said, takes, note, at = "off", sentence, None, None, step
             after = MANAGER_GONE if settings.continues and settings.continues_by else NOT_YET
@@ -1898,7 +1943,7 @@ class LabelAgent:
                     message=work.progress_message,
                     step=doing,
                 )
-                if work
+                if work and not settings.paused
                 else None,
                 generated=tallies.generated.total,
                 submitted=tallies.submitted.total,
@@ -1947,7 +1992,7 @@ class LabelAgent:
         self,
         facts: Facts,
         routing: Routing,
-        hosted: tuple[ModelRecord, str] | None,
+        hosted: HostedVision | None,
         tallies: LabelCases,
         verdict: Verdict | None,
         done: list[Step],
@@ -1959,7 +2004,7 @@ class LabelAgent:
         left_out: dict[Stage, str] = {}
         if hosted is None:
             left_out["check"] = NO_CHECKER
-        elif going.on and not approves(settings, facts.sender, [hosted[1]]):
+        elif going.on and not approves(settings, facts.sender, hosted):
             left_out["check"] = NOT_APPROVED
         elif going.on and routing.route != "known" and not settings.auto_accept:
             left_out["check"] = NOT_PROPOSED
@@ -1976,7 +2021,7 @@ class LabelAgent:
             and case.membership != "evaluation_only"
             and case.asset.id not in making
         )
-        per_round = FIRST_LIMIT
+        per_round = settings.batch_size
         batches = len(facts.batches)
         return going.model_copy(
             update={
@@ -2003,7 +2048,8 @@ class LabelAgent:
 
     def _status(self, facts: Facts) -> LabelStatus:
         routing = self._routing(facts)
-        hosted = self._hosted(facts.models)
+        choices = self._vision_models(facts)
+        hosted = self._hosted(facts, choices)
         tallies = self._tallies(facts)
         groups, _ = self._groups(facts)
         verdict = self._verdict(facts, routing)
@@ -2011,6 +2057,9 @@ class LabelAgent:
         steps, step, sentence, done, wanted = self._steps(
             facts, routing, hosted, tallies, groups, verdict, checks
         )
+        if facts.learner and facts.settings.paused:
+            sentence = PAUSED
+            steps = [s.model_copy(update={"available": False, "proposed": False}) for s in steps]
         notes: list[str] = []
         if routing.suggestions:
             notes.append(
@@ -2045,7 +2094,13 @@ class LabelAgent:
             # asks or which part is missing, also while another step is where the label
             # stands.
             notes.append(verdict.sentence)
-        if learner and routing.route == "known" and hosted is None and checks.unchecked:
+        if (
+            learner
+            and routing.route == "known"
+            and hosted is None
+            and not facts.settings.vision_model_id
+            and checks.unchecked
+        ):
             # The check would be proposed here. Without a model for it the label goes on
             # to the people who review, and says that it did.
             notes.append(CHECK_LEFT_OUT)
@@ -2064,8 +2119,12 @@ class LabelAgent:
         if going is not None and going.next == MANAGER_GONE:
             # Said where the label stands too: the switch alone only says that it is off.
             notes.append(MANAGER_GONE)
+        if facts.settings.vision_model_id and hosted is None:
+            notes.append(VISION_UNAVAILABLE)
         if facts.settings.sends and facts.sender is None:
             notes.append(SENDER_GONE)
+        elif facts.settings.sends and hosted and not approves(facts.settings, facts.sender, hosted):
+            notes.append("Automatic sharing is off. Review the model in Advanced.")
         return LabelStatus(
             project_id=facts.project.id,
             label_id=facts.label.id,
@@ -2078,7 +2137,7 @@ class LabelAgent:
             specialist=ModelRef(id=routing.specialist.id, name=routing.specialist.name)
             if routing.specialist
             else None,
-            hosted=ModelRef(id=hosted[0].id, name=hosted[0].name) if hosted else None,
+            hosted=ModelRef(id=hosted.id, name=hosted.name) if hosted else None,
             suggestions=routing.suggestions,
             refusal=self._refusal(facts.kinds),
             learner=ModelRef(id=learner.id, name=learner.name) if learner else None,
@@ -2113,7 +2172,9 @@ class LabelAgent:
             notes=notes,
             agent=going,
             sends_by=facts.sender.username if facts.sender else None,
-            sends_host=hosted[1] if hosted else None,
+            sends_host=hosted.host if hosted else None,
+            vision_models=choices,
+            sharing_approved=approves(facts.settings, facts.sender, hosted),
         )
 
     def started(self, project_id: str, annotator_id: str | None = None) -> list[LabelProgress]:
@@ -2278,17 +2339,109 @@ class LabelAgent:
         self.learning.recipes.validate(settings.recipe, config)
         return config
 
+    def control(
+        self,
+        project_id: str,
+        label_id: int,
+        target: LabelRunTarget,
+        action: Literal["stop", "resume", "delete"],
+        user_id: str,
+    ) -> LabelWork:
+        """Change one run and cancel only its own jobs in the same write."""
+        with self.store.transaction() as session:
+            current, _ = self._settings(session, project_id, label_id)
+            if current.learner_id != target.learner_id or current.version != target.base_version:
+                raise Conflict(SETTINGS_CHANGED)
+            learner = session.get(Learner, target.learner_id)
+            if learner.archived or learner.project_id != project_id:
+                raise Conflict(SETTINGS_CHANGED)
+            version = current.version + 1
+            if action == "resume":
+                if not current.paused:
+                    raise Conflict("This run is already active.")
+                updated = current.model_copy(
+                    update={
+                        "paused": False,
+                        "continues_by": user_id if current.continues else None,
+                        "continues_at": datetime.now(UTC) if current.continues else None,
+                        "version": version,
+                    }
+                )
+            else:
+                if action == "stop" and current.paused:
+                    raise Conflict("This run is already stopped.")
+                cancelled = set()
+                for job in session.list(Job, project_id):
+                    if job.label_run == label_id and job.status not in TERMINAL_STATUSES:
+                        self.jobs.cancel_job(session, job)
+                        cancelled.add(job.id)
+                course = course_of(session, project_id, label_id)
+                if action == "delete":
+                    # Keep the model's safeguards and split. A fresh run gets fresh
+                    # settings and approvals, with a version newer than any open form.
+                    if current.case_floor:
+                        session.insert(
+                            LabelModelFloor(
+                                id=learner.id,
+                                project_id=project_id,
+                                label_id=label_id,
+                                case_floor=current.case_floor,
+                            )
+                        )
+                    updated = LabelWork(
+                        id=current.id, project_id=project_id, label_id=label_id, version=version
+                    )
+                    if course:
+                        session.connection.execute(
+                            "DELETE FROM records WHERE kind='LabelCourse' AND id=?", (course.id,)
+                        )
+                else:
+                    updated = current.model_copy(
+                        update={
+                            "paused": True,
+                            "continues_by": None,
+                            "continues_at": None,
+                            "version": version,
+                        }
+                    )
+                    if course and cancelled:
+                        # Resume can retry a step cancelled by Stop. Keep the history
+                        # and any unrelated failure that still needs a manager.
+                        taken = {k: v for k, v in course.taken.items() if v.job_id not in cancelled}
+                        session.update(course.model_copy(update={"taken": taken}))
+            session.update(updated)
+            return updated
+
     def save(
         self, project_id: str, label_id: int, body: LabelSettingsUpdate, user_id: str
     ) -> LabelWork:
         """Save a label's settings against the version the manager saw."""
         with self.store.transaction() as session:
             facts = self._facts(session, project_id, label_id, user_id)
+        updated = self._updated_settings(facts, body, user_id)
+        with self.store.transaction() as session:
+            saved, stored = self._settings(session, project_id, label_id)
+            if (
+                saved.version != facts.settings.version
+                or saved.learner_id != facts.settings.learner_id
+            ):
+                raise Conflict(SETTINGS_CHANGED)
+            if stored:
+                session.update(updated)
+            else:
+                # Saved settings are as old as their first save.
+                updated = updated.model_copy(update={"created_at": datetime.now(UTC)})
+                session.insert(updated)
+        return updated
+
+    def _updated_settings(self, facts: Facts, body: LabelSettingsUpdate, user_id: str) -> LabelWork:
+        """Validate a settings form without writing anything, including approvals."""
         current = facts.settings
         if current.version != body.base_version:
             raise Conflict(SETTINGS_CHANGED)
         changes = body.model_dump(
-            exclude_unset=True, exclude={"base_version", "confirm_auto_accept", "confirm_sends"}
+            exclude_unset=True,
+            exclude={"base_version", "confirm_auto_accept", "confirm_sends", "confirm_target"},
         )
         # A value that is left out, or sent empty, keeps what is saved.
         changes = {k: v for k, v in changes.items() if v is not None or k == "modality"}
@@ -2310,25 +2463,46 @@ class LabelAgent:
         if changes.get("continues"):
             # A started label goes on under the manager who turns this on, from now. One
             # that is not started yet goes on under the manager who confirms Start.
-            if facts.learner and not (current.continues and facts.continuing):
+            if (
+                facts.learner
+                and not current.paused
+                and not (current.continues and facts.continuing)
+            ):
                 changes |= {"continues_by": user_id, "continues_at": datetime.now(UTC)}
         elif changes.get("continues") is False:
             changes |= {"continues_by": None, "continues_at": None}
-        if changes.get("sends") and not (current.sends and facts.sender):
-            # The approval names the host that the label's images would go to now. A step
-            # that would send them anywhere else still waits for a manager.
-            hosted = self._hosted(facts.models)
-            if hosted is None:
-                raise DomainError(NOTHING_TO_SEND_TO)
-            if not body.confirm_sends:
-                raise DomainError(CONFIRM_SENDS)
+        selected = body.vision_model_id
+        switched = selected is not None and selected != current.vision_model_id
+        if selected is not None or body.sends:
+            choices = self._vision_models(facts)
+            if selected is not None:
+                hosted = next((m for m in choices if m.id == selected), None)
+                if hosted is None:
+                    raise DomainError(VISION_UNAVAILABLE)
+            else:
+                hosted = self._hosted(facts, choices)
+            if body.sends:
+                if hosted is None:
+                    raise DomainError(NOTHING_TO_SEND_TO)
+                if not body.confirm_sends:
+                    raise DomainError(CONFIRM_SENDS)
+                if body.confirm_target != hosted.target:
+                    raise Conflict("The vision connection changed. Review and confirm again.")
+                changes |= {
+                    "vision_model_id": hosted.id,
+                    "sends_target": hosted.target,
+                    "sends_by": user_id,
+                    "sends_at": datetime.now(UTC),
+                    "sends_to": [hosted.host],
+                }
+        if not body.sends and (switched or body.sends is False):
             changes |= {
-                "sends_by": user_id,
-                "sends_at": datetime.now(UTC),
-                "sends_to": [hosted[1]],
+                "sends": False,
+                "sends_by": None,
+                "sends_at": None,
+                "sends_to": [],
+                "sends_target": None,
             }
-        elif changes.get("sends") is False:
-            changes |= {"sends_by": None, "sends_at": None, "sends_to": []}
         try:
             updated = LabelWork.model_validate(
                 current.model_dump() | changes | {"version": current.version + 1}
@@ -2337,16 +2511,6 @@ class LabelAgent:
             raise DomainError("These settings are out of range.") from exc
         if {"recipe", "modality", "recipe_settings"} & changes.keys():
             self._recipe(updated)
-        with self.store.transaction() as session:
-            saved, stored = self._settings(session, project_id, label_id)
-            if saved.version != current.version or saved.learner_id != current.learner_id:
-                raise Conflict(SETTINGS_CHANGED)
-            if stored:
-                session.update(updated)
-            else:
-                # Saved settings are as old as their first save.
-                updated = updated.model_copy(update={"created_at": datetime.now(UTC)})
-                session.insert(updated)
         return updated
 
     @staticmethod
@@ -2363,7 +2527,9 @@ class LabelAgent:
     ) -> str:
         learner, split, specialist = facts.learner, facts.split, routing.specialist
         identity = {
-            "request": request.model_dump(mode="json"),
+            # Unset optional settings preserve their saved values. Explicit null can
+            # clear a setting, so the fingerprint must distinguish the two.
+            "request": request.model_dump(mode="json", exclude_unset=True),
             "project": [facts.project.id, facts.project.version],
             "label": [facts.label.id, facts.label.name],
             "settings": facts.settings.model_dump(mode="json", exclude={"created_at"}),
@@ -2388,6 +2554,8 @@ class LabelAgent:
             raise DomainError("Only first annotations and the check choose cases.")
         if request.model_id is not None and request.action != "first":
             raise DomainError("Only first annotations choose a specialist model.")
+        if request.start_settings is not None and request.action != "start":
+            raise DomainError("Only Start can include new settings.")
         routing = self._routing(facts, request.model_id)
         build: dict[Action, Callable[[Facts, Routing, LabelStepRequest, str], Planned]] = {
             "start": self._plan_start,
@@ -2405,6 +2573,8 @@ class LabelAgent:
                 NOTHING_LEAVES,
                 blocker=f'Start New label for "{facts.label.name}" first.',
             )
+        if facts.learner and facts.settings.paused:
+            return self._planned(facts, routing, request, PAUSED, NOTHING_LEAVES, blocker=PAUSED)
         return build[request.action](facts, routing, request, user_id)
 
     def _planned(
@@ -2422,26 +2592,37 @@ class LabelAgent:
         held_out: int = 0,
         asset_ids: list[str] | None = None,
         notes: list[str] | None = None,
-        destinations: list[str] | None = None,
+        vision: HostedVision | None = None,
         readiness: TrainingReadiness | None = None,
+        start: LabelStartPreview | None = None,
         images: int = 0,
         first: FirstAnnotationPlan | None = None,
         check: MaskCheckPlan | None = None,
         accepts: str | None = None,
     ) -> Planned:
+        # Never substitute a different connection between choosing and planning a step.
+        remote = first or check
+        if remote:
+            model_id = (
+                remote.locator_id if isinstance(remote, FirstAnnotationPlan) else remote.model_id
+            )
+            if not vision or vision.id != model_id or vision.host != remote.destination:
+                raise Conflict("The vision connection changed. Review and confirm again.")
+            extra = [extra, vision.target]
         return Planned(
             facts,
             routing,
             LabelPreview(
+                vision=vision,
                 action=request.action,
                 fingerprint=self._fingerprint(facts, routing, request, extra),
                 project_version=facts.project.version,
                 route=routing.route,
                 sentence=sentence,
                 leaves=leaves,
-                remote=bool(destinations),
+                remote=vision is not None,
                 images=images,
-                destinations=destinations or [],
+                destinations=[vision.host] if vision else [],
                 model=model,
                 cases=cases,
                 held_out=held_out,
@@ -2449,6 +2630,7 @@ class LabelAgent:
                 blocker=blocker,
                 notes=notes or [],
                 readiness=readiness,
+                start=start,
                 first=first,
                 check=check,
                 accepts=accepts,
@@ -2458,10 +2640,19 @@ class LabelAgent:
     def _plan_start(
         self, facts: Facts, routing: Routing, request: LabelStepRequest, user_id: str
     ) -> Planned:
-        label, settings = facts.label, facts.settings
+        # Keep the saved revision in the fingerprint. New approvals get their time
+        # at confirmation, so their preview timestamps must not enter the fingerprint.
+        draft = facts
+        if request.start_settings:
+            draft = replace(
+                facts, settings=self._updated_settings(facts, request.start_settings, user_id)
+            )
+            routing = self._routing(draft)
+        label, settings = draft.label, draft.settings
         taken = {x.name.strip().casefold() for x in facts.learners if not x.archived} | {
             m.name.strip().casefold() for m in facts.models if not m.archived
         }
+        hosted = self._hosted(draft)
         base = f"{label.name} local model"
         name = next(
             n for n in (base, *(f"{base} {i}" for i in range(2, 100))) if n.casefold() not in taken
@@ -2483,7 +2674,7 @@ class LabelAgent:
             blocker = str(error)
         if facts.learner:
             blocker = f'New label is already started for "{label.name}".'
-        division = facts.division
+        division = draft.division
         sentence = (
             f'Creates the training setup "{name}" ({RECIPES[settings.recipe]}) and holds out '
             f"{division.held_out} of {_plural(division.total, 'patient group')} to score it. A "
@@ -2496,14 +2687,23 @@ class LabelAgent:
             )
         if settings.recipe == "monai-unet" and not blocker:
             sentence += f" {RUN_SETTINGS.format(said(config))}"
+        if request.start_settings:
+            sentence += (
+                f" First annotations use up to {_plural(settings.batch_size, 'case')} per batch."
+            )
+            if settings.auto_accept:
+                sentence += " Auto-accept is on for eligible training cases."
         if settings.continues:
             # What a confirmed Start sets going, so that it is confirmed knowingly.
-            sentence += f" {AFTER_START.format(settings.train_at)} " + (
-                f"Steps that send images run under the approval that {facts.sender.username} "
-                f"gave for {', '.join(settings.sends_to)}."
-                if settings.sends and facts.sender
-                else AFTER_START_SENDS
-            )
+            sentence += f" {AFTER_START.format(settings.train_at)} "
+            if request.start_settings and request.start_settings.sends and hosted:
+                sentence += f"Starting approves sharing with {hosted.name} at {hosted.host}."
+            elif facts.sender and hosted and approves(settings, facts.sender, hosted):
+                sentence += (
+                    f"{facts.sender.username} approved sharing with {hosted.name} at {hosted.host}."
+                )
+            else:
+                sentence += AFTER_START_SENDS
         else:
             sentence += f" {AFTER_START_OFF}"
         planned = self._planned(
@@ -2512,7 +2712,27 @@ class LabelAgent:
             request,
             sentence,
             NOTHING_LEAVES,
-            [name, config, sorted(division.planned.items())],
+            [name, config, sorted(division.planned.items()), hosted.target if hosted else None],
+            start=LabelStartPreview(
+                recipe=RECIPES[settings.recipe],
+                modality=str(config["modality"])
+                if settings.recipe == "nnunet-v2" and not blocker
+                else None,
+                groups=division.total,
+                min_held_out=settings.min_held_out,
+                batch_size=settings.batch_size,
+                train_at=settings.train_at,
+                continues=settings.continues,
+                auto_accept=settings.auto_accept,
+                approved_vision=hosted
+                if (
+                    (request.start_settings and request.start_settings.sends)
+                    or approves(settings, facts.sender, hosted)
+                )
+                else None,
+                training=said(config) if settings.recipe == "monai-unet" and not blocker else None,
+                limit_pieces=config.get("pieces") == "as-trained",
+            ),
             blocker=blocker,
             model=name,
             held_out=division.held_out,
@@ -2520,6 +2740,7 @@ class LabelAgent:
             if division.held_out < settings.min_held_out
             else [],
         )
+        planned.start_settings = settings
         planned.learner = LearnerCreate(
             name=name, recipe=settings.recipe, label_ids=[0, label.id], config=config
         )
@@ -2659,7 +2880,7 @@ class LabelAgent:
             held_out=held_out,
             asset_ids=[a.id for a in cases],
             notes=notes,
-            destinations=[sent.preview.destination] if sent else None,
+            vision=self._vision(model) if sent else None,
             images=sent.preview.images if sent else 0,
             first=sent.preview if sent else None,
         )
@@ -2676,14 +2897,15 @@ class LabelAgent:
         if routing.route == "known" and routing.specialist is not None:
             model = routing.specialist
         else:
-            hosted = self._hosted(facts.models)
+            hosted = self._hosted(facts)
             drawers = first_annotation.segmenters(facts.models)
-            reason = NO_HOSTED if hosted is None else None if drawers else NO_SEGMENTER
+            missing = VISION_UNAVAILABLE if facts.settings.vision_model_id else NO_HOSTED
+            reason = missing if hosted is None else None if drawers else NO_SEGMENTER
             if hosted is None or reason:
                 return self._planned(
                     facts, routing, request, str(reason), NOTHING_LEAVES, blocker=reason
                 )
-            model = hosted[0]
+            model = next(m for m in facts.models if m.id == hosted.id)
             first = FirstAnnotation(method="locate", segmenter_id=drawers[0].id)
         _, under_way = self._groups(facts)
         try:
@@ -2693,7 +2915,7 @@ class LabelAgent:
                 request,
                 user_id,
                 model,
-                request.limit or FIRST_LIMIT,
+                request.limit or facts.settings.batch_size,
                 facts.settings.min_held_out - under_way,
                 first,
             )
@@ -2735,12 +2957,12 @@ class LabelAgent:
                 f"{_plural(facts.edited, 'mask')} with saved edits "
                 f"{_verb(facts.edited, 'is', 'are')} left out. {EDITED}"
             )
-        hosted = self._hosted(facts.models)
+        hosted = self._hosted(facts)
         refusal = self._auto_refusal(facts) if settings.auto_accept else None
         reason = (
             f'No generated mask of "{name}" waits for a check.'
             if not chosen
-            else NO_MODEL
+            else (VISION_UNAVAILABLE if settings.vision_model_id else NO_MODEL)
             if hosted is None
             else self._under_way(facts).get("check") or refusal
         )
@@ -2753,7 +2975,7 @@ class LabelAgent:
                     facts.project.id,
                     MaskCheckRequest(
                         proposal_ids=[p.id for p in chosen],
-                        model_id=hosted[0].id,
+                        model_id=hosted.id,
                         slices="every" if settings.auto_accept else settings.check_slices,
                         correct_with=local[0].model_id
                         if settings.correct_flagged and local
@@ -2770,7 +2992,7 @@ class LabelAgent:
             return self._planned(
                 facts, routing, request, str(reason), NOTHING_LEAVES, blocker=reason, notes=notes
             )
-        check, model, host = plan.preview, hosted[0].name, hosted[1]
+        check, model, host = plan.preview, hosted.name, hosted.host
         later = len(chosen) - len(plan.targets)
         if later:
             notes.append(
@@ -2839,7 +3061,7 @@ class LabelAgent:
             held_out=held_out,
             asset_ids=[t.asset.id for t in plan.targets],
             notes=notes,
-            destinations=[host],
+            vision=hosted,
             images=check.images,
             check=check,
             accepts=accepts,
@@ -3150,21 +3372,6 @@ class LabelAgent:
         action = body.request.action
         if key and (repeated := self._repeated(project_id, action, key)):
             return repeated
-        done = self._run(project_id, label_id, body, user_id, key)
-        if not by_itself and action != "start":
-            with self.store.transaction() as session:
-                forget(session, project_id, label_id, action)
-        return done
-
-    def _run(
-        self,
-        project_id: str,
-        label_id: int,
-        body: RunLabelStep,
-        user_id: str,
-        key: str | None,
-    ) -> LabelRun:
-        action = body.request.action
         planned = self.plan(project_id, label_id, body.request, user_id)
         preview = planned.preview
         if preview.project_version != body.project_version:
@@ -3177,6 +3384,28 @@ class LabelAgent:
             raise DomainError(UNCONFIRMED)
         if action == "start":
             return self._run_start(planned, user_id)
+
+        def guard(session: Session) -> None:
+            # Check at enqueue, even when preparing a training snapshot or a
+            # selection took time after the manager's plan was verified.
+            current, _ = self._settings(session, project_id, label_id)
+            if (
+                current.paused
+                or current.version != planned.facts.settings.version
+                or current.learner_id != planned.facts.settings.learner_id
+            ):
+                raise Conflict(PLAN_CHANGED)
+            if not by_itself:
+                forget(session, project_id, label_id, action)
+
+        with label_run(label_id, guard):
+            return self._submit(planned, body, user_id, key)
+
+    def _submit(
+        self, planned: Planned, body: RunLabelStep, user_id: str, key: str | None
+    ) -> LabelRun:
+        action = body.request.action
+        project_id = planned.facts.project.id
         if action == "first":
             return LabelRun(action=action, job_id=self._run_batch(planned, user_id, key).id)
         if action == "check":
@@ -3251,20 +3480,21 @@ class LabelAgent:
             session.update(record.model_copy(update=updates | {"version": record.version + 1}))
 
     def _run_start(self, planned: Planned, user_id: str) -> LabelRun:
-        assert planned.learner is not None
+        assert planned.learner is not None and planned.start_settings is not None
         learner = self.learning.create(planned.facts.project.id, planned.learner)
         try:
             with self.store.transaction() as session:
                 facts = self._unchanged(session, planned)
-                self._divide(session, facts, learner)
+                self._divide(session, replace(facts, settings=planned.start_settings), learner)
                 update: dict[str, object] = {
                     "learner_id": learner.id,
+                    "paused": False,
                     "version": facts.settings.version + 1,
                 }
-                if facts.settings.continues:
+                if planned.start_settings.continues:
                     # From here New label goes on under the manager who confirmed Start.
                     update |= {"continues_by": user_id, "continues_at": datetime.now(UTC)}
-                settings = facts.settings.model_copy(update=update)
+                settings = planned.start_settings.model_copy(update=update)
                 if facts.stored:
                     session.update(settings)
                 else:
@@ -3645,6 +3875,7 @@ class LabelAgent:
                     asset_id=case.asset.id,
                     name=case.asset.name,
                     accepted_at=case.decision.created_at,
+                    evaluation_only=case.membership == "evaluation_only",
                     seconds=effort.active_seconds if effort and effort.active_seconds else None,
                     edits=effort.edits if effort and measured else None,
                     changed=changed[0] / changed[1] if changed and changed[1] else None,
@@ -3779,7 +4010,7 @@ class LabelAgent:
             label_id=label_id,
             label=facts.label.name,
             route=routing.route,
-            route_sentence=self._route_sentence(facts, routing, self._hosted(facts.models)),
+            route_sentence=self._route_sentence(facts, routing, self._hosted(facts)),
             override=routing.route == "override",
             settings=facts.settings,
             images_sent=sum(use.images for use in sent),

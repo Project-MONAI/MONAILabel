@@ -145,6 +145,7 @@ function took(job) {
 // opens the part of the page that lists the settings.
 function head(state, item, status) {
   const manager = state.roles.includes("manager");
+  const paused = item.state === "paused";
   const facts = [
     item.started_at ? `Started ${clock(item.started_at)}` : "",
     `round ${item.round}`,
@@ -158,8 +159,13 @@ function head(state, item, status) {
   return `<div class="run-head">
     <p class="run-facts">${esc(facts.join(" · "))}</p>
     ${
-      manager && status
-        ? `<div class="toolbar">${goingView(status, "agent-going-state")}${button("Settings", "agents-tab", "settings")}</div>`
+      manager && status?.agent
+        ? `<div class="toolbar">
+            ${paused || status.refusal ? "" : goingView(status, "agent-going-state")}
+            ${status.refusal ? "" : button("Settings", "agents-tab", "settings")}
+            ${paused ? button("Resume run", "agent-resume", item.label_id, "primary") : button("Stop run", "agent-stop", item.label_id)}
+            ${button("Delete run", "agent-delete", item.label_id, "danger")}
+          </div>`
         : ""
     }
   </div>`;
@@ -202,6 +208,13 @@ function banner(state, item, status, hasLog, record) {
   // `text`, `buttons` and `extra` are markup.
   const box = (cls, mark, title, text = "", buttons = "", extra = "") =>
     `<div class="handoff ${cls}" role="status"><span class="handoff-mark" aria-hidden="true">${mark}</span><div class="handoff-text"><strong>${esc(title)}</strong>${text ? `<p>${text}</p>` : ""}${extra}</div>${buttons ? `<div class="toolbar">${buttons}</div>` : ""}</div>`;
+  if (item.state === "paused")
+    return box(
+      "paused",
+      "Ⅱ",
+      "Run stopped",
+      "A manager can resume this run. Existing masks are still available in My Work and Reviews.",
+    );
   if (item.job) {
     const job = item.job;
     return box(
@@ -230,6 +243,18 @@ function banner(state, item, status, hasLog, record) {
   if (word === "Waiting for review" || word === "Waiting for people") {
     const waiting = item.generated + item.submitted;
     const action = readerAction(state, item);
+    const skipped =
+      manager &&
+      item.on &&
+      item.generated &&
+      status?.settings.auto_accept &&
+      status.checks.unchecked &&
+      !status.sharing_approved &&
+      item.path.some(
+        (part) => part.step === "check" && part.state === "left_out",
+      );
+    const canCheck =
+      skipped && status.steps.some((s) => s.action === "check" && s.available);
     const title =
       word === "Waiting for people"
         ? "Cases of this label are held by people’s work"
@@ -245,6 +270,9 @@ function banner(state, item, status, hasLog, record) {
             .join(" · ");
     const buttons = [
       action.page ? actionButton(key, action) : "",
+      canCheck
+        ? button("Preview check", "agent-label", `${item.label_id}:check`)
+        : "",
       item.submitted && reviews && action.page !== "review"
         ? '<button type="button" class="secondary" data-page="review" data-review-filter="pending">Open review queue</button>'
         : "",
@@ -256,7 +284,11 @@ function banner(state, item, status, hasLog, record) {
       "wait",
       waiting || "!",
       title,
-      esc(word === "Waiting for people" ? item.sentence : item.next || ""),
+      skipped
+        ? status.hosted
+          ? "Auto-accept needs a vision check. Automatic image sharing is off."
+          : "Auto-accept needs a vision check. No vision model is connected."
+        : esc(word === "Waiting for people" ? item.sentence : item.next || ""),
       buttons.join(""),
     );
   }
@@ -387,7 +419,7 @@ function pipeline(item, status, record) {
     ? "no case is left without a mask"
     : item.left <= item.per_round
       ? `the next round takes the last ${counted(item.left, "case")}`
-      : `every round takes the next ${item.per_round} cases · ${item.left} are left`;
+      : `every round takes the next ${counted(item.per_round, "case")} · ${item.left} are left`;
   return `<section class="card pipe-card" aria-label="The round under way">
     <div class="pipe">
       <div class="pipe-stage data" aria-hidden="true">Data</div><div class="pipe-stage annotation" aria-hidden="true">Annotation</div><div class="pipe-stage quality" aria-hidden="true">Quality</div><div class="pipe-stage learning" aria-hidden="true">Learning</div>
@@ -398,7 +430,7 @@ function pipeline(item, status, record) {
 }
 
 // The cases of the label as one bar, with what each part counts.
-function casesCard(item, status) {
+function casesCard(item, status, record = null) {
   const all = item.cases || 0;
   const none = Math.max(
     0,
@@ -419,6 +451,19 @@ function casesCard(item, status) {
   const held = status
     ? `<p class="muted card-note">Held out for the comparison: ${status.groups.accepted_held_out} of ${status.groups.held_out} groups are accepted; a comparison needs ${status.settings.min_held_out}. They are never trained on.${begun ? ` The accepted masks of ${counted(begun, "group")} began as the model’s own, so ${begun === 1 ? "it is" : "they are"} not scored.` : ""}</p>`
     : "";
+  const prior = record?.corrections.filter(
+    (c) =>
+      !c.evaluation_only &&
+      Date.parse(c.accepted_at) < Date.parse(record.rounds[0]),
+  ).length;
+  const context = [
+    prior ? `${prior} accepted before start` : "",
+    status?.cases.evaluation_only
+      ? `${counted(status.cases.evaluation_only, "evaluation-only case")} excluded`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return `<section class="card run-card run-cases" aria-labelledby="run-cases-title"><h3 id="run-cases-title">Cases${status ? ` ${partLink("cases", "All cases")}` : ""}</h3>
     ${meter(
       parts.map(([tone, n]) => [tone, share(n)]),
@@ -426,6 +471,7 @@ function casesCard(item, status) {
       "tall",
     )}
     <ul class="legend">${parts.map(([tone, n, name]) => `<li><i class="${tone}"></i>${name}<b>${n}</b></li>`).join("")}</ul>
+    ${context ? `<p class="muted card-note">${esc(context)}</p>` : ""}
     ${held}
   </section>`;
 }
@@ -633,12 +679,17 @@ function modelTab(item, status, record) {
 
 // Whether images of the label leave the server, and under whose approval.
 function leavesServer(status) {
-  const s = status.settings;
-  return !status.sends_host
-    ? "Never"
-    : s.sends && status.sends_by
-      ? `To ${(s.sends_to || []).join(", ")}, approved by ${status.sends_by}`
-      : "Only when a manager confirms";
+  if (!status.sends_host) return "Never";
+  if (!status.sharing_approved) return "Only when a manager confirms";
+  return `To ${status.hosted.name} at ${status.sends_host}, approved by ${status.sends_by}`;
+}
+
+function acceptanceRule(item, status) {
+  if (!status.settings.auto_accept) return "Never";
+  if (!status.hosted) return "Needs a vision model";
+  if (!item.on || !status.sharing_approved)
+    return "Manager must start a vision check";
+  return "Training cases that pass every check";
 }
 
 // The rules that this run goes by, each as a value. The Settings part lists them all.
@@ -647,11 +698,8 @@ function rulesCard(item, status) {
   const rows = [
     ["Images leave the server", leavesServer(status)],
     ["Goes on by itself", item.on ? "On" : "Off"],
-    [
-      "Accepts without a person",
-      s.auto_accept ? "Training cases that pass every check" : "Never",
-    ],
-    ["Cases per round", `Up to ${item.per_round}`],
+    ["Accepts without a person", acceptanceRule(item, status)],
+    ["Cases per batch", `Up to ${item.per_round}`],
     ["Training starts at", `${s.train_at} accepted groups`],
     [
       "Score asked of a local model",
@@ -660,6 +708,7 @@ function rulesCard(item, status) {
   ];
   return `<section class="card run-card run-rules" aria-labelledby="run-rules-title"><h3 id="run-rules-title">Rules of this run ${partLink("settings", "All settings")}</h3>
     <dl class="kv">${rows.map(([name, value]) => `<div><dt>${name}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+    ${button("Change batch size", "agent-batch-size", item.label_id, "link-button")}
   </section>`;
 }
 
@@ -707,7 +756,7 @@ export function events(state, item, record, whole = false) {
   const rounds = record.rounds.map((began) => new Date(began).getTime());
   const time = (value) => new Date(value).getTime();
   const round = (value) =>
-    Math.max(1, rounds.filter((began) => began <= time(value)).length);
+    rounds.length ? rounds.filter((began) => began <= time(value)).length : 1;
   const jobs = new Map(state.jobs.map((job) => [job.id, job]));
   const joined = (...parts) => parts.filter(Boolean).join(" · ");
   // Under whom a step was taken is said where that is not the account the run goes on
@@ -742,7 +791,7 @@ export function events(state, item, record, whole = false) {
   };
   const stepOf = new Map();
   const list = [];
-  // The whole of it also says which steps are held and why, and what was sent out.
+  // The full timeline also says which steps are held and why.
   if (whole) {
     for (const step of record.held || [])
       list.push({
@@ -752,24 +801,6 @@ export function events(state, item, record, whole = false) {
         small: joined(step.held, self(step)),
         reason: step.held,
       });
-    for (const use of record.sent || []) {
-      // The record counts every image of the label that left, also the ones a person
-      // asked a hosted model to annotate in a viewer or through the assistant. Those
-      // are that person's, and no step of the run.
-      const asked = use.job_kind === "annotate";
-      list.push({
-        at: use.last_at,
-        who: asked ? "person" : "agent",
-        text: `Sent ${counted(use.images, "image")} to ${use.destination}`,
-        // The record counts by purpose, not by round: the line stands at the latest one.
-        small: joined(
-          SENT_FOR[use.purpose],
-          use.model,
-          asked ? "asked for by a person" : "",
-          "in all, until then",
-        ),
-      });
-    }
   }
   for (const step of record.taken) {
     const job = jobs.get(step.job_id);
@@ -849,6 +880,7 @@ export function events(state, item, record, whole = false) {
   // The cases accepted in one round are one line for people and one for the rule.
   const accepted = new Map();
   for (const done of record.corrections) {
+    if (done.evaluation_only) continue;
     const key = `${round(done.accepted_at)}:${done.automatic ? "agent" : "person"}`;
     const group = accepted.get(key) || { names: [], at: done.accepted_at };
     group.names.push(done.name);
@@ -867,6 +899,7 @@ export function events(state, item, record, whole = false) {
   }
   const happened = list
     .map((event) => ({ ...event, round: round(event.at) }))
+    .filter((event) => whole || event.round > 0)
     .sort((a, b) => time(b.at) - time(a.at));
   const { tone, word } = runState(item);
   // The step that ended badly, or that is held, is why the run stopped: it is not said
@@ -886,7 +919,8 @@ export function events(state, item, record, whole = false) {
             who: tone,
             round: item.round,
             text: word,
-            small: tone === "stop" ? item.reason || item.sentence : runLine(item),
+            small:
+              tone === "stop" ? item.reason || item.sentence : runLine(item),
           },
         ]
       : [];
@@ -909,7 +943,7 @@ export function timeline(list) {
       const heading =
         event.round === round
           ? ""
-          : `<li class="round-name">Round ${event.round}</li>`;
+          : `<li class="round-name">${event.round ? `Round ${event.round}` : "Before this run"}</li>`;
       round = event.round;
       return `${heading}<li class="event"><time>${event.at ? esc(stamp(event.at)) : "now"}</time><i class="who ${event.who}" title="${says[event.who]}" aria-label="${says[event.who]}">${marks[event.who]}</i><div>${esc(event.text)}${event.small ? `<small>${esc(event.small)}</small>` : ""}</div></li>`;
     })
@@ -928,8 +962,25 @@ function happenedCard(state, item, record) {
   </section>`;
 }
 
-// What the run made, as links to where that is, under who it waits for when it waits
-// for someone.
+// Counts in the hosted ledger cover the whole label, including manual requests.
+// A cumulative entry that spans Start cannot be split reliably.
+function imagePeriod(use, start) {
+  const began = Date.parse(start);
+  if (Date.parse(use.last_at) < began) return "before";
+  if (Date.parse(use.first_at) >= began) return "after";
+  return "mixed";
+}
+
+function imagesSinceStart(record) {
+  let total = 0;
+  for (const use of record.sent) {
+    const period = imagePeriod(use, record.rounds[0]);
+    if (period === "mixed") return null;
+    if (period === "after") total += use.images;
+  }
+  return total;
+}
+
 function madeCard(state, item, record) {
   const manager = needsManager(item);
   const waits = [
@@ -949,9 +1000,33 @@ function madeCard(state, item, record) {
         ]
       : null,
   ].filter(Boolean);
-  const made = item.generated + item.submitted + item.accepted;
   const link = (page, text, extra = "") =>
     `<button type="button" class="link-button" data-page="${page}"${extra}>${esc(text)}</button>`;
+  const masks = [
+    item.generated ? link("work", `${item.generated} in My Work`) : "",
+    item.submitted
+      ? link(
+          "review",
+          `${item.submitted} pending review`,
+          ' data-review-filter="pending"',
+        )
+      : "",
+    item.accepted
+      ? record
+        ? button(
+            `${item.accepted} accepted`,
+            "agents-case-filter",
+            "accepted",
+            "link-button",
+          )
+        : link(
+            "review",
+            `${item.accepted} accepted`,
+            ' data-review-filter="accepted"',
+          )
+      : "",
+  ].filter(Boolean);
+  const sent = record && imagesSinceStart(record);
   const comparisons = record
     ? record.versions.reduce(
         (sum, v) =>
@@ -960,12 +1035,7 @@ function madeCard(state, item, record) {
       )
     : 0;
   const produced = [
-    [
-      "Masks",
-      made
-        ? `${link("work", `${item.generated} in My Work`)} · ${link("review", `${item.submitted + item.accepted} in Reviews`, ' data-review-filter="all"')}`
-        : "None yet",
-    ],
+    ["Masks", masks.join(" · ") || "None yet"],
     ...(record
       ? [
           [
@@ -980,10 +1050,12 @@ function madeCard(state, item, record) {
               ? link("models", `${comparisons} under Models`)
               : "None yet",
           ],
-          [
-            "Images sent out",
-            record.images_sent ? String(record.images_sent) : "None",
-          ],
+          sent == null
+            ? [
+                "Images sent since start",
+                partLink("activity", "All-time totals only"),
+              ]
+            : ["Images sent since start", String(sent)],
         ]
       : item.model
         ? [["Version", link("models", item.model.name)]]
@@ -995,7 +1067,7 @@ function madeCard(state, item, record) {
         ? `<h3 id="run-waits-title">Who it waits for</h3><ul class="need" aria-labelledby="run-waits-title">${waits.map(([who, text]) => `<li class="waits"><i aria-hidden="true">!</i><div><strong>${who}</strong> ${esc(text)}</div></li>`).join("")}</ul>`
         : ""
     }
-    <h3 id="run-made-title"${waits.length ? ' class="made-title"' : ""}>What it made</h3>
+    <h3 id="run-made-title"${waits.length ? ' class="made-title"' : ""}>Run summary</h3>
     <dl class="kv">${produced.map(([name, value]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("")}</dl>
   </section>`;
 }
@@ -1023,7 +1095,7 @@ function overview(state, item, status, record, detail) {
   const log = logCard(state, detail, item.job);
   if (!status)
     return `${log}<div class="run-cards few">${casesCard(item, null)}${item.standing ? modelCard(item, null, null) : ""}${madeCard(state, item, null)}</div>`;
-  return `${log}<div class="run-cards">${casesCard(item, status)}${modelCard(item, status, record)}${rulesCard(item, status)}${record ? happenedCard(state, item, record) : ""}${madeCard(state, item, record)}</div>`;
+  return `${log}<div class="run-cards">${casesCard(item, status, record)}${modelCard(item, status, record)}${rulesCard(item, status)}${record ? happenedCard(state, item, record) : ""}${madeCard(state, item, record)}</div>`;
 }
 
 // The Cases part: the cases of the label as a table, with filters that say how many
@@ -1068,14 +1140,40 @@ function casesTab(state, detail) {
   </div>`;
 }
 
-// The Activity part: everything the record holds of the run, by round.
+// Label-wide transfers stay visible without assigning them to a particular round.
+function sharingHistory(record) {
+  if (!record.sent.length) return "";
+  const periods = {
+    before: "Before this run",
+    after: "Since start",
+    mixed: "Before and after start",
+  };
+  const rows = [...record.sent]
+    .sort((a, b) => Date.parse(b.last_at) - Date.parse(a.last_at))
+    .map((use) => {
+      const period = periods[imagePeriod(use, record.rounds[0])];
+      const first = stamp(use.first_at);
+      const last = stamp(use.last_at);
+      const when = first === last ? first : `${first} – ${last}`;
+      const purpose =
+        use.job_kind === "annotate"
+          ? "Manual annotation"
+          : SENT_FOR[use.purpose];
+      return `<tr><td data-th="Period">${period}<small>${esc(when)}</small></td><td data-th="Purpose">${esc(purpose)}</td><td data-th="Model">${esc(use.model)}<small>${esc(use.destination)}</small></td><td data-th="Images">${use.images}</td></tr>`;
+    });
+  return `<section class="card run-card" aria-labelledby="run-sharing-title">
+    <h3 id="run-sharing-title">Image sharing for this label · all time</h3>
+    <div class="table-wrap run-table"><table aria-labelledby="run-sharing-title"><thead><tr><th>Period</th><th>Purpose</th><th>Model</th><th>Images</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>
+  </section>`;
+}
+
 function activityTab(state, item, record) {
   const all = events(state, item, record, true);
   return `<div class="run-tab" data-tab="activity">
     <section class="card run-card" aria-labelledby="run-activity-title"><h3 id="run-activity-title">Activity of this run <button type="button" class="link-button" data-page="activity">Every job of the project</button></h3>
       ${all.length ? `<ol class="timeline">${timeline(all)}</ol>` : '<p class="muted">Nothing yet.</p>'}
-      <p class="muted card-note">By round, the latest first. A step that a manager confirmed by hand is listed by what came of it.</p>
     </section>
+    ${sharingHistory(record)}
   </div>`;
 }
 
@@ -1088,6 +1186,7 @@ function settingsTab(item, status) {
       : status.hosted
         ? `${status.hosted.name}, a hosted vision model`
         : "No model makes them";
+  const vision = status.vision_models?.find((m) => m.id === status.hosted?.id);
   const groups = [
     [
       "going",
@@ -1097,13 +1196,21 @@ function settingsTab(item, status) {
           "Goes on by itself",
           item.on
             ? `On${item.by ? `, under ${item.by}` : ""}${item.since ? ` since ${clock(item.since)}` : ""}`
-            : "Off: a manager confirms every step",
+            : item.state === "paused"
+              ? "Stopped"
+              : "Off: a manager confirms every step",
         ],
+        ["Cases per batch", `Up to ${item.per_round}`],
+        ...(vision ? [
+          ["Vision model", vision.name],
+          ["Provider", vision.provider],
+          ["Endpoint", vision.host],
+        ] : []),
         ["Images leave the server", leavesServer(status)],
         [
           "Accepts without a person",
           s.auto_accept
-            ? `Training cases that pass every check, turned on by ${status.auto_accept_by || "a manager"}`
+            ? `${acceptanceRule(item, status)}, turned on by ${status.auto_accept_by || "a manager"}`
             : "Never",
         ],
         [
@@ -1118,15 +1225,13 @@ function settingsTab(item, status) {
       [
         [
           "Slices a check sends",
-          s.check_slices === "every"
+          s.auto_accept || s.check_slices === "every"
             ? "Every annotated slice"
             : "A few per label",
         ],
         [
-          "What a check flags",
-          s.correct_flagged
-            ? "Corrected with a local model"
-            : "Left for a person",
+          "Automatically fix flagged mask errors",
+          s.correct_flagged ? "On with a compatible local model" : "Off",
         ],
       ],
     ],
@@ -1148,7 +1253,7 @@ function settingsTab(item, status) {
       "What the run asks of a local model",
       [
         [
-          "Accepted held-out groups a comparison needs",
+          "Minimum accepted held-out groups for evaluation",
           String(s.min_held_out),
         ],
         ["Dice on held-out cases", dice(s.dice_floor, 2)],
@@ -1157,7 +1262,7 @@ function settingsTab(item, status) {
     ],
   ];
   return `<div class="run-tab" data-tab="settings">
-    <div class="run-settings-head"><p class="muted">The rules this run goes by. The dialog of New label changes them.</p>${button("Change settings", "agent-label", `${item.label_id}:advanced`)}</div>
+    <div class="run-settings-head"><p class="muted">Settings apply to this label only.</p><div class="toolbar">${button("Change batch size", "agent-batch-size", item.label_id)}${button("Change settings", "agent-label", `${item.label_id}:advanced`)}</div></div>
     <div class="run-settings">${groups
       .map(
         ([key, title, rows]) =>
@@ -1218,7 +1323,7 @@ export function runView(state, item, detail) {
             ? settingsTab(now, status)
             : overview(state, now, status, record, mine);
   return `<section class="run label-detail" data-agent="${key}" data-tone="${runState(now).tone}" data-tab="${tab}" aria-label="New label · ${esc(item.label)}">
-    ${head(state, now, status)}
+    ${head(state, now, mine?.status)}
     ${banner(state, now, status, tab === "overview" && hasLog, record)}
     ${pipeline(now, status, record)}
     ${tabBar(tab, open, { cases: now.cases, model: record?.versions.length })}

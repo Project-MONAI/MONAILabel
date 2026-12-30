@@ -41,8 +41,10 @@ from monailabel.server.storage import Session, Store
 logger = logging.getLogger(__name__)
 # The job whose work the current thread runs, for a service that sends that work elsewhere.
 _RUNNING: ContextVar[str | None] = ContextVar("monailabel_running_job", default=None)
-# The label whose New label run is taking a step by itself in this call.
-_LABEL_RUN: ContextVar[int | None] = ContextVar("monailabel_label_run", default=None)
+# A run can be stopped between planning a step and submitting its job.
+_LABEL_RUN: ContextVar[tuple[int, Callable[[Session], None] | None] | None] = ContextVar(
+    "monailabel_label_run", default=None
+)
 LOG_LIMIT = 1000
 LOGGED_JOBS = {
     "train": "Training",
@@ -73,9 +75,9 @@ INTERACTIVE_JOBS = frozenset(
 
 
 @contextmanager
-def label_run(label_id: int) -> Iterator[None]:
+def label_run(label_id: int, guard: Callable[[Session], None] | None = None) -> Iterator[None]:
     """Jobs submitted inside are kept as started by this label's New label run."""
-    token = _LABEL_RUN.set(label_id)
+    token = _LABEL_RUN.set((label_id, guard))
     try:
         yield
     finally:
@@ -271,13 +273,16 @@ class Jobs:
                         return old
             if guard:
                 guard(session)
+            run = _LABEL_RUN.get()
+            if run and run[1]:
+                run[1](session)
             job = Job(
                 project_id=project_id,
                 kind=kind,
                 request=request,
                 idempotency_key=key,
                 started_by=_username(session, asked) if isinstance(asked, str) else None,
-                label_run=_LABEL_RUN.get(),
+                label_run=run[0] if run else None,
             )
             session.insert(job)
             if title := LOGGED_JOBS.get(kind):
@@ -358,12 +363,16 @@ class Jobs:
 
     def cancel(self, identifier: str) -> Job:
         with self.store.transaction() as session:
-            job = session.get(Job, identifier)
-            if job.status not in TERMINAL_STATUSES:
-                if title := LOGGED_JOBS.get(job.kind):
-                    job = append_log(session, job, f"{title} cancelled.")
-                job = job.model_copy(update={"status": JobStatus.CANCELLED} | ended())
-                session.update(job)
+            return self.cancel_job(session, session.get(Job, identifier))
+
+    @staticmethod
+    def cancel_job(session: Session, job: Job) -> Job:
+        """Cancel a job in the transaction that read it."""
+        if job.status not in TERMINAL_STATUSES:
+            if title := LOGGED_JOBS.get(job.kind):
+                job = append_log(session, job, f"{title} cancelled.")
+            job = job.model_copy(update={"status": JobStatus.CANCELLED} | ended())
+            session.update(job)
         return job
 
     def logs(self, identifier: str, after: int = 0, limit: int | None = None) -> JobLogPage:

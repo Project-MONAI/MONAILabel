@@ -966,7 +966,7 @@ class Job(Record):
     finished_at: datetime | None = None
     # The account that started it, by name, where the request says which account asked.
     started_by: str | None = None
-    # The label whose New label run started it by itself.
+    # The label whose New label run started it, automatically or by confirmation.
     label_run: int | None = None
 
 

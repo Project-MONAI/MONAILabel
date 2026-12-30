@@ -147,6 +147,8 @@ def open_label(ctx: ToolContext, args: AgentArgs) -> AssistantReply:
             f"{start} {going.sentence} It goes on by itself, under {going.by}’s confirmation. "
             "Follow it under Agents in the workspace, where its switch turns that off."
         )
+    elif going is not None and going.state == "paused":
+        message = f"{start} {going.sentence}"
     elif going is None and status.settings.continues:
         message = (
             f"{start} {status.sentence} Confirm Start in the workspace. After that New label "

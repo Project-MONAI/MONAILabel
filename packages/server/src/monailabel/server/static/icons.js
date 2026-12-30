@@ -61,6 +61,8 @@ export const actionIcons = {
   "delete-learner": "trash",
   "delete-files": "trash",
   "delete-project": "trash",
+  "agent-delete": "trash",
+  "agent-resume": "play",
   dataset: "upload",
   "evaluation-import": "upload",
   dicom: "server",

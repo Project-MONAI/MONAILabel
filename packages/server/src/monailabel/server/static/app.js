@@ -1798,6 +1798,7 @@ async function action(name, id, mode, preparedMask) {
   }
   if (name === "agents-tab") {
     // A part of a run's page. The address keeps it, and the first part needs no name.
+    if (id === "cases") state.agentCaseFilter = "all";
     state.agentTab = id && id !== "overview" ? id : null;
     render();
     $(`.run-tabs [data-id="${id}"]`)?.focus({ preventScroll: true });
@@ -1806,7 +1807,10 @@ async function action(name, id, mode, preparedMask) {
   }
   if (name === "agents-case-filter") {
     state.agentCaseFilter = id;
-    render();
+    if (state.agentTab !== "cases") {
+      state.agentTab = "cases";
+      await loadAgent();
+    } else render();
     $(`.case-chips [data-id="${id}"]`)?.focus({ preventScroll: true });
     return;
   }

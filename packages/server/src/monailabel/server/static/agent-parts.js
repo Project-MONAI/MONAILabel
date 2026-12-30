@@ -117,6 +117,7 @@ export function runState(item) {
     people: ["wait", "Waiting for people"],
     manager: ["wait", "Waiting for a manager"],
     stopped: ["stop", "Stopped"],
+    paused: ["idle", "Stopped"],
     done: ["done", "Done"],
   };
   const [tone, word] =
@@ -128,6 +129,11 @@ export function runState(item) {
         : states.manager);
   return { tone, word };
 }
+
+// A manager can resume a stopped run from Finished runs. A failed step
+// still needs attention in Running now.
+export const labelFinished = (item) =>
+  item.state === "paused" || runState(item).tone === "done";
 
 // How a job stands, in the same vocabulary.
 export function jobState(job) {
@@ -299,12 +305,15 @@ export function runOn(state, job) {
     .join(" · ");
 }
 
-// Who started a job: the run of New label that took it as a step by itself, or the
-// account that confirmed it.
+// Link a job only to the run it came from, even after a fresh start for that label.
 export function startedBy(state, job) {
   if (job.label_run) {
     const label = (state.labelAgents || []).find(
-      (item) => item.label_id === job.label_run,
+      (item) =>
+        item.label_id === job.label_run &&
+        (!item.started_at ||
+          !job.created_at ||
+          new Date(job.created_at) >= new Date(item.started_at)),
     );
     return label
       ? agentLink(`label-${label.label_id}`, `New label · ${label.label}`)
@@ -332,7 +341,7 @@ export function runJobs(state, kinds = RUN_KINDS) {
 // started is part of that label's run, and is not a row of its own.
 export function activeRuns(state) {
   const labels = (state.labelAgents || []).filter(
-    (item) => runState(item).tone !== "done",
+    (item) => !labelFinished(item),
   );
   const own = new Set(
     (state.labelAgents || []).map((item) => item.job?.id).filter(Boolean),
@@ -388,10 +397,11 @@ export function jobCells(state, job, named) {
   return `<tr data-run="run-${esc(job.id)}"><td>${first}${on ? `<small>${esc(on)}</small>` : ""}</td><td>${pill(tone, word)}</td><td>${esc(runResult(job))}</td><td>${esc(stamp(job.finished_at) || "–")}${under.length ? `<small>${under.join(" · ")}</small>` : ""}</td><td>${agentLink(`run-${job.id}`, "Open")}</td></tr>`;
 }
 
-// One label of New label that nothing waits for, as a row of a table of runs.
+// A completed or stopped label in the table of finished runs.
 export function labelCells(item) {
+  const { tone, word } = runState(item);
   const key = `label-${item.label_id}`;
-  return `<tr data-run="${key}"><td><span class="run-title">${labelDot(item.color)}<strong>New label · ${esc(item.label)}</strong></span><small>${counted(item.cases, "case")}</small></td><td>${pill("done", "Done")}</td><td>${item.accepted} accepted${item.model ? ` · ${esc(item.model.name)}` : ""}</td><td>–${item.by ? `<small>${esc(item.by)}</small>` : ""}</td><td><button type="button" class="link-button" data-action="agents-open" data-id="${key}">Open</button></td></tr>`;
+  return `<tr data-run="${key}"><td><span class="run-title">${labelDot(item.color)}<strong>New label · ${esc(item.label)}</strong></span><small>${counted(item.cases, "case")}</small></td><td>${pill(tone, word)}</td><td>${item.accepted} accepted${item.model ? ` · ${esc(item.model.name)}` : ""}</td><td>–${item.by ? `<small>${esc(item.by)}</small>` : ""}</td><td><button type="button" class="link-button" data-action="agents-open" data-id="${key}">Open</button></td></tr>`;
 }
 
 // A table of runs under the heading with the id `title`: four columns at every width.

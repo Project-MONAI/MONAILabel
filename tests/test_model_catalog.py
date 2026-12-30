@@ -92,6 +92,21 @@ def test_nvidia_latest_versions_keep_variants_and_distinct_hosting_routes():
     assert filtered.excluded == 3 + len(hidden)
 
 
+def test_nvidia_claude_vision_picker_respects_the_route_and_capabilities(catalog_http):
+    sonnet = "aws/anthropic/bedrock-claude-sonnet-5-6"
+    rows = [
+        {"id": sonnet, "mode": "chat", "metadata": {"fallbacks": []}},
+        {"id": "aws/anthropic/bedrock-claude-opus-5-6", "mode": "completion"},
+        {"id": "other/claude-sonnet-5-6", "mode": "chat", "supports_vision": False},
+        {"id": "other/claude-opus-5-6", "mode": "chat", "supports_response_schema": False},
+    ]
+    catalog_http(lambda request: httpx.Response(200, json={"data": rows}))
+    catalog = recent_models(discover(SERVICES["nvidia"], "test-key"))
+    assert [item.id for item in catalog.models] == [sonnet]
+    assert catalog.models[0].provider == "openai-chat-polygons"
+    assert catalog.models[0].url == SERVICES["nvidia"].inference_url
+
+
 def test_nvidia_version_filter_is_specific_to_import_picker(
     http, hosted_presets, catalog_http, monkeypatch
 ):
@@ -628,6 +643,9 @@ def test_preset_provider_change_is_scoped_named_and_preserves_history(
         ("openai", "gpt-999", {}, False),
         ("openai", "o3-mini", {}, False),
         ("anthropic", "claude-opus-5", {}, True),
+        ("anthropic", "claude-opus-5-6", {}, True),
+        ("anthropic", "claude-sonnet-5-6", {}, True),
+        ("anthropic", "claude-sonnet-5-6-preview", {}, False),
         ("anthropic", "claude-sonnet-4-5-20250929", {}, True),
         ("anthropic", "claude-sonnet-4-5-audio", {}, False),
         (

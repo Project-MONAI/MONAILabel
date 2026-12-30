@@ -670,6 +670,54 @@ dialog:has(.label-agent) {
 .label-agent .agent-plan {
   margin: 0;
 }
+.label-start-title,
+.label-start dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 16px;
+}
+.label-start-title strong {
+  font-size: 16px;
+  overflow-wrap: anywhere;
+}
+.label-start-title .chip {
+  flex: none;
+}
+.label-start dl {
+  margin: 12px 0 6px;
+  font-size: 13px;
+}
+.label-start dl > div {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+}
+.label-start dt {
+  color: var(--muted);
+}
+.label-start dd {
+  margin: 0;
+  max-width: 60%;
+  overflow-wrap: anywhere;
+  text-align: right;
+  font-weight: 650;
+}
+.label-start details {
+  margin-top: 12px;
+  font-size: 13px;
+}
+.label-start summary {
+  color: var(--deep);
+  cursor: pointer;
+  font-weight: 650;
+}
+.label-start ul {
+  padding-left: 18px;
+  margin-bottom: 0;
+}
+.label-start li + li {
+  margin-top: 6px;
+}
 /* The label and, beside it, whether New label goes on with it by itself. */
 .label-agent-top {
   display: flex;
@@ -811,8 +859,22 @@ dialog:has(.label-agent) {
 .label-add {
   margin: 8px 0 0;
 }
+.label-start-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+.label-start-fields > * {
+  flex: 1 1 115px;
+  min-width: 0;
+}
+.label-start-fields label {
+  margin: 0;
+}
 .label-limit {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   margin: 8px 0 0;
@@ -860,6 +922,31 @@ dialog:has(.label-agent) {
 }
 .label-settings-grid label {
   margin: 8px 0;
+}
+.label-sends {
+  min-width: 0;
+}
+.label-connection {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  background: var(--mint);
+  color: var(--deep);
+  padding: 10px 12px;
+  border-radius: 8px;
+  margin: 10px 0 12px;
+}
+.label-connection div {
+  min-width: 0;
+}
+.label-connection dt {
+  font-size: 12px;
+}
+.label-connection dd {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
 }
 .label-auto-accept label,
 .label-sends label {

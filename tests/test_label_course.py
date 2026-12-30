@@ -24,12 +24,14 @@ import pytest
 from test_label_agent import LESION, PASSWORD, SPLEEN, TINY, Lab, sign_in
 
 from monailabel.core.errors import DomainError
+from monailabel.core.evaluation import ModelSplit
 from monailabel.core.label_agent import LabelCourse, LabelRun, LabelWork, StepState, StepTaken
 from monailabel.core.models import (
     TERMINAL_STATUSES,
     Evaluation,
     Job,
     JobStatus,
+    Learner,
     ModelRecord,
     Project,
     Promotion,
@@ -114,6 +116,189 @@ def course(made, label=SPLEEN):
 def path(agent):
     """The steps of the round a label is in, each with how it stands."""
     return {step["step"]: step["state"] for step in agent["path"]}
+
+
+def target(made):
+    settings = made.status()["settings"]
+    return {"learner_id": settings["learner_id"], "base_version": settings["version"]}
+
+
+def test_start_previews_unsaved_settings_and_only_commits_the_confirmed_values(lab):
+    made = lab(volumes=12)
+    draft = {"base_version": 0, "batch_size": 10, "held_out_percent": 50, "train_at": 7}
+    plan = made.preview("start", start_settings=draft)
+    assert "up to 10 cases per batch" in plan["sentence"]
+    assert "trains at 7" in plan["sentence"]
+    assert plan["start"]["batch_size"] == 10
+    assert plan["start"]["groups"] == 12
+    assert plan["start"]["train_at"] == 7
+    assert plan["start"]["training"] == "50 epochs of 100 steps"
+    assert plan["held_out"] == 6
+    assert made.store.list(LabelWork, made.pid) == []
+    assert (
+        made.refused(
+            plan, request={"action": "start", "start_settings": draft | {"batch_size": 8}}
+        )[0]
+        == 409
+    )
+    assert made.store.list(Learner, made.pid) == []
+    made.confirm(plan, start_settings=draft)
+    status = made.status()
+    assert status["settings"]["version"] == 1
+    assert status["agent"]["per_round"] == 10
+    assert len(made.split().validation_groups) == 6
+    assert look(made) == "first"
+    assert going(made)["generated"] == 10
+    response = made.http.post(
+        made.agent() + "/preview", json={"action": "train", "start_settings": draft}
+    )
+    assert response.status_code == 422
+
+
+def test_choose_nnunet_and_modality_at_start(lab):
+    made = lab(volumes=6)
+    draft = {"base_version": 0, "recipe": "nnunet-v2", "modality": "CT", "continues": False}
+    plan = made.preview("start", start_settings=draft)
+    assert plan["start"]["recipe"] == "nnU-Net"
+    assert plan["start"]["modality"] == "CT"
+    assert plan["start"]["training"] is None
+    assert not plan["start"]["continues"]
+    assert made.store.list(LabelWork, made.pid) == []
+    made.confirm(plan, start_settings=draft)
+    learner = made.store.list(Learner, made.pid)[0]
+    assert learner.recipe == "nnunet-v2" and learner.config["modality"] == "CT"
+    assert not made.status()["agent"]["on"]
+
+
+def test_start_settings_check_approvals_and_refuse_stale_forms(lab):
+    made = lab(volumes=2)
+    made.stand_ins()
+    model = made.status()["vision_models"][0]
+    draft = {
+        "base_version": 0,
+        "batch_size": 10,
+        "vision_model_id": model["id"],
+        "auto_accept": True,
+        "sends": True,
+        "confirm_target": model["target"],
+    }
+    for consent in ["confirm_auto_accept", "confirm_sends"]:
+        response = made.http.post(
+            made.agent() + "/preview", json={"action": "start", "start_settings": draft}
+        )
+        assert response.status_code == 422
+        draft[consent] = True
+    plan = made.preview("start", start_settings=draft)
+    assert "Starting approves sharing" in plan["sentence"]
+    assert plan["start"]["approved_vision"] == model
+    assert plan["start"]["auto_accept"] is True
+    assert made.store.list(LabelWork, made.pid) == []
+    made.settings(train_at=3)
+    assert made.refused(plan, request={"action": "start", "start_settings": draft})[0] == 409
+    assert made.status()["settings"]["auto_accept"] is False
+    draft["base_version"] = 1
+    made.run("start", start_settings=draft)
+    assert made.status()["sharing_approved"] is True
+    assert made.status()["settings"]["auto_accept"] is True
+    assert made.sent() == []
+
+
+def test_saved_batch_size_controls_automatic_rounds_and_manual_defaults(lab):
+    made = lab(volumes=40)
+    begin(made)
+    previous = made.preview("first")
+    assert previous["cases"] == 5
+    assert made.refuse_settings(batch_size=0)[0] == 422
+    assert made.refuse_settings(batch_size=101)[0] == 422
+    settings = made.settings(batch_size=10)
+    assert settings["min_held_out"] == SMALL["min_held_out"]
+    assert made.status(LESION)["settings"]["batch_size"] == 5
+    assert (going(made)["per_round"], going(made)["rounds_about"]) == (10, 4)
+    assert made.refused(previous)[0] == 409
+    assert made.preview("first", limit=3)["cases"] == 3
+    assert made.preview("first")["cases"] == 10
+    assert look(made) == "first"
+    assert going(made)["generated"] == 10
+    made.settings(batch_size=15)
+    agent = going(made)
+    assert (agent["generated"], agent["left"], agent["rounds_about"]) == (10, 30, 3)
+    assert look(made) is None
+
+
+def test_stop_resume_and_delete_preserve_label_work_and_protect_a_new_run(lab):
+    made = lab()
+    begin(made, batch_size=3)
+    begin(made, LESION)
+    assert look(made) == "first"
+    before = target(made)
+    other = made.status(LESION)["settings"]
+    saved = [made.store.list(cls, made.pid) for cls in (Proposal, ModelSplit, Learner, Job)]
+    made.client.post(made.agent() + "/stop", before)
+    assert going(made)["state"] == "paused" and not going(made)["on"]
+    assert not any(step["available"] for step in made.status()["steps"])
+    assert "Resume" in made.preview("first")["blocker"]
+    assert look(made) is None
+    assert made.http.request("DELETE", made.agent(), json=before).status_code == 409
+    made.client.post(made.agent() + "/resume", target(made))
+    assert going(made)["on"] and going(made)["generated"] == 3
+    assert made.status()["settings"]["batch_size"] == 3
+    current = target(made)
+    assert made.client.request("DELETE", made.agent(), current) == {"deleted": True}
+    assert going(made) is None and look(made) is None
+    assert [row["label_id"] for row in made.client.get(made.prefix + "/label-agents")] == [LESION]
+    assert made.status(LESION)["settings"] == other
+    assert made.record()["taken"] == []
+    assert [made.store.list(cls, made.pid) for cls in (Proposal, ModelSplit, Learner, Job)] == saved
+    assert made.status()["settings"]["batch_size"] == 5
+    assert made.refuse_settings(base_version=current["base_version"], continues=True)[0] == 409
+    begin(made)
+    assert target(made)["learner_id"] != current["learner_id"]
+    assert made.http.request("DELETE", made.agent(), json=current).status_code == 409
+    assert going(made)["generated"] == 3
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_stop_cancels_only_jobs_submitted_by_the_run(lab, monkeypatch, automatic):
+    made = lab()
+    begin(made, continues=automatic)
+    # Leave the jobs queued so their ownership can be checked before they start.
+    monkeypatch.setattr(made.service.jobs.executor, "submit", lambda *args: None)
+    if automatic:
+        job_id = made.service.continuation.advance(made.pid, SPLEEN).job_id
+    else:
+        job_id = made.client.post(made.agent() + "/run", made.body(made.preview("first")))["job_id"]
+    other = made.service.jobs.submit(
+        "batch_annotate", made.pid, {"label_ids": [SPLEEN]}, lambda ctx: None
+    )
+    made.client.post(made.agent() + "/stop", target(made))
+    assert made.store.get(Job, job_id).status == JobStatus.CANCELLED
+    assert made.store.get(Job, other.id).status == JobStatus.QUEUED
+    assert not going(made)["job"]
+    made.service.jobs.cancel(other.id)
+    made.client.post(made.agent() + "/resume", target(made))
+    assert going(made)["on"] == automatic
+    assert going(made)["state"] == ("working" if automatic else "off")
+    if automatic:
+        assert made.service.continuation.advance(made.pid, SPLEEN).action == "first"
+        made.client.request("DELETE", made.agent(), target(made))
+        assert all(j.status == JobStatus.CANCELLED for j in made.store.list(Job, made.pid))
+
+
+def test_stopping_between_preview_and_job_insertion_prevents_submission(lab, monkeypatch):
+    made = lab()
+    begin(made)
+    batch = made.service.label_agent.batch
+    start = batch.start
+
+    def stop_first(*args, **kwargs):
+        made.client.post(made.agent() + "/stop", target(made))
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(batch, "start", stop_first)
+    assert look(made) is None
+    assert going(made)["state"] == "paused"
+    assert made.store.list(Job, made.pid) == []
+    assert made.record()["taken"] == []
 
 
 def test_a_started_label_goes_on_by_itself_and_waits_only_for_the_review(lab):
@@ -522,6 +707,79 @@ def test_a_step_that_lacks_its_model_has_nothing_to_confirm(lab):
     assert (agent["state"], agent["step"], agent["blocked"]) == ("manager", "first", False)
 
 
+def approve(made, label=SPLEEN):
+    status = made.status(label)
+    chosen = next(m for m in status["vision_models"] if m["id"] == status["hosted"]["id"])
+    return made.settings(label, sends=True, confirm_sends=True, confirm_target=chosen["target"])
+
+
+def test_the_label_uses_its_own_model_even_on_a_shared_gateway(lab):
+    made = lab(volumes=3)
+    reader = made.stand_ins()
+    second = made.hosted("Second vision model")
+    made.rewrite(Project, made.pid, lambda d: d.update(annotation_model_id=second.id))
+    before = made.status(LESION)
+    assert before["hosted"]["id"] == second.id
+    other, astra = before["vision_models"]
+    assert other["host"] == astra["host"] == "vision.test"
+    assert other["target"] != astra["target"]
+    assert not before["sharing_approved"]
+    begin(made, LESION)
+    approve(made, LESION)
+    first = made.preview("first", LESION)
+    assert first["vision"] == other and first["first"]["locator_id"] == second.id
+    assert made.status(LESION)["sharing_approved"]
+    assert made.refuse_settings(LESION, vision_model_id=made.specialist.id)[0] == 422
+    # A changed selection invalidates the preview and clears its old approval.
+    saved = made.settings(LESION, vision_model_id=made.astra.id)
+    assert not saved["sends"] and not saved["sends_target"] and not saved["sends_to"]
+    assert made.refused(first, LESION)[0] == 409
+    assert made.status(SPLEEN)["hosted"]["id"] == second.id
+    assert made.preview("first", LESION)["first"]["locator_id"] == made.astra.id
+    assert (
+        made.refuse_settings(
+            LESION, sends=True, confirm_sends=True, confirm_target=other["target"]
+        )[0]
+        == 409
+    )
+    assert look(made, LESION) is None and reader.located == 0
+    # The project default and local specialist remain independent of the choice.
+    begin(made, vision_model_id=made.astra.id)
+    assert look(made) == "first"
+    check = made.preview("check")
+    assert check["vision"] == astra and check["check"]["model_id"] == made.astra.id
+    approve(made)
+    assert look(made) == "check"
+    assert {use.model_id for use in made.sent()} == {made.astra.id}
+
+
+def test_sharing_needs_the_approved_connection_and_a_live_selection(lab):
+    made = lab(volumes=3)
+    reader = made.stand_ins()
+    second = made.hosted("Other")
+    begin(made, LESION)
+    approved = approve(made, LESION)
+    # A legacy host-only approval must not authorize a model.
+    made.rewrite(LabelWork, approved["id"], lambda d: d.pop("sends_target"))
+    assert not made.status(LESION)["sharing_approved"]
+    assert look(made, LESION) is None
+    approve(made, LESION)
+    # Replacing the remote model behind the same record must not reuse approval.
+    made.rewrite(ModelRecord, made.astra.id, lambda d: d["config"].update(model="other"))
+    assert not made.status(LESION)["sharing_approved"]
+    assert look(made, LESION) is None
+    made.rewrite(ModelRecord, made.astra.id, lambda d: d.update(archived=True))
+    status = made.status(LESION)
+    assert status["hosted"] is None and status["sends_host"] is None
+    assert "unavailable" in made.preview("first", LESION)["blocker"]
+    assert look(made, LESION) is None and reader.located == 0
+    made.settings(LESION, vision_model_id=second.id)
+    assert not made.status(LESION)["sharing_approved"]
+    approve(made, LESION)
+    assert look(made, LESION) == "first"
+    assert {use.model_id for use in made.sent()} == {second.id}
+
+
 def test_images_leave_only_under_a_managers_standing_approval(lab):
     made = lab(volumes=10)
     store = made.store
@@ -535,14 +793,14 @@ def test_images_leave_only_under_a_managers_standing_approval(lab):
     # No specialist supports the label, so its first annotations send images.
     assert (agent["state"], agent["takes"], agent["blocked"]) == ("manager", None, False)
     assert agent["sentence"] == (
-        "First annotations send images to vision.test, which needs a manager’s approval. A "
-        "manager confirms them in New label, and can approve every later step there too."
+        "First annotations send images to Astra at vision.test, which needs a manager’s approval. "
+        "A manager confirms them in New label, and can approve every later step there too."
     )
     assert look(made, LESION) is None and reader.located == 0
     assert store.list(Proposal, made.pid) == []
     # The approval needs its own confirmation, and names the host and the manager.
     assert made.refuse_settings(LESION, sends=True) == (422, CONFIRM_SENDS)
-    saved = made.settings(LESION, sends=True, confirm_sends=True)
+    saved = approve(made, LESION)
     assert (saved["sends_by"], saved["sends_to"]) == (made.me()["id"], ["vision.test"])
     assert saved["sends_at"]
     status = made.status(LESION)
@@ -577,13 +835,13 @@ def test_images_leave_only_under_a_managers_standing_approval(lab):
     agent = going(made, LESION)
     assert (agent["state"], agent["takes"], agent["step"]) == ("manager", None, "first")
     assert agent["sentence"] == (
-        "First annotations send images to vision.test, which needs a manager’s approval. A "
-        "manager confirms them in New label, and can approve every later step there too."
+        "First annotations send images to Astra at vision.test, which needs a manager’s approval. "
+        "A manager confirms them in New label, and can approve every later step there too."
     )
     assert look(made, LESION) is None and reader.located == located
     assert store.get(Project, made.pid).defaults == {}
     # Approved again, the hosted model finds the label on the next cases.
-    made.settings(LESION, sends=True, confirm_sends=True)
+    approve(made, LESION)
     assert look(made, LESION) == "first" and reader.located > located
     assert {use.purpose for use in made.sent()} == {"locate"}
 
@@ -603,7 +861,7 @@ def test_the_check_is_left_out_without_the_approval_and_taken_with_it(http, clie
     )
     assert CHECK_NOT_APPROVED in status["notes"]
     assert look(made) is None and reader.looks == []
-    made.settings(sends=True, confirm_sends=True)
+    approve(made)
     status = made.status()
     assert CHECK_NOT_APPROVED not in status["notes"]
     assert (status["agent"]["state"], status["agent"]["takes"]) == ("working", "check")
@@ -616,7 +874,7 @@ def test_the_check_is_left_out_without_the_approval_and_taken_with_it(http, clie
     client.request("PUT", made.prefix + "/members", {"user_id": lead["id"], "roles": ["manager"]})
     sign_in(http, "lead")
     made.settings(sends=False)
-    made.settings(sends=True, confirm_sends=True)
+    approve(made)
     sign_in(http, "owner")
     assert made.status()["sends_by"] == "lead"
     client.request("PUT", made.prefix + "/members", {"user_id": lead["id"], "roles": ["annotator"]})
@@ -628,7 +886,7 @@ def test_with_auto_accept_the_check_reviews_training_cases_and_people_the_held_o
     made = lab(volumes=10)
     made.stand_ins()
     begin(made)
-    made.settings(sends=True, confirm_sends=True)
+    approve(made)
     made.settings(auto_accept=True, confirm_auto_accept=True)
     assert look(made) == "first"
     assert look(made) == "check"
@@ -874,7 +1132,7 @@ def test_cases_that_people_hold_are_waited_for_and_no_manager_is_asked(http, lab
         busy=[],
         waiting=3,
         sends_first=True,
-        host=None,
+        destination=None,
         approved=False,
         auto_accept=False,
         course=None,

@@ -44,7 +44,7 @@ import {
   labelRow,
   pill,
   runJobs,
-  runState,
+  labelFinished,
   runsTable,
 } from "./agent-parts.js";
 
@@ -205,8 +205,8 @@ function uses(state, agent) {
 function runs(state, agent) {
   if (agent.key === "label") {
     const labels = state.labelAgents || [];
-    const live = labels.filter((item) => runState(item).tone !== "done");
-    const done = labels.filter((item) => runState(item).tone === "done");
+    const live = labels.filter((item) => !labelFinished(item));
+    const done = labels.filter(labelFinished);
     return `<section class="agents-section" aria-labelledby="kind-runs-title">
       <div class="agents-heading"><h2 id="kind-runs-title">Runs of this agent</h2><p>${labels.length ? `${counted(labels.length, "label")}.` : "Not started for a label yet."}</p></div>
       ${live.length ? `<ul class="card run-rows">${live.map((item) => labelRow(state, item)).join("")}</ul>` : ""}

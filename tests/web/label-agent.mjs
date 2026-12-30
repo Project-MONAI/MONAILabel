@@ -61,6 +61,7 @@ const settings = (extra = {}) => ({
   project_id: "p",
   label_id: 1,
   treat_as_new: false,
+  batch_size: 5,
   train_at: 10,
   held_out_percent: 20,
   retrain_growth_percent: 50,
@@ -145,6 +146,13 @@ const status = (extra = {}) => {
       : null;
   return made;
 };
+const vision = {
+  id: "astra",
+  name: "Astra",
+  provider: "NVIDIA gateway",
+  host: "vision.test",
+  target: "astra-connection",
+};
 const standing = () => ({
   project_id: "p",
   label_id: 1,
@@ -177,6 +185,8 @@ const standing = () => ({
   notes: [],
   sends_by: null,
   sends_host: "vision.test",
+  vision_models: [vision],
+  sharing_approved: false,
 });
 
 const preview = (extra = {}) => ({
@@ -713,6 +723,40 @@ test("the steps are a short list with the current one marked", () => {
   assert.ok(!waiting.includes(" checked>"));
 });
 
+test("Start shows the confirmed choices at a glance and keeps training details collapsed", () => {
+  const summary = planView(
+    preview({
+      action: "start",
+      sentence: "Long description of the run.",
+      model: "Spleen local model 2",
+      held_out: 7,
+      start: {
+        recipe: "U-Net",
+        groups: 32,
+        min_held_out: 5,
+        batch_size: 10,
+        train_at: 10,
+        auto_accept: true,
+        continues: true,
+        training:
+          "50 epochs of 100 steps on crops of 96 voxels, resampled to 2 mm",
+        approved_vision: { name: "Vision <b>", host: "vision.test" },
+      },
+    }),
+  );
+  assert.ok(summary.includes("Spleen local model 2"));
+  assert.ok(summary.includes("Up to 10 cases"));
+  assert.ok(summary.includes("7 of 32 patient groups"));
+  assert.ok(summary.includes("10 accepted groups"));
+  assert.ok(summary.includes("Auto-accept eligible training cases"));
+  assert.ok(summary.includes("Vision &lt;b&gt; · vision.test"));
+  assert.ok(!summary.includes("Long description"));
+  assert.match(
+    summary,
+    /<details><summary>Training details<\/summary>.*50 epochs/,
+  );
+});
+
 test("a step that sends nothing asks for no approval", () => {
   const html = planView(preview());
   assert.ok(html.includes("<strong>5 cases · 2 held out</strong>"));
@@ -1027,6 +1071,7 @@ test("the record states what left, what each case cost and how each version scor
 test("the settings show auto-accept with its confirmation and what is fixed", () => {
   const html = settingsView(status({ learner: null }));
   for (const name of [
+    "batch_size",
     "train_at",
     "retrain_growth_percent",
     "held_out_percent",
@@ -1172,13 +1217,13 @@ test("a changed choice is never run with an earlier preview", async () => {
     action: "first",
     limit: 4,
   });
-  // Another step gets its own preview, and its own key.
+  // A one-time batch override stays with First annotations. The check gets its
+  // own preview, its own key and its own default number of cases.
   await page.input("step", "check");
   // With a step chosen the right shows its plan, and the sentence stays under the steps.
   assert.equal(page.form.querySelector(".label-step-sentence").hidden, false);
   assert.deepEqual(page.sent("/preview").at(-1).body, {
     action: "check",
-    limit: 4,
   });
   // A number out of range is not sent.
   page.form.valid = false;
@@ -1220,7 +1265,11 @@ test("sending images needs the approval that the preview asks for", async () => 
 
 test("a step without a job shows where the label stands next", async () => {
   const { answers, served } = answering({
-    status: status({ step: "start", steps: [step("start", true, true)] }),
+    status: status({
+      learner: null,
+      step: "start",
+      steps: [step("start", true, true)],
+    }),
     preview: preview({ action: "start", cases: 0 }),
     run: { action: "start", job_id: null, learner_id: "learner" },
   });
@@ -1229,9 +1278,28 @@ test("a step without a job shows where the label stands next", async () => {
   await labelAgent(page.ui, { label_id: 1 });
   await page.settle();
   assert.equal(page.submit.textContent, "Start New label");
-  // A step that takes no number of cases offers none.
-  assert.equal(page.holders["[data-limit]"].innerHTML, "");
+  // Before Start the count is the saved default for the whole run.
+  assert.equal(page.controls.save_settings, undefined);
+  assert.doesNotMatch(page.holders["[data-settings]"].innerHTML, /Save settings/);
+  assert.equal(page.controls.batch_size.value, "5");
+  await page.input("batch_size", { value: "10" });
+  await page.input("train_at", { value: "12" });
+  await page.input("continues", { checked: false });
+  await page.input("treat_as_new", { checked: true });
+  const request = {
+    action: "start",
+    start_settings: {
+      base_version: 3,
+      batch_size: 10,
+      train_at: 12,
+      continues: false,
+      treat_as_new: true,
+    },
+  };
+  assert.deepEqual(page.sent("/preview").at(-1).body, request);
   const next = await page.run();
+  assert.deepEqual(page.sent("/run")[0].body.request, request);
+  assert.equal(page.sent("/settings").length, 0);
   assert.equal(state.page, "overview");
   assert.ok(!page.calls.some((call) => call.watched));
   served.status = status();
@@ -1337,6 +1405,7 @@ test("settings are saved as changes, and auto-accept only with its confirmation"
   await page.click("save_settings");
   assert.deepEqual(page.sent("/settings")[0].body, { base_version: 3 });
   page.controls.train_at.value = "4";
+  page.controls.batch_size.value = "10";
   page.controls.dice_floor.value = "0.9";
   page.controls.case_floor.value = "0.6";
   page.controls.recipe.value = "nnunet-v2";
@@ -1348,6 +1417,7 @@ test("settings are saved as changes, and auto-accept only with its confirmation"
   assert.deepEqual(page.sent("/settings")[1].body, {
     base_version: 3,
     train_at: 4,
+    batch_size: 10,
     dice_floor: 0.9,
     case_floor: 0.6,
     recipe: "nnunet-v2",
@@ -2216,7 +2286,7 @@ test("My Work and the overview read where New label stands, for every member", (
   assert.match(source("agents.js"), /<h2 id="mask-title">/);
 });
 
-test("a step that sends images can approve the host for every later step", () => {
+test("a step can approve the displayed model and host for this label", () => {
   const sending = preview({
     remote: true,
     images: 38,
@@ -2227,7 +2297,7 @@ test("a step that sends images can approve the host for every later step", () =>
   const offered = planView(sending, [], 'vision.test"><b>');
   assert.ok(
     offered.includes(
-      '<label class="label-standing-approval"><input type="checkbox" name="standing"> Also approve every later step of this label that sends images to vision.test&quot;&gt;&lt;b&gt;, so that New label takes them itself.',
+      '<label class="label-standing-approval"><input type="checkbox" name="standing"> Allow automatic image sharing with Astra &lt;b&gt; at vision.test&quot;&gt;&lt;b&gt; for later steps of this label.',
     ),
   );
   // The approval of this step is still required, and the standing one is a choice.
@@ -2237,50 +2307,52 @@ test("a step that sends images can approve the host for every later step", () =>
   assert.ok(!planView(preview(), [], "vision.test").includes('name="standing"'));
 });
 
-test("the settings show the standing approval to send images, with its confirmation", () => {
+test("the settings identify the model, provider and endpoint before approval", () => {
   const off = settingsView(status());
-  assert.ok(off.includes('<fieldset class="label-sends"><legend>Sending images</legend>'));
-  assert.match(
-    off,
-    /<input type="checkbox" name="sends"\s*> Send images of this label to vision\.test without asking again/,
-  );
-  assert.ok(off.includes(`<p class="muted">Off. ${sendsNote}</p>`));
+  assert.ok(off.includes('<legend>Hosted vision</legend>'));
+  assert.ok(off.includes('<option value="astra" selected>Astra</option>'));
+  assert.ok(off.includes("<dt>Provider</dt><dd>NVIDIA gateway</dd>"));
+  assert.ok(off.includes("<dt>Endpoint</dt><dd>vision.test</dd>"));
+  assert.ok(off.includes("Allow automatic image sharing with Astra"));
+  assert.ok(off.includes(sendsNote));
   assert.ok(off.includes('name="confirm_sends"'));
-  // On: who approved it, since when and for which host. The confirmation is not asked again.
   const approved = settings({
     sends: true,
     sends_at: "2030-01-02T23:30:00Z",
     sends_to: ["vision.test"],
   });
-  const on = settingsView(status({ settings: approved, sends_by: "owner <b>" }));
+  const on = settingsView(status({
+    settings: approved,
+    sharing_approved: true,
+    sends_by: "owner <b>",
+  }));
   assert.match(on, /name="sends" checked\s*>/);
-  assert.ok(
-    on.includes(
-      "On since 2 January 2030 (UTC), approved by owner &lt;b&gt; for vision.test. ",
-    ),
-  );
+  assert.ok(on.includes("Approved by owner &lt;b&gt; on 2 January 2030 (UTC)"));
   assert.ok(!on.includes('name="confirm_sends"'));
-  assert.ok(!on.includes("does not cover"));
-  // It covers the host it was given for and no other.
-  const moved = settingsView(
-    status({ settings: approved, sends_by: "owner", sends_host: "other.test" }),
-  );
-  assert.ok(
-    moved.includes(
-      "The hosted vision model is now at other.test, which this does not cover: turn it off, save, and approve again.",
-    ),
-  );
-  // The account that approved it no longer manages the project.
-  assert.ok(
-    settingsView(status({ settings: approved })).includes(
-      "approved by a manager who no longer manages this project",
-    ),
-  );
-  // Without a hosted vision model there is no host to approve.
-  const none = settingsView(status({ sends_host: null }));
-  assert.match(none, /name="sends"\s+disabled> Send images of this label without asking again/);
-  assert.ok(none.includes("No hosted vision model is set up, so there is no host to approve."));
-  assert.ok(!none.includes('name="confirm_sends"'));
+  const stale = settingsView(status({ settings: approved }));
+  assert.ok(stale.includes("The previous approval no longer applies"));
+  assert.ok(stale.includes('name="confirm_sends"'));
+  assert.ok(!stale.includes('name="sends" checked'));
+  const none = settingsView(status({ hosted: null, sends_host: null, vision_models: [] }));
+  assert.ok(none.includes("connect one under Models"));
+  assert.ok(!none.includes('name="sends"'));
+});
+
+test("a manager can revoke an approval even when its model is unavailable", async () => {
+  const { answers } = answering({
+    status: status({
+      settings: settings({ sends: true, sends_to: ["vision.test"] }),
+      vision_models: [],
+      hosted: null,
+      sends_host: null,
+    }),
+  });
+  const page = dialogFor(pageState(), answers);
+  await labelAgent(page.ui);
+  await page.settle();
+  page.controls.revoke_sharing.checked = true;
+  await page.click("save_settings");
+  assert.deepEqual(page.sent("/settings")[0].body, { base_version: 3, sends: false });
 });
 
 test("the standing approval is saved as a change, with its confirmation", async () => {
@@ -2293,6 +2365,8 @@ test("the standing approval is saved as a change, with its confirmation", async 
   // The server refuses it without the confirmation: the page sends what was ticked.
   assert.deepEqual(page.sent("/settings").at(-1).body, {
     base_version: 3,
+    vision_model_id: "astra",
+    confirm_target: vision.target,
     sends: true,
     confirm_sends: false,
   });
@@ -2301,6 +2375,8 @@ test("the standing approval is saved as a change, with its confirmation", async 
   await page.click("save_settings");
   assert.deepEqual(page.sent("/settings").at(-1).body, {
     base_version: 3,
+    vision_model_id: "astra",
+    confirm_target: vision.target,
     sends: true,
     confirm_sends: true,
   });
@@ -2548,13 +2624,14 @@ test("a step that New label took meanwhile is no longer offered for confirmation
 
 test("the approval of every later step is saved after the step it is given with", async () => {
   const sending = preview({
+    vision,
     remote: true,
     images: 38,
     destinations: ["vision.test"],
     first: located,
   });
   const needs =
-    "First annotations send images to vision.test, which needs a manager’s approval.";
+    "First annotations send images to Astra at vision.test, which needs a manager’s approval.";
   const waiting = (extra = {}) =>
     status({
       route: "new",
@@ -2567,23 +2644,24 @@ test("the approval of every later step is saved after the step it is given with"
   await page.settle();
   // The step it waits at is chosen, and its preview offers the standing approval.
   assert.deepEqual(page.sent("/preview")[0].body, { action: "first" });
-  assert.ok(page.summary.innerHTML.includes('name="standing"> Also approve every later step of this label that sends images to vision.test,'));
+  assert.ok(page.summary.innerHTML.includes('name="standing"> Allow automatic image sharing with Astra &lt;b&gt; at vision.test '));
   // Without the tick only the step is confirmed.
   await page.run(["remote"]);
   assert.equal(page.sent("/run")[0].body.allow_remote, true);
   assert.equal(page.sent("/settings").length, 0);
   // With it the step is confirmed first: saved before, the approval would change the
-  // plan that is confirmed. It is saved against the settings as they are then.
+  // plan that is confirmed. It is saved against the settings in the preview.
   served.status = waiting({ settings: settings({ version: 6 }) });
   await page.run(["remote", "standing"]);
   const order = page.calls.filter((call) => call.path).map((call) => `${call.method} ${call.path}`);
-  assert.deepEqual(order.slice(-3), [
+  assert.deepEqual(order.slice(-2), [
     `POST ${base}/run`,
-    `GET ${base}`,
     `PUT ${base}/settings`,
   ]);
   assert.deepEqual(page.sent("/settings")[0].body, {
-    base_version: 6,
+    base_version: 3,
+    vision_model_id: "astra",
+    confirm_target: vision.target,
     sends: true,
     confirm_sends: true,
   });
@@ -2604,11 +2682,13 @@ test("the approval of every later step is saved after the step it is given with"
       waiting({
         settings: settings({ sends: true, sends_to: ["vision.test"] }),
         sends_by: "owner",
+        sharing_approved: true,
       }),
       sending,
     ],
     [waiting(), { ...sending, destinations: ["other.test"] }],
-    [waiting({ sends_host: null }), sending],
+    [waiting({ hosted: null, vision_models: [] }), sending],
+    [waiting(), { ...sending, vision: { ...vision, target: "new-model" } }],
   ]) {
     const { answers: other } = answering({ status: state, preview: plan });
     const shown = dialogFor(pageState(), other);

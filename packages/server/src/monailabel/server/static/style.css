@@ -1943,11 +1943,44 @@ dialog:has(.dataset-import-choices) {
 .dataset-import-choices {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 0 16px;
   align-items: start;
 }
 .dataset-import-choices > * {
   min-width: 0;
+}
+.dataset-import-choices label {
+  margin: 0 0 14px;
+}
+.dataset-split-preview {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 8px;
+  margin: 0 0 10px;
+}
+.dataset-split-preview span {
+  padding: 12px 14px;
+  background: var(--mint);
+  color: var(--deep);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.dataset-split-preview span + span {
+  background: #edf3fe;
+  color: #284c84;
+}
+.dataset-split-preview strong {
+  display: block;
+  font-size: 15px;
+}
+.dataset-source {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.dataset-source p {
+  margin: 6px 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 @media (max-width: 600px) {
   .dataset-import-choices {

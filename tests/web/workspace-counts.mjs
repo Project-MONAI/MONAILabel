@@ -372,6 +372,10 @@ test("a sample dataset import of one image says one image", async (t) => {
   controls.limit.value = "1";
   await importDatasetTemplate(w.ui);
   const summary = w.page.querySelector("#dataset-import-summary");
+  assert.equal(controls.split.value, "combined");
+  assert.match(summary.textContent, /at least 2 samples/);
+  controls.split.value = "pool";
+  controls.split.onchange();
   assert.equal(
     controls.amount.options[0].textContent,
     "Custom subset · 1 sample",

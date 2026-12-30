@@ -77,7 +77,14 @@ def prune_labels(
             # Chat transcripts contain historical copies of whole projects. They do
             # not make every old label a live dependency of an unrelated sample.
             # New label settings describe a label; they are no use of it.
-            if kind in {"Conversation", "ToolExecution", "JobLog", "LabelWork", "LabelCourse"}:
+            if kind in {
+                "Conversation",
+                "ToolExecution",
+                "JobLog",
+                "LabelWork",
+                "LabelCourse",
+                "LabelModelFloor",
+            }:
                 continue
             if kind == "Job" and not referenced_assets(data):
                 continue
@@ -127,8 +134,8 @@ def prune_labels(
         return
     # A removed label's New label settings go with it. Label IDs are never reused.
     session.connection.executemany(
-        "DELETE FROM records WHERE kind IN ('LabelWork','LabelCourse') AND project_id=? "
-        "AND json_extract(data,'$.label_id')=?",
+        "DELETE FROM records WHERE kind IN ('LabelWork','LabelCourse','LabelModelFloor') "
+        "AND project_id=? AND json_extract(data,'$.label_id')=?",
         [(project.id, label_id) for label_id in obsolete],
     )
     session.update(

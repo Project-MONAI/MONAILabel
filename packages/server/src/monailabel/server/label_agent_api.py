@@ -19,6 +19,7 @@ from monailabel.core.label_agent import (
     LabelProgress,
     LabelRecord,
     LabelRun,
+    LabelRunTarget,
     LabelSettingsUpdate,
     LabelStatus,
     LabelStepRequest,
@@ -71,6 +72,28 @@ def run(
     key: Idempotency = None,
 ) -> LabelRun:
     return service.label_agent.run(project_id, label_id, body, user.id, key)
+
+
+@router.post("/stop")
+def stop(
+    project_id: str, label_id: int, body: LabelRunTarget, service: Service, user: Principal
+) -> LabelWork:
+    return service.label_agent.control(project_id, label_id, body, "stop", user.id)
+
+
+@router.post("/resume")
+def resume(
+    project_id: str, label_id: int, body: LabelRunTarget, service: Service, user: Principal
+) -> LabelWork:
+    return service.label_agent.control(project_id, label_id, body, "resume", user.id)
+
+
+@router.delete("")
+def delete_run(
+    project_id: str, label_id: int, body: LabelRunTarget, service: Service, user: Principal
+) -> dict[str, bool]:
+    service.label_agent.control(project_id, label_id, body, "delete", user.id)
+    return {"deleted": True}
 
 
 @router.get("/record")

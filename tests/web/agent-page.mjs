@@ -226,7 +226,7 @@ const score = (extra = {}) => ({
   ...extra,
 });
 const record = (extra = {}) => ({
-  images_sent: 12,
+  images_sent: 0,
   sent: [],
   corrections: [],
   versions: [],
@@ -649,9 +649,11 @@ test("a manager reads a run in order: where it is, what is happening, what needs
   // masks. The switch says that it goes on by itself, so the line does not.
   assert.ok(page.includes(`<p class="run-facts">Started ${clock("2030-01-01T09:00:00Z")} · round 2 · under owner · first masks with GPT Astra</p>`));
   assert.match(page, /<input type="checkbox" role="switch" name="continues" aria-describedby="agent-going-state" checked> Go on by itself/);
-  // One way to the settings, and none to the dialog from the head: the dialog opens
-  // from what needs it.
-  assert.match(page, /<div class="toolbar"><label class="label-going-switch"[^>]*>[\s\S]*?<\/span><button type="button" class="secondary" data-action="agents-tab" data-id="settings">[\s\S]*?Settings[\s\S]*?<\/button><\/div>\s*<\/div>/);
+  const head = page.slice(places[0], places[1]);
+  assert.match(head, /data-action="agents-tab" data-id="settings">[\s\S]*?Settings/);
+  assert.match(head, /data-action="agent-stop" data-id="1">[\s\S]*?Stop run/);
+  assert.match(head, /data-action="agent-delete" data-id="1">[\s\S]*?Delete run/);
+  assert.ok(!head.includes("agent-resume"));
   assert.ok(!page.includes("Open New label"));
   // What is happening: the work under way, with the ways to follow and to cancel it.
   assert.match(page, /<div class="handoff work" role="status"><span class="handoff-mark" aria-hidden="true">42%<\/span><div class="handoff-text"><strong>Train a local model · Training<\/strong><p>Epoch 21 of 50<\/p><\/div>/);
@@ -693,7 +695,7 @@ test("a manager reads a run in order: where it is, what is happening, what needs
     ["Images leave the server", "Never"],
     ["Goes on by itself", "On"],
     ["Accepts without a person", "Never"],
-    ["Cases per round", "Up to 5"],
+    ["Cases per batch", "Up to 5"],
     ["Training starts at", "10 accepted groups"],
     ["Score asked of a local model", "0.85 · every case 0.70"],
   ])
@@ -712,10 +714,10 @@ test("a manager reads a run in order: where it is, what is happening, what needs
   assert.match(page, /<h3 id="run-waits-title">Who it waits for<\/h3><ul class="need" aria-labelledby="run-waits-title"><li class="waits"><i aria-hidden="true">!<\/i><div><strong>Annotators<\/strong> inspect 2 generated masks in My Work<\/div><\/li><li class="waits"><i aria-hidden="true">!<\/i><div><strong>Reviewers<\/strong> review 3 submitted cases<\/div><\/li><\/ul>/);
   assert.ok(!page.includes("<strong>Managers</strong>") && !page.includes("have nothing"));
   // What it made, as links to where that is.
-  assert.ok(page.includes('<h3 id="run-made-title" class="made-title">What it made</h3>'));
-  assert.ok(page.includes('<button type="button" class="link-button" data-page="work">2 in My Work</button> · <button type="button" class="link-button" data-page="review" data-review-filter="all">11 in Reviews</button>'));
+  assert.ok(page.includes('<h3 id="run-made-title" class="made-title">Run summary</h3>'));
+  assert.ok(page.includes('<button type="button" class="link-button" data-page="work">2 in My Work</button> · <button type="button" class="link-button" data-page="review" data-review-filter="pending">3 pending review</button> · <button type="button" class="link-button" data-action="agents-case-filter" data-id="accepted">8 accepted</button>'));
   assert.ok(page.includes('<div><dt>Versions</dt><dd><button type="button" class="link-button" data-page="models">2 under Models</button></dd></div>'));
-  assert.ok(page.includes("<div><dt>Images sent out</dt><dd>12</dd></div>"));
+  assert.ok(page.includes("<div><dt>Images sent since start</dt><dd>0</dd></div>"));
   // The latest log lines of the work under way, as text.
   assert.match(page, /<h3 id="run-log-title">Training under way<\/h3>\s*<progress value="0\.42" max="1" aria-label="Training progress"><\/progress>/);
   assert.match(page, /<pre class="code" tabindex="0" aria-label="Latest log lines of Training">.* epoch 21 &lt;b&gt; loss 0\.31\n.* ERROR nan<\/pre>/);
@@ -726,7 +728,7 @@ test("a manager reads a run in order: where it is, what is happening, what needs
   quiet.labelAgents[0] = quiet.agentDetail.status.agent = going({ job });
   const calm = agentsPage(quiet, statusOf);
   assert.ok(!calm.includes("run-waits-title"));
-  assert.ok(calm.includes('<h3 id="run-made-title">What it made</h3>'));
+  assert.ok(calm.includes('<h3 id="run-made-title">Run summary</h3>'));
   // What was read for another label is not shown for this one.
   const stale = agentsPage({ ...state, agentDetail: { ...state.agentDetail, key: "label-2" } }, statusOf);
   assert.ok(stale.includes("Reading where the label stands…"));
@@ -937,6 +939,56 @@ test("what happened is told as the record holds it: by round, a step with what c
   assert.equal(events(state, going(), record({ taken: [] })).length, 0);
 });
 
+test("review shows the missing approval and separates run activity from prior label history", () => {
+  const item = going({
+    state: "review", step: "review", path: path("review", { check: "sending not approved" }),
+    generated: 10, mine: 10, accepted: 6, cases: 32,
+  });
+  const about = status({
+    agent: item,
+    settings: { ...status().settings, auto_accept: true, check_slices: "few" },
+    sends_host: "vision.test", sharing_approved: false,
+    checks: { masks: 0, unchecked: 10 },
+    cases: { evaluation_only: 9 },
+    steps: [{ action: "check", available: true }],
+  });
+  const before = "2030-01-01T08:50:00Z";
+  const during = "2030-01-01T09:30:00Z";
+  const use = {
+    purpose: "annotate", job_kind: "annotate", model: "Astra", destination: "vision.test",
+    images: 2, first_at: before, last_at: before,
+  };
+  const kept = record({
+    corrections: [
+      { name: "independent", accepted_at: during, evaluation_only: true },
+      { name: "prior", accepted_at: before },
+      ...Array.from({length: 5}, (_, i) => ({name: `scan-${i}`, accepted_at: during})),
+    ],
+    sent: [use], images_sent: 2,
+  });
+  const view = (tab, history = kept, current = about) => agentsPage(project({
+    agent: "label-1", agentTab: tab, labelAgents: [item],
+    agentDetail: { key: "label-1", status: current, record: history },
+  }), statusOf);
+  const overview = view("overview");
+  assert.ok(overview.includes("Auto-accept needs a vision check. Automatic image sharing is off."));
+  assert.match(overview, /data-action="agent-label" data-id="1:check"[^>]*>Preview check/);
+  assert.ok(overview.includes("5 cases accepted by people"));
+  assert.ok(overview.includes("1 accepted before start · 9 evaluation-only cases excluded"));
+  assert.ok(!overview.includes("independent") && !overview.includes("prior"));
+  assert.ok(overview.includes("Images sent since start</dt><dd>0"));
+  assert.ok(overview.includes("6 accepted</button>") && !overview.includes("pending review</button>"));
+  const activity = view("activity");
+  assert.ok(activity.includes('class="round-name">Before this run</li>'));
+  assert.ok(activity.includes("prior") && !activity.includes("independent"));
+  assert.ok(activity.includes('data-th="Period">Before this run'));
+  assert.ok(activity.includes("Manual annotation"));
+  const mixed = { ...kept, sent: [{ ...use, last_at: during }] };
+  assert.ok(view("overview", mixed).includes("All-time totals only"));
+  assert.ok(view("activity", mixed).includes("Before and after start"));
+  assert.ok(!view("overview", kept, { ...about, sharing_approved: true }).includes("Preview check"));
+});
+
 test("a run's page has parts that the address keeps: the model, the activity and the settings", () => {
   const item = going({ state: "stopped", step: "train", takes: "train", reason: "Too few cases.", sentence: "Too few cases. A manager confirms." });
   const versions = [
@@ -951,6 +1003,10 @@ test("a run's page has parts that the address keeps: the model, the activity and
     specialist: { id: "s", name: "VISTA3D" },
     settings: { ...base, check_slices: "few", correct_flagged: true, recipe: "nnunet-v2", modality: "CT", held_out_percent: 20, retrain_growth_percent: 50, auto_accept: true },
     auto_accept_by: "owner",
+    sends_host: "vision.test",
+    sends_by: "owner",
+    sharing_approved: true,
+    vision_models: [{ id: "h", name: "GPT Astra", provider: "NVIDIA gateway", host: "vision.test" }],
     candidate: { model_id: "v3", name: "Spleen local model", dice: 0.91, passes: true, sentence: "It meets what this run asks." },
     // A status of an earlier server offered a default to restore. The page has no place for it.
     restore: { promotion_id: "pr", model: { id: "v3", name: "Spleen local model" }, previous: null, sentence: `It replaced ${hostile}.` },
@@ -959,6 +1015,7 @@ test("a run's page has parts that the address keeps: the model, the activity and
     versions,
     taken: [],
     held: [{ action: "train", at: "2030-01-01T14:00:00Z", by: "owner", held: "Too few cases.", ran: false }],
+    images_sent: 12,
     sent: [{ purpose: "check", job_kind: "mask_check", model: "GPT Astra", model_ref: "astra", destination: "api.example", images: 12, requests: 3, first_at: "2030-01-01T09:20:00Z", last_at: "2030-01-01T09:21:00Z" }],
   });
   const listed = [
@@ -1070,20 +1127,14 @@ test("a run's page has parts that the address keeps: the model, the activity and
   const begun = (groups) => at("overview", { agentDetail: { ...state.agentDetail, status: { ...state.agentDetail.status, groups } } });
   assert.ok(begun({ accepted: 8, accepted_training: 6, accepted_held_out: 2, scorable_held_out: 1, held_out: 2 }).includes("They are never trained on. The accepted masks of 1 group began as the model’s own, so it is not scored.</p>"));
   assert.ok(begun({ accepted: 8, accepted_training: 6, accepted_held_out: 2, scorable_held_out: 2, held_out: 2 }).includes("They are never trained on.</p>"));
-  // Activity: the whole of it, with the step that is held and why, and what was sent
-  // out. The held step is why it stopped, so that is not said twice.
+  // The held step is shown once. Cumulative transfers have their own section.
   const whole = events(state, item, kept, true);
-  assert.deepEqual([whole[0], whole.at(-1)].map((event) => [event.who, event.text, event.small]), [
-    ["hold", "Held: Train a local model", "Too few cases."],
-    ["agent", "Sent 12 images to api.example", "Check · GPT Astra · in all, until then"],
-  ]);
-  assert.ok(!whole.some((event) => event.text === "Stopped"));
-  // Images that a person asked a hosted model to annotate are that person's, not a step.
-  const asked = events(state, item, { ...kept, sent: [{ ...kept.sent[0], purpose: "annotate", job_kind: "annotate", images: 1 }] }, true);
-  assert.deepEqual(
-    asked.filter((event) => event.text.startsWith("Sent ")).map((event) => [event.who, event.text, event.small]),
-    [["person", "Sent 1 image to api.example", "Annotation · GPT Astra · asked for by a person · in all, until then"]],
-  );
+  assert.equal(whole[0].text, "Held: Train a local model");
+  assert.equal(whole[0].small, "Too few cases.");
+  assert.ok(!whole.some((event) => event.text === "Stopped" || event.text.startsWith("Sent ")));
+  assert.ok(first.includes("Images sent since start</dt><dd>12"));
+  assert.ok(at("activity").includes("Image sharing for this label · all time"));
+  assert.ok(at("activity").includes('data-th="Model">GPT Astra<small>api.example</small>'));
   const short = events(state, item, kept);
   assert.equal(short[0].text, "Stopped");
   assert.ok(!short.some((event) => event.who === "hold" || event.text.startsWith("Sent")));
@@ -1093,20 +1144,24 @@ test("a run's page has parts that the address keeps: the model, the activity and
   // Settings: every rule as a value, and one button that opens the dialog on them.
   const settings = at("settings");
   assert.equal(count(settings, 'data-action="agent-label" data-id="1:advanced"'), 1);
+  assert.ok(settings.includes('data-action="agent-batch-size" data-id="1"'));
   assert.match(settings, /<div class="run-settings-head">[\s\S]*?data-id="1:advanced">[\s\S]*?Change settings/);
   assert.deepEqual([...settings.matchAll(/<h3 id="run-set-(\w+)">([^<]+)<\/h3>/g)].map((m) => m[2]), ["How it goes on", "The check of generated masks", "Training", "What the run asks of a local model"]);
   for (const [name, value] of [
     ["Goes on by itself", `On, under owner since ${clock("2030-01-01T09:05:00Z")}`],
-    ["Images leave the server", "Never"],
+    ["Vision model", "GPT Astra"],
+    ["Provider", "NVIDIA gateway"],
+    ["Endpoint", "vision.test"],
+    ["Images leave the server", "To GPT Astra at vision.test, approved by owner"],
     ["Accepts without a person", "Training cases that pass every check, turned on by owner"],
     ["First masks", "VISTA3D, on this server"],
-    ["Slices a check sends", "A few per label"],
-    ["What a check flags", "Corrected with a local model"],
+    ["Slices a check sends", "Every annotated slice"],
+    ["Automatically fix flagged mask errors", "On with a compatible local model"],
     ["Recipe", "nnU-Net · CT"],
     ["Held-out share", "20% of patient groups"],
     ["Training starts at", "10 accepted patient groups"],
     ["Trains again after", "50% more accepted groups"],
-    ["Accepted held-out groups a comparison needs", "2"],
+    ["Minimum accepted held-out groups for evaluation", "2"],
     ["Dice on held-out cases", "0.85"],
     ["Dice every held-out case needs", "0.70"],
   ])
@@ -1119,9 +1174,9 @@ test("a run's page has parts that the address keeps: the model, the activity and
   assert.match(app, /if \(name === "agents-open"\) \{[\s\S]*?state\.agentTab = null;/);
   // The Agents item of the navigation opens the runs and the agents, whatever was open.
   assert.match(app, /if \(b\.dataset\.page === "agents"\) state\.agent = state\.agentTab = null;/);
-  // A part may need more than was read, so the page reads again; a filter needs nothing.
+  // Opening Cases from the overview loads the case list before applying a filter.
   assert.match(app, /if \(name === "agents-tab"\) \{[\s\S]*?return loadAgent\(\);\s*\}/);
-  assert.match(app, /if \(name === "agents-case-filter"\) \{\s*state\.agentCaseFilter = id;\s*render\(\);/);
+  assert.match(app, /if \(name === "agents-case-filter"\) \{\s*state\.agentCaseFilter = id;[\s\S]*?state\.agentTab = "cases";\s*await loadAgent\(\);/);
 });
 
 test("the chart of scores draws each version, the score the run asks for, and the compared model", () => {
@@ -1218,6 +1273,13 @@ test("the page reads a label's status, record and log lines, and only what the a
   const open = await agentDetail({ ...state, agentTab: "cases" }, api);
   assert.deepEqual(calls, ["/projects/p/labels/1/agent", "/projects/p/labels/1/agent/record", "/projects/p/labels/1/agent/cases", "/jobs/j1/logs?limit=12"]);
   assert.deepEqual(open.cases, [{ asset_id: "a" }]);
+  // An older server can identify evaluation-only references through the case list.
+  answers["/projects/p/labels/1/agent"].cases.evaluation_only = 1;
+  answers["/projects/p/labels/1/agent/record"].corrections = [{asset_id: "a"}, {asset_id: "b"}];
+  answers["/projects/p/labels/1/agent/cases"].push({asset_id: "b", membership: "evaluation_only"});
+  const mixed = await agentDetail(state, api);
+  assert.deepEqual(mixed.record.corrections, [{asset_id: "a"}]);
+  assert.equal(answers["/projects/p/labels/1/agent/record"].corrections.length, 2);
   // A member reads no status of a manager's, and a log that is refused costs only the log.
   calls.length = 0;
   const member = project({ roles: ["annotator"], agent: "label-1", labelAgents: [going({ job: { id: "j2", kind: "train", progress: 0.1 } })] });

@@ -15,7 +15,7 @@ Once a manager starts New label for a label, it takes each next step that it wou
 otherwise propose, and waits only for the people who review. A step is planned and run
 exactly as a manager's confirmation would run it, under the manager who turned this
 on, so every guard of a confirmed step holds. Images leave only under a manager's
-standing approval of their host. A step that failed waits for a manager, and a step is
+standing approval of their model and host. A step that failed waits for a manager, and a step is
 never taken a second time while nothing has changed.
 """
 
@@ -32,6 +32,7 @@ from monailabel.core.errors import Conflict, DomainError, NotFound
 from monailabel.core.label_agent import (
     Action,
     Going,
+    HostedVision,
     LabelCourse,
     LabelRun,
     LabelStepRequest,
@@ -41,7 +42,6 @@ from monailabel.core.label_agent import (
     StepTaken,
 )
 from monailabel.core.models import TERMINAL_STATUSES, Job, JobStatus, User
-from monailabel.server.jobs import label_run
 from monailabel.server.storage import Session
 
 if TYPE_CHECKING:
@@ -84,10 +84,7 @@ NEEDS_APPROVAL = (
     "confirms them in New label, and can approve every later step there too."
 )
 NO_PROGRESS = "{} ran and left the label where it was."
-CONFIRM_SENDS = (
-    "Confirm that images of this label may be sent without asking again. Every step that "
-    "sends them then runs by itself."
-)
+CONFIRM_SENDS = "Confirm automatic image sharing with the selected vision model and endpoint."
 NOTHING_TO_SEND_TO = "No hosted vision model is set up, so there is no host to approve."
 SENDER_GONE = (
     "The account that approved sending images no longer manages this project. A manager "
@@ -99,7 +96,7 @@ AFTER_START = (
     "groups and compares the trained version on held-out cases. It says how that version "
     "scored and does not change which model is used: people choose."
 )
-AFTER_START_SENDS = "A step that sends images waits for a manager’s approval of the host."
+AFTER_START_SENDS = "A manager must approve the model and endpoint before images are sent."
 AFTER_START_OFF = "“Go on by itself” is off, so every further step waits for a manager."
 
 
@@ -123,13 +120,15 @@ class Turn:
     blocked: bool = False
 
 
-def approves(settings: LabelWork, sender: User | None, destinations: Sequence[str]) -> bool:
-    """Whether a manager's standing approval covers every host a step would send to."""
+def approves(settings: LabelWork, sender: User | None, vision: HostedVision | None) -> bool:
+    """A shared gateway does not make different models interchangeable."""
     return bool(
         settings.sends
         and sender is not None
-        and destinations
-        and set(destinations) <= set(settings.sends_to)
+        and vision is not None
+        and settings.vision_model_id == vision.id
+        and settings.sends_target == vision.target
+        and vision.host in settings.sends_to
     )
 
 
@@ -180,7 +179,7 @@ def turn(
     busy: Sequence[str],
     waiting: int,
     sends_first: bool,
-    host: str | None,
+    destination: str | None,
     approved: bool,
     auto_accept: bool,
     course: LabelCourse | None,
@@ -221,7 +220,9 @@ def turn(
                 return Turn("people", in_use, at="first")
             return Turn("manager", first.sentence, at="first", blocked=True)
         if sends_first and not approved:
-            return Turn("manager", NEEDS_APPROVAL.format(host or "a hosted model"), at="first")
+            return Turn(
+                "manager", NEEDS_APPROVAL.format(destination or "a hosted model"), at="first"
+            )
         return held("first", course, ended) or Turn("working", first.sentence, "first")
     return Turn("done", done)
 
@@ -249,10 +250,14 @@ def course_of(session: Session, project_id: str, label_id: int) -> LabelCourse |
         return None
 
 
-def remember(session: Session, project_id: str, label_id: int, entry: StepTaken) -> None:
+def remember(session: Session, work: LabelWork, entry: StepTaken) -> None:
     """Keep a step that New label took by itself, or why it could not take it."""
     from monailabel.server.label_agent import record_id
 
+    # A stop or deletion can win the race with a step returning from submission.
+    if session.get(LabelWork, work.id).version != work.version:
+        return
+    project_id, label_id = work.project_id, work.label_id
     course = course_of(session, project_id, label_id)
     fresh = course is None
     if course is None:
@@ -324,7 +329,7 @@ class Continuation:
         for work in self.store.list(LabelWork):
             if self._stop.is_set():
                 break
-            if not (work.learner_id and work.continues and work.continues_by):
+            if work.paused or not (work.learner_id and work.continues and work.continues_by):
                 continue
             try:
                 if job_id := self._working.get(work.id):
@@ -357,12 +362,12 @@ class Continuation:
             work = self.store.get(LabelWork, record_id(project_id, label_id))
         except NotFound:
             return None
-        if not (work.learner_id and work.continues and work.continues_by):
+        if work.paused or not (work.learner_id and work.continues and work.continues_by):
             return None
         user_id = work.continues_by
         status = agent.status(project_id, label_id, user_id)
         going = status.agent
-        if going is None or not going.on:
+        if going is None or not going.on or status.settings.version != work.version:
             return None
         if going.job is not None:
             self._working[work.id] = going.job.id
@@ -377,14 +382,19 @@ class Continuation:
         except DomainError as error:
             if error.status in (401, 403, 404):
                 raise
-            self._hold(project_id, label_id, action, going.by, "", str(error))
+            self._hold(work, action, going.by, "", str(error))
             return None
         preview, facts = planned.preview, planned.facts
+        if facts.settings.version != work.version:
+            return None
         key = step_key(planned)
         if preview.blocker:
-            self._hold(project_id, label_id, action, going.by, key, preview.blocker)
+            self._hold(work, action, going.by, key, preview.blocker)
             return None
-        if preview.remote and not approves(facts.settings, facts.sender, preview.destinations):
+        if preview.remote and (
+            not approves(facts.settings, facts.sender, preview.vision)
+            or not set(preview.destinations) <= set(facts.settings.sends_to)
+        ):
             # Where the label stands already says that a manager's approval is missing.
             return None
         taken = facts.course.taken.get(action) if facts.course else None
@@ -400,39 +410,35 @@ class Continuation:
                     with self.store.transaction() as session:
                         remember(
                             session,
-                            project_id,
-                            label_id,
+                            work,
                             taken.model_copy(update={"held": NO_PROGRESS.format(NAMES[action])}),
                         )
                 return None
         try:
-            # The work this step starts is kept as this label's own.
-            with label_run(label_id):
-                run = agent.run(
-                    project_id,
-                    label_id,
-                    RunLabelStep(
-                        request=request,
-                        fingerprint=preview.fingerprint,
-                        project_version=preview.project_version,
-                        allow_remote=preview.remote,
-                    ),
-                    user_id,
-                    by_itself=True,
-                )
+            run = agent.run(
+                project_id,
+                label_id,
+                RunLabelStep(
+                    request=request,
+                    fingerprint=preview.fingerprint,
+                    project_version=preview.project_version,
+                    allow_remote=preview.remote,
+                ),
+                user_id,
+                by_itself=True,
+            )
         except Conflict:
             # Something changed while the step was planned. The next look plans it again.
             return None
         except DomainError as error:
             if error.status in (401, 403, 404):
                 raise
-            self._hold(project_id, label_id, action, going.by, key, str(error))
+            self._hold(work, action, going.by, key, str(error))
             return None
         with self.store.transaction() as session:
             remember(
                 session,
-                project_id,
-                label_id,
+                work,
                 StepTaken(
                     action=action,
                     at=datetime.now(UTC),
@@ -447,14 +453,11 @@ class Continuation:
         logger.info("New label took the step %s for label %s", action, work.id)
         return run
 
-    def _hold(
-        self, project_id: str, label_id: int, action: Action, by: str | None, key: str, why: str
-    ) -> None:
+    def _hold(self, work: LabelWork, action: Action, by: str | None, key: str, why: str) -> None:
         with self.store.transaction() as session:
             remember(
                 session,
-                project_id,
-                label_id,
+                work,
                 StepTaken(
                     action=action,
                     at=datetime.now(UTC),

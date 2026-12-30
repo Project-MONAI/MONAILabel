@@ -175,6 +175,7 @@ def test_responses_polygon_adapter_and_explicit_2d_boundary(monkeypatch):
         ("switchyard/openai/gpt-5.6-sol", "high", "max_completion_tokens"),
         ("azure/openai/gpt-6-astra", "high", "max_completion_tokens"),
         ("azure/anthropic/claude-opus-5", None, "max_completion_tokens"),
+        ("aws/anthropic/bedrock-claude-sonnet-5-6", None, "max_completion_tokens"),
         ("my-custom-gemini-vision-model", None, "max_tokens"),
     ],
 )
@@ -189,8 +190,15 @@ def test_chat_polygon_adapter_uses_exact_model_and_environment_key(
         assert request.headers["authorization"] == "Bearer test-key"
         assert data["response_format"]["json_schema"]["strict"] is True
         output_schema = data["response_format"]["json_schema"]["schema"]
-        assert output_schema["properties"]["polygons"]["maxItems"] == 64
-        assert output_schema["$defs"]["Polygon"]["properties"]["points"]["maxItems"] == 512
+        polygons_schema = output_schema["properties"]["polygons"]
+        points_schema = output_schema["$defs"]["Polygon"]["properties"]["points"]
+        if "bedrock-claude" in provider_model:
+            assert "maxItems" not in polygons_schema and "maxItems" not in points_schema
+            assert "maxItems: 64" in polygons_schema["description"]
+            assert "maxItems: 512" in points_schema["description"]
+        else:
+            assert polygons_schema["maxItems"] == 64
+            assert points_schema["maxItems"] == 512
         assert data[max_tokens_field] == 2048
         assert len({"max_tokens", "max_completion_tokens"} & data.keys()) == 1
         if reasoning_effort:

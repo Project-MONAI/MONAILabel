@@ -57,7 +57,8 @@ AUTO_REVIEWER = "new-label"
 # Manager: it needs something that only a manager gives, such as an approval to send
 # images. Stopped: a step it took failed or changed nothing. Done: nothing waits.
 # "people" is a label whose remaining cases are held by work of people that is under way.
-Going = Literal["off", "working", "review", "people", "manager", "stopped", "done"]
+# A manager can pause the whole run independently of a failed step.
+Going = Literal["off", "working", "review", "people", "manager", "stopped", "paused", "done"]
 # The steps of one round of a label, as the pages draw them. "annotate" is the first
 # annotations, which make the masks of a round.
 Stage = Literal["start", "annotate", "check", "review", "train", "compare"]
@@ -70,6 +71,8 @@ class LabelWork(Record):
     label_id: int = Field(ge=1, le=255)
     # Ignore the local specialist models for this label.
     treat_as_new: bool = False
+    # Maximum cases per first-annotation batch, including automatic rounds.
+    batch_size: int = Field(default=5, ge=1, le=100)
     # Accepted patient groups at which training is proposed.
     train_at: int = Field(default=10, ge=2, le=10000)
     held_out_percent: int = Field(default=20, ge=5, le=50)
@@ -99,19 +102,38 @@ class LabelWork(Record):
     # The training setup that New label created for this label. Its split says which
     # cases are held out.
     learner_id: str | None = None
+    paused: bool = False
     # Once started, New label takes each next step by itself and waits only for the
     # people who review. It does so under the manager who confirmed Start or turned
     # this on, from that time, and only while that account manages the project.
     continues: bool = True
     continues_by: str | None = None
     continues_at: datetime | None = None
-    # A manager's standing approval to send images of this label to the hosts named,
-    # so that a step which sends them need not be confirmed each time.
+    # An explicit choice is kept even if the connection becomes unavailable.
+    vision_model_id: str | None = None
+    # Automatic sharing is scoped to this label and the exact model connection.
+    # An earlier approval that named only a host needs a new confirmation.
+    sends_target: str | None = None
     sends: bool = False
     sends_by: str | None = None
     sends_at: datetime | None = None
     sends_to: list[str] = Field(default_factory=list)
     version: int = 0
+
+
+class LabelRunTarget(Contract):
+    """The specific run and revision the manager saw."""
+
+    learner_id: str = Field(min_length=1)
+    base_version: int = Field(ge=0)
+
+
+class LabelModelFloor(Record):
+    """The per-case promotion threshold of a training setup whose run was deleted."""
+
+    project_id: str
+    label_id: int
+    case_floor: float
 
 
 class StepTaken(Contract):
@@ -150,6 +172,7 @@ class LabelCourse(Record):
 class LabelSettingsUpdate(Contract):
     base_version: int = Field(ge=0)
     treat_as_new: bool | None = None
+    batch_size: int | None = Field(default=None, ge=1, le=100)
     train_at: int | None = Field(default=None, ge=2, le=10000)
     held_out_percent: int | None = Field(default=None, ge=5, le=50)
     retrain_growth_percent: int | None = Field(default=None, ge=10, le=1000)
@@ -165,9 +188,11 @@ class LabelSettingsUpdate(Contract):
     # Turning auto-accept on is refused without this.
     confirm_auto_accept: bool = False
     continues: bool | None = None
+    vision_model_id: str | None = Field(default=None, min_length=1)
     sends: bool | None = None
     # Turning the standing approval on is refused without this.
     confirm_sends: bool = False
+    confirm_target: str | None = None
 
 
 class HostedUse(Record):
@@ -353,6 +378,14 @@ class ModelRef(Contract):
     name: str
 
 
+class HostedVision(ModelRef):
+    """A configured choice, with an opaque identity for confirming this connection."""
+
+    provider: str
+    host: str
+    target: str
+
+
 class StepState(Contract):
     action: Action
     available: bool
@@ -478,6 +511,8 @@ class LabelStatus(Contract):
     override: bool
     specialist: ModelRef | None = None
     hosted: ModelRef | None = None
+    vision_models: list[HostedVision] = Field(default_factory=list)
+    sharing_approved: bool = False
     # The closest names a specialist supports, when none supports this label.
     suggestions: list[str] = Field(default_factory=list)
     # Why New label cannot work on this project.
@@ -502,17 +537,35 @@ class LabelStatus(Contract):
     agent: LabelProgress | None = None
     # Who gave the standing approval to send images, while it stands.
     sends_by: str | None = None
-    # The host a standing approval would name now: the hosted vision model's.
+    # The current destination, also shown before a manager grants approval.
     sends_host: str | None = None
 
 
 class LabelStepRequest(Contract):
     action: Action
+    # Unsaved choices included in the Start preview and committed with its split.
+    start_settings: LabelSettingsUpdate | None = None
     # First annotations and the check: the chosen cases, or the first `limit`.
     asset_ids: list[str] = Field(default_factory=list, max_length=100)
     limit: int | None = Field(default=None, ge=1, le=100)
     # First annotations: which specialist, when several support the label.
     model_id: str | None = None
+
+
+class LabelStartPreview(Contract):
+    """The effective choices in a proposed run, including any unsaved changes."""
+
+    recipe: str
+    modality: str | None = None
+    groups: int
+    min_held_out: int
+    batch_size: int
+    train_at: int
+    continues: bool
+    auto_accept: bool
+    approved_vision: HostedVision | None = None
+    training: str | None = None
+    limit_pieces: bool = False
 
 
 class LabelPreview(Contract):
@@ -527,6 +580,7 @@ class LabelPreview(Contract):
     remote: bool = False
     images: int = 0
     destinations: list[str] = Field(default_factory=list)
+    vision: HostedVision | None = None
     model: str | None = None
     cases: int = 0
     held_out: int = 0
@@ -535,6 +589,7 @@ class LabelPreview(Contract):
     blocker: str | None = None
     notes: list[str] = Field(default_factory=list)
     readiness: TrainingReadiness | None = None
+    start: LabelStartPreview | None = None
     # A first annotation with a hosted vision model, as Generate masks previews it.
     first: FirstAnnotationPlan | None = None
     # A check of generated masks, as the check previews itself.
@@ -572,6 +627,8 @@ class CaseCorrection(Contract):
     asset_id: str
     name: str
     accepted_at: datetime
+    # The label record includes independent references, the run does not.
+    evaluation_only: bool = False
     # None: not measured. A viewer that reports no time is not a correction of no time.
     seconds: int | None = None
     edits: int | None = None

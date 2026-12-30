@@ -50,7 +50,10 @@ const day = (value) =>
 // A moment on the reader's own clock, as the pages around the dialog state their times:
 // the day, and the time to the minute. Nothing the server says is compared with it.
 const moment = (value) =>
-  new Date(value).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  new Date(value).toLocaleString([], {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
 
 // The way of a label, in order. A person reviews; New label takes every other step
 // itself, or a manager confirms it here.
@@ -89,6 +92,7 @@ const GOING = {
   people: "Waiting for people",
   manager: "Waiting for a manager",
   stopped: "Stopped",
+  paused: "Stopped",
   done: "Done",
 };
 // What going on by itself means, said where it is turned on and off.
@@ -126,7 +130,7 @@ function remember(project, label) {
 export const autoAcceptNote =
   "In a check, a training case whose every checked slice passes is submitted and accepted without a person. Held-out and evaluation-only cases always wait for a person. The check then sends every annotated slice. This trades review time for risk: a check can pass a wrong slice, most often at the first and last slices of a label.";
 export const sendsNote =
-  "With it, a label that goes on by itself also takes the steps that send images: the first annotations of a new label, and the check with a vision model. Without it the check is left out and those first annotations wait for a manager. Charges may apply.";
+  "For this label, the agent may send image slices, mask outlines, the label name and its guide note for initial annotation and mask checks. Charges may apply.";
 
 export const stateBadge = (state) =>
   `<span class="badge label-going${GOING[state] ? ` ${state}` : ""}">${esc(GOING[state] || state)}</span>`;
@@ -188,9 +192,12 @@ export function fromNewLabel(state, total, count) {
     .filter((item) => count(item) > 0)
     .map((item) => {
       const n = count(item);
-      const then = item.on
-        ? `It goes on by itself when ${n === 1 && total === 1 ? "it is" : "these are"} reviewed.`
-        : "A manager confirms its next step after the review.";
+      const then =
+        item.state === "paused"
+          ? "This run is stopped."
+          : item.on
+            ? `It goes on by itself when ${n === 1 && total === 1 ? "it is" : "these are"} reviewed.`
+            : "A manager confirms its next step after the review.";
       return `<p class="muted agent-source" data-agent-source="label-${item.label_id}">${n < total ? `${n} of these ${n === 1 ? "is" : "are"} from` : "From"} ${labelDot(item.color)}${agentLink(`label-${item.label_id}`, `New label · ${item.label}`)}. ${then}</p>`;
     })
     .join("");
@@ -201,10 +208,28 @@ export function addView(name = "") {
   return `<label class="label-add"><span>Name</span><input name="new_label" maxlength="80" required autocomplete="off" placeholder="For example Spleen" value="${esc(name)}"></label>`;
 }
 
-// The route in one sentence, and the one switch that changes it.
+function firstSource(status, override, visionId) {
+  if (status.specialist && !override)
+    return `First annotations · ${status.specialist.name} (local)`;
+  const vision = status.vision_models?.find((m) => m.id === visionId);
+  if (vision) return `First annotations · ${vision.name} at ${vision.host}`;
+  return status.settings.vision_model_id
+    ? "Vision model unavailable. Choose another in Advanced."
+    : "Annotate by hand or add a vision model in Models.";
+}
+
 export function routeView(status) {
   const on = status.settings.treat_as_new;
   const specialist = status.specialist?.name;
+  if (status.step === "start") {
+    const source = firstSource(status, on, status.hosted?.id);
+    const toggle =
+      specialist || on
+        ? `<label class="label-override"><input type="checkbox" role="switch" name="treat_as_new" ${on ? "checked" : ""}> Treat as a new label</label>
+         <p class="muted label-override-state">${specialist ? `Skips ${esc(specialist)} for annotation and comparison.` : "No local specialist supports this label."}</p>`
+        : "";
+    return `<p class="label-route">${esc(source)}</p>${toggle}`;
+  }
   const force = on
     ? status.override
       ? `In force: ${specialist} is left out for this label.`
@@ -217,6 +242,11 @@ export function routeView(status) {
     <p class="muted label-override-state">${esc(force)}</p>`;
 }
 
+const startMode = (on) =>
+  on
+    ? "On. After Start, New label goes on by itself."
+    : "Off. After Start, a manager confirms each step.";
+
 // The switch that turns going on by itself off and on. Turned on for a started label, it
 // goes on under the manager who turns it on; before Start, under the manager who
 // confirms Start. It stands beside the list of labels, because the dialog has to show
@@ -224,12 +254,12 @@ export function routeView(status) {
 // the right says it in full.
 export function goingView(status, id = "label-going-state") {
   const going = status.agent;
+  if (going?.state === "paused")
+    return '<button type="button" class="link-button" name="open_run">Open stopped run</button>';
   const s = status.settings;
   const on = going ? going.on : s.continues;
   const said = !going
-    ? on
-      ? "On. After Start, New label goes on by itself."
-      : "Off. After Start, a manager confirms each step."
+    ? startMode(on)
     : on
       ? `On since ${moment(going.since)}, under ${going.by || "a manager"}’s confirmation.`
       : s.continues && s.continues_by
@@ -295,9 +325,7 @@ export function idleView(status) {
     scored && going.standing && said?.includes(scored)
       ? going.standing.replace(scored, "").trim()
       : going.standing;
-  const standing = found
-    ? `<p class="label-standing">${esc(found)}</p>`
-    : "";
+  const standing = found ? `<p class="label-standing">${esc(found)}</p>` : "";
   if (!going.on)
     return `<p>${esc(status.sentence)}</p>${jobView(going.job, status.label)}${standing}`;
   const name = Object.fromEntries(path)[going.takes];
@@ -335,12 +363,82 @@ export function reviewView(status) {
   }</p>`;
 }
 
+// The Start preview keeps the decisions visible and the training configuration
+// available on demand. An older server returns its full plan as a single sentence.
+function startView(plan, status) {
+  const s = plan.start || {
+    ...status.settings,
+    recipe: status.settings.recipe === "nnunet-v2" ? "nnU-Net" : "U-Net",
+    groups: status.groups.total,
+    approved_vision: status.sharing_approved
+      ? { ...status.hosted, host: status.sends_host }
+      : null,
+  };
+  const vision = s.approved_vision;
+  const recipe =
+    s.recipe === "nnU-Net"
+      ? ["nnU-Net v2", s.modality].filter(Boolean).join(" · ")
+      : s.recipe;
+  const rows = [
+    ["Mode", s.continues ? "Automatic" : "Confirm each step"],
+    ["Batch size", `Up to ${quantity(s.batch_size, "case")}`],
+    [
+      "Held out for scoring",
+      `${plan.held_out} of ${quantity(s.groups, "patient group")}`,
+    ],
+    [
+      s.continues ? "Train after" : "Suggest training at",
+      `${s.train_at} accepted groups`,
+    ],
+    [
+      "Review",
+      s.auto_accept
+        ? vision && s.continues
+          ? "Auto-accept eligible training cases"
+          : "Auto-accept requires a vision check"
+        : "Human review",
+    ],
+    [
+      "Image sharing",
+      vision ? `${vision.name} · ${vision.host}` : "Approval required",
+    ],
+  ];
+  const details = plan.start
+    ? [
+        s.training,
+        s.recipe === "nnU-Net"
+          ? "nnU-Net plans spacing, patch size and network from the training cases."
+          : "",
+        s.limit_pieces
+          ? "The training masks set the maximum number of separate regions."
+          : "",
+        "Held-out cases always require human review and stay out of training.",
+        "You choose which trained model to use in Models.",
+      ]
+    : [plan.sentence];
+  return `<div class="label-start">
+    <div class="label-start-title"><strong>${esc(plan.model)}</strong><span class="chip">${esc(recipe)}</span></div>
+    <dl>${rows.map(([name, value]) => `<div><dt>${name}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+    ${plan.held_out < s.min_held_out ? `<small class="warning">Scoring needs ${quantity(s.min_held_out, "held-out group")}. Adjust the minimum in Advanced or add cases.</small>` : ""}
+    <small>No images sent at Start.</small>
+    <details><summary>Training details</summary><ul>${details
+      .filter(Boolean)
+      .map((line) => `<li>${esc(line)}</li>`)
+      .join("")}</ul></details>
+  </div>`;
+}
+
 // What the chosen step would do and what would leave the server, as the server states
 // it. `models` are the project's models, for the terms of a local model. `standing` is
-// the host that a manager can approve for every later step, where that is offered.
-export function planView(plan, models = [], standing = "") {
+// the endpoint a manager can approve for this model and label, where offered.
+export function planView(plan, models = [], standing = "", status = null) {
   if (plan.blocker)
     return `<strong>${esc(confirm[plan.action])}</strong><p class="label-blocker">${esc(plan.blocker)}</p>`;
+  if (
+    plan.action === "start" &&
+    (plan.start || status?.settings.batch_size != null)
+  )
+    return startView(plan, status);
   const first = plan.first;
   const check = plan.check;
   const hosted = first?.locator || check?.model || plan.model;
@@ -367,11 +465,12 @@ export function planView(plan, models = [], standing = "") {
   return `<strong>${esc(heading)}</strong>
     <p>${esc(plan.sentence)}</p>
     <p>${esc(plan.leaves)}</p>
+    ${plan.remote && plan.vision ? visionInfo(plan.vision) : ""}
     ${local ? `<p>${esc(local[0])} runs on this server.${terms ? ` ${terms}` : ""}</p>` : ""}
     ${plan.accepts ? `<p class="warning label-accepts">${esc(plan.accepts)}</p>` : ""}
     ${(plan.notes || []).map((note) => `<small>${esc(note)}</small>`).join("")}
     ${plan.remote ? `<label class="warning"><input type="checkbox" name="remote" required> I approve sending images to ${esc(hosted)}. Charges may apply.</label>` : ""}
-    ${plan.remote && standing ? `<label class="label-standing-approval"><input type="checkbox" name="standing"> Also approve every later step of this label that sends images to ${esc(standing)}, so that New label takes them itself. Advanced withdraws this.</label>` : ""}`;
+    ${plan.remote && standing ? `<label class="label-standing-approval"><input type="checkbox" name="standing"> Allow automatic image sharing with ${esc(hosted)} at ${esc(standing)} for later steps of this label. Revoke in Advanced.</label>` : ""}`;
 }
 
 const table = (headings, rows) =>
@@ -380,9 +479,7 @@ const table = (headings, rows) =>
 function duration(seconds) {
   if (seconds == null) return "not measured";
   const minutes = Math.floor(seconds / 60);
-  return minutes
-    ? `${minutes} min ${seconds % 60} s`
-    : `${seconds} s`;
+  return minutes ? `${minutes} min ${seconds % 60} s` : `${seconds} s`;
 }
 
 // How the model that a version was compared with stands beside it. Its Dice on a
@@ -480,7 +577,7 @@ export function recordView(record) {
         ["Case", "Accepted", "Correction time", "Edits"],
         record.corrections.map(
           (item) =>
-            `<tr><td>${esc(item.name)}${item.held_out ? " · held out" : ""}${item.automatic ? `<small>Accepted by ${esc(item.automatic)}</small>` : ""}</td><td>${day(item.accepted_at)}</td><td>${duration(item.seconds)}</td><td>${item.edits == null ? "not measured" : item.edits}</td></tr>`,
+            `<tr><td>${esc(item.name)}${item.evaluation_only ? " · evaluation only" : item.held_out ? " · held out" : ""}${item.automatic ? `<small>Accepted by ${esc(item.automatic)}</small>` : ""}</td><td>${day(item.accepted_at)}</td><td>${duration(item.seconds)}</td><td>${item.edits == null ? "not measured" : item.edits}</td></tr>`,
         ),
       )
     : '<p class="muted">No case of this label is accepted yet.</p>';
@@ -512,6 +609,91 @@ const number = (label, name, value, attrs, fixed = false) =>
 const choice = (label, name, values, chosen, fixed = false) =>
   `<label><span>${label}</span><select name="${name}" ${fixed ? "disabled" : ""}>${values.map(([id, text]) => `<option value="${id}" ${id === (chosen ?? "") ? "selected" : ""}>${text}</option>`).join("")}</select></label>`;
 
+function visionInfo(model) {
+  return `<dl class="label-connection">
+    <div><dt>Provider</dt><dd>${esc(model.provider)}</dd></div>
+    <div><dt>Endpoint</dt><dd>${esc(model.host)}</dd></div>
+  </dl>`;
+}
+
+// A manager can still withdraw a saved approval after a model is disconnected.
+function unavailableSharing(status, message) {
+  return `<p class="muted">${message}</p>${
+    status.settings.sends
+      ? '<label><input type="checkbox" name="revoke_sharing"> Revoke the previous image sharing approval</label>'
+      : ""
+  }`;
+}
+
+function sharingView(status, id) {
+  const model = status.vision_models.find((m) => m.id === id);
+  if (!model)
+    return unavailableSharing(
+      status,
+      "Automatic sharing is off. Choose an available model or connect one under Models.",
+    );
+  const changed = id !== status.hosted?.id;
+  const approved = !changed && status.sharing_approved;
+  const action = status.step === "start" ? "start" : "save";
+  const since = status.settings.sends_at
+    ? ` on ${day(status.settings.sends_at)}`
+    : "";
+  const note = approved
+    ? `Approved by ${esc(status.sends_by)}${since}. Clear the checkbox to revoke approval when you ${action}.`
+    : changed && status.sharing_approved
+      ? `This choice revokes the previous approval when you ${action}.`
+      : status.settings.sends
+        ? "The previous approval no longer applies. Review this connection before approving again."
+        : `Automatic sharing is off until you approve it and ${action}.`;
+  return `${visionInfo(model)}
+    <label><input type="checkbox" name="sends" ${approved ? "checked" : ""}> Allow automatic image sharing with ${esc(model.name)}</label>
+    <p class="muted">${note}</p>
+    <p class="muted">${esc(sendsNote)}</p>
+    ${approved ? "" : `<div data-confirm-sharing hidden><label class="warning"><input type="checkbox" name="confirm_sends"> I approve sending images for ${esc(status.label)} to ${esc(model.name)} at ${esc(model.host)} without asking again.</label></div>`}`;
+}
+
+function visionSettings(status) {
+  const models = status.vision_models;
+  if (!models)
+    return unavailableSharing(
+      status,
+      "Restart the MONAI Label server to select a hosted vision model.",
+    );
+  const selected = status.hosted?.id || "";
+  const choices = models.map((m) => [esc(m.id), esc(m.name)]);
+  if (!selected && choices.length)
+    choices.unshift(["", "Choose a replacement…"]);
+  return `<fieldset class="label-sends"><legend>Hosted vision</legend>
+    ${choices.length ? choice("Vision model", "vision_model_id", choices, selected) : ""}
+    <div data-sharing aria-live="polite">${sharingView(status, selected)}</div>
+  </fieldset>`;
+}
+
+function trainingFields(s, fixed) {
+  const recipe = choice(
+    "Training model",
+    "recipe",
+    [
+      ["monai-unet", "U-Net"],
+      ["nnunet-v2", "nnU-Net v2"],
+    ],
+    s.recipe,
+    fixed,
+  );
+  const modality = choice(
+    "Modality",
+    "modality",
+    [
+      ["", "Choose…"],
+      ["CT", "CT"],
+      ["MRI", "MRI"],
+    ],
+    s.modality,
+    fixed,
+  );
+  return `${recipe}<div data-modality ${s.recipe === "nnunet-v2" ? "" : "hidden"}>${modality}</div>`;
+}
+
 // The settings, closed until a manager opens them. The Agents page shows them as they
 // are saved, without the control that saves: they are changed in the dialog.
 export function settingsView(status, shown = false) {
@@ -521,42 +703,15 @@ export function settingsView(status, shown = false) {
   const on = s.auto_accept
     ? `On${s.auto_accept_at ? ` since ${day(s.auto_accept_at)}` : ""}, turned on by ${esc(status.auto_accept_by || "a manager")}.`
     : "Off.";
-  // The standing approval names the host it was given for, and covers no other.
-  const host = status.sends_host;
-  const covered = (s.sends_to || []).join(", ");
-  const sends = s.sends
-    ? `On${s.sends_at ? ` since ${day(s.sends_at)}` : ""}, approved by ${esc(status.sends_by || "a manager who no longer manages this project")} for ${esc(covered || "no host")}.${host && !(s.sends_to || []).includes(host) ? ` The hosted vision model is now at ${esc(host)}, which this does not cover: turn it off, save, and approve again.` : ""}`
-    : host
-      ? "Off."
-      : "Off. No hosted vision model is set up, so there is no host to approve.";
   return `<div class="label-settings-grid">
+      ${status.step !== "start" && s.batch_size != null ? number("Cases per batch (first annotations)", "batch_size", s.batch_size, 'min="1" max="100"') : ""}
       ${number("Train at accepted patient groups", "train_at", s.train_at, 'min="2" max="10000"')}
       ${number("Train again after growth of (%)", "retrain_growth_percent", s.retrain_growth_percent, 'min="10" max="1000"')}
       ${number("Held-out share (%)", "held_out_percent", s.held_out_percent, 'min="5" max="50"', fixed)}
-      ${number("Accepted held-out patient groups a comparison needs", "min_held_out", s.min_held_out, 'min="1" max="10000"')}
+      ${number("Minimum accepted held-out groups for evaluation", "min_held_out", s.min_held_out, 'min="1" max="10000"')}
       ${number("Dice asked of a local model", "dice_floor", s.dice_floor, 'min="0" max="1" step="0.01"')}
       ${number("Dice every held-out case needs", "case_floor", s.case_floor, 'min="0" max="1" step="0.01"')}
-      ${choice(
-        "Recipe",
-        "recipe",
-        [
-          ["monai-unet", "U-Net"],
-          ["nnunet-v2", "nnU-Net"],
-        ],
-        s.recipe,
-        fixed,
-      )}
-      ${choice(
-        "Modality, for nnU-Net",
-        "modality",
-        [
-          ["", "Not set"],
-          ["CT", "CT"],
-          ["MRI", "MRI"],
-        ],
-        s.modality,
-        fixed,
-      )}
+      ${status.step === "start" && !shown ? "" : trainingFields(s, fixed)}
       ${choice(
         "Slices a check sends",
         "check_slices",
@@ -564,22 +719,20 @@ export function settingsView(status, shown = false) {
           ["few", "A few per label"],
           ["every", "Every annotated slice"],
         ],
-        s.check_slices,
+        s.auto_accept ? "every" : s.check_slices,
+        s.auto_accept,
       )}
     </div>
     ${fixed ? '<p class="muted">The recipe and the held-out share are fixed while the training setup exists.</p>' : ""}
-    <label><input type="checkbox" name="correct_flagged" ${s.correct_flagged ? "checked" : ""}> Correct what a check flags, with a local model</label>
+    <label><input type="checkbox" name="correct_flagged" ${s.correct_flagged ? "checked" : ""}> Automatically fix flagged mask errors</label>
     <fieldset class="label-auto-accept"><legend>Auto-accept</legend>
       <label><input type="checkbox" name="auto_accept" ${s.auto_accept ? "checked" : ""}> Accept training cases that pass every check, without a person</label>
       <p class="muted">${on} ${esc(autoAcceptNote)}</p>
       ${s.auto_accept ? "" : '<label class="warning"><input type="checkbox" name="confirm_auto_accept"> I confirm that cases may be accepted without a person</label>'}
     </fieldset>
-    <fieldset class="label-sends"><legend>Sending images</legend>
-      <label><input type="checkbox" name="sends" ${s.sends ? "checked" : ""} ${s.sends || host ? "" : "disabled"}> Send images of this label${host ? ` to ${esc(host)}` : ""} without asking again</label>
-      <p class="muted">${sends} ${esc(sendsNote)}</p>
-      ${s.sends || !host ? "" : '<label class="warning"><input type="checkbox" name="confirm_sends"> I confirm that images may be sent without asking again</label>'}
-    </fieldset>
-    ${shown ? "" : '<div class="toolbar"><button type="button" name="save_settings">Save settings</button></div><p class="muted" role="status" data-settings-status></p>'}`;
+    ${visionSettings(status)}
+    ${shown || status.step === "start" ? "" : '<div class="toolbar"><button type="button" name="save_settings">Save settings</button></div>'}
+    ${shown ? "" : '<p class="muted" role="status" data-settings-status></p>'}`;
 }
 
 // What the settings form holds, as the server takes it.
@@ -589,7 +742,12 @@ function readSettings(controls, status) {
   const put = (name, value) => {
     if (value !== s[name]) body[name] = value;
   };
+  if (status.step === "start") {
+    for (const name of ["continues", "treat_as_new"])
+      if (controls[name]) put(name, controls[name].checked);
+  }
   for (const name of [
+    "batch_size",
     "train_at",
     "retrain_growth_percent",
     "held_out_percent",
@@ -606,16 +764,30 @@ function readSettings(controls, status) {
       put(name, Number(controls[name].value));
   if (controls.recipe && !controls.recipe.disabled) {
     put("recipe", controls.recipe.value);
-    put("modality", controls.modality.value || null);
+    if (controls.recipe.value === "nnunet-v2")
+      put("modality", controls.modality.value || null);
   }
-  put("check_slices", controls.check_slices.value);
+  if (!controls.check_slices.disabled)
+    put("check_slices", controls.check_slices.value);
   put("correct_flagged", controls.correct_flagged.checked);
   put("auto_accept", controls.auto_accept.checked);
   if (body.auto_accept)
     body.confirm_auto_accept = Boolean(controls.confirm_auto_accept?.checked);
-  if (controls.sends && !controls.sends.disabled) {
-    put("sends", controls.sends.checked);
-    if (body.sends) body.confirm_sends = Boolean(controls.confirm_sends?.checked);
+  const model = status.vision_models?.find(
+    (m) => m.id === controls.vision_model_id?.value,
+  );
+  if (controls.revoke_sharing?.checked) body.sends = false;
+  if (model) {
+    const changed = model.id !== status.hosted?.id;
+    if (changed) body.vision_model_id = model.id;
+    if (controls.sends?.checked && (changed || !status.sharing_approved)) {
+      body.vision_model_id = model.id;
+      body.sends = true;
+      body.confirm_sends = Boolean(controls.confirm_sends?.checked);
+      body.confirm_target = model.target;
+    } else if (!controls.sends?.checked && s.sends) {
+      body.sends = false;
+    }
   }
   return body;
 }
@@ -693,6 +865,14 @@ export async function labelAgent(ui, params = {}) {
         JSON.stringify(read()) !== JSON.stringify(snapshot.request)
       )
         throw new Error("Wait for the updated preview before confirming.");
+      if (
+        snapshot.request.action !== "start" &&
+        controls.vision_model_id?.value &&
+        controls.vision_model_id.value !== shown?.hosted?.id
+      )
+        throw new Error(
+          "Save the vision model in Advanced before confirming this step.",
+        );
       const label = snapshot.label;
       let result;
       try {
@@ -712,7 +892,7 @@ export async function labelAgent(ui, params = {}) {
         if (error.status === 409) catchUp(snapshot.request);
         throw error;
       }
-      if (f.has("standing")) await approveLater(label);
+      if (f.has("standing") && snapshot.offer) await approveLater(snapshot);
       if (result.job_id) {
         // Masks appear in My Work; training and comparisons under Activity.
         state.page = counted.includes(result.action) ? "work" : "activity";
@@ -746,11 +926,12 @@ export async function labelAgent(ui, params = {}) {
   }
   // The approval of every later step is a setting of the label. It is saved after the
   // step is confirmed: saved before, it would change the plan that was confirmed.
-  async function approveLater(label) {
+  async function approveLater({ label, plan, version }) {
     try {
-      const now = await api(base(label));
       await api(base(label) + "/settings", "PUT", {
-        base_version: now.settings.version,
+        base_version: version,
+        vision_model_id: plan.vision.id,
+        confirm_target: plan.vision.target,
         sends: true,
         confirm_sends: true,
       });
@@ -769,26 +950,47 @@ export async function labelAgent(ui, params = {}) {
       (input) => input.checked,
     )?.value || null;
   const read = () => {
+    const action = chosenStep();
+    if (action === "start") {
+      const changes = readSettings(controls, shown || status);
+      return Object.keys(changes).length > 1
+        ? { action, start_settings: changes }
+        : { action };
+    }
     const limit = Number(controls.limit?.value);
     return {
-      action: chosenStep(),
+      action,
       ...(limit ? { limit } : {}),
     };
   };
   function offerLimit(action) {
+    if (action === "start") {
+      const s = status.settings;
+      if (!controls.recipe)
+        part("limit").innerHTML = `<div class="label-start-fields">
+          ${s.batch_size != null ? `<label><span>Cases per batch</span><input type="number" name="batch_size" min="1" max="100" required value="${s.batch_size}"></label>` : ""}
+          ${trainingFields(s, false)}
+        </div>`;
+      return;
+    }
+    const size = action === "first" ? status.settings.batch_size : null;
+    if (counted.includes(action) && controls.limit) {
+      controls.limit.placeholder = size ?? "usual";
+      return;
+    }
     part("limit").innerHTML = counted.includes(action)
-      ? `<label class="label-limit"><span>Cases</span><input type="number" name="limit" min="1" max="100" placeholder="usual" value="${esc(controls.limit?.value || "")}"><small>Leave empty for the usual number.</small></label>`
+      ? `<label class="label-limit"><span>Cases</span><input type="number" name="limit" min="1" max="100" placeholder="${size ?? "usual"}" value="${esc(controls.limit?.value || "")}"><small>${size ? "This batch only. Change the default in Advanced." : "Leave empty for the usual number."}</small></label>`
       : "";
   }
   async function preview() {
     const ticket = ++sequence;
     const label = chosenLabel();
+    offerLimit(chosenStep());
     const request = read();
-    offerLimit(request.action);
     // Where the label stands is said once: at the right while no step is chosen, and
     // under the steps while the right shows what the chosen step would do.
     const said = form.querySelector(".label-step-sentence");
-    if (said) said.hidden = !request.action;
+    if (said) said.hidden = !request.action || request.action === "start";
     if (!request.action) {
       // Nothing is chosen to confirm: people review, work is under way, or New label
       // goes on by itself and says what it is doing.
@@ -800,32 +1002,57 @@ export async function labelAgent(ui, params = {}) {
     submit.disabled = true;
     summary.textContent = "Checking the step…";
     try {
+      if (
+        request.action === "start" &&
+        controls.recipe.value === "nnunet-v2" &&
+        !controls.modality.value
+      )
+        throw new Error("Choose CT or MRI for nnU-Net v2.");
       if (!form.checkValidity())
-        throw new Error("Choose between 1 and 100 cases.");
+        throw new Error(
+          request.action === "start" && controls.batch_size?.validity?.valid
+            ? "Check the values in Advanced."
+            : "Choose between 1 and 100 cases.",
+        );
       const plan = await api(base(label) + "/preview", "POST", request);
       if (ticket !== sequence || !summary.isConnected) return;
-      // A manager can approve the host for every later step where the label goes on by
-      // itself, no approval stands, and the step sends to that host only.
-      const host = status.sends_host;
+      // Only offer to approve the exact connection in this preview.
+      const host = plan.vision?.host;
       const offer =
         following(status) &&
-        !(status.settings.sends && status.sends_by) &&
+        !status.sharing_approved &&
         host &&
-        (plan.destinations || []).every((to) => to === host);
+        status.vision_models?.some(
+          (m) => m.id === status.hosted?.id && m.target === plan.vision.target,
+        ) &&
+        plan.destinations?.length &&
+        plan.destinations.every((to) => to === host);
       // Under whom the label goes on is said with the step too, which a manager
       // confirms in place of New label.
       const going = following(status);
       summary.innerHTML =
-        planView(plan, state.models, offer ? host : "") +
+        planView(plan, state.models, offer ? host : "", status) +
         (going ? `<small class="label-since">${since(going)}</small>` : "");
       submit.textContent = plan.check?.corrector
         ? "Check and correct masks"
         : confirm[plan.action];
       submit.disabled = Boolean(plan.blocker);
       // One key a preview: the same confirmation twice is one run.
-      return { request, plan, label, key: randomId() };
+      return {
+        request,
+        plan,
+        label,
+        key: randomId(),
+        offer,
+        version: status.settings.version,
+      };
     } catch (error) {
-      if (ticket === sequence) summary.textContent = error.message;
+      if (ticket === sequence)
+        summary.textContent =
+          request.start_settings &&
+          /start[_ ]settings.*extra inputs/i.test(error.message)
+            ? "Restart the MONAI Label server and refresh to save settings with Start."
+            : error.message;
     }
   }
   async function showRecord(label) {
@@ -873,8 +1100,10 @@ export async function labelAgent(ui, params = {}) {
     for (const [name, view] of Object.entries(views))
       part(name).innerHTML = status.refusal ? "" : view(status);
   }
+  let preferredSlices;
   function showSettings() {
     part("settings").innerHTML = settingsView(status);
+    preferredSlices = status.settings.check_slices;
     shown = status;
   }
   // What a status says apart from how far the work under way is.
@@ -899,7 +1128,10 @@ export async function labelAgent(ui, params = {}) {
       return;
     }
     if (ticket !== sequence || !summary.isConnected || !status) return;
-    if (dialog.dataset?.busy || JSON.stringify(loaded) === JSON.stringify(status))
+    if (
+      dialog.dataset?.busy ||
+      JSON.stringify(loaded) === JSON.stringify(status)
+    )
       return;
     const moved = steady(loaded) !== steady(status);
     const before = chosenStep();
@@ -909,8 +1141,21 @@ export async function labelAgent(ui, params = {}) {
       if (!before) summary.innerHTML = idleView(status);
       return;
     }
-    show(pick(before));
-    if (!form.querySelector(".label-settings").open) showSettings();
+    // While drafting a new run, keep all its controls together, even when
+    // Advanced was collapsed after editing. A stale revision requires a reload.
+    if (before === "start" && status.step === "start" && !status.refusal) {
+      if (shown.settings.version !== status.settings.version) {
+        pending = load(before, { said: RELOADED, open: true });
+        return;
+      }
+      pending = preview();
+      return;
+    }
+    const chosen = pick(before);
+    if (before !== chosen) part("limit").innerHTML = "";
+    show(chosen);
+    if (!form.querySelector(".label-settings").open || before !== chosenStep())
+      showSettings();
     safely(() => showRecord(label));
     // What was previewed may no longer hold, so it is previewed again.
     pending = preview();
@@ -931,6 +1176,8 @@ export async function labelAgent(ui, params = {}) {
       if (ticket !== sequence || !summary.isConnected) return;
       status = loaded;
       remember(project, label);
+      if (status.step === "start" || shown?.step === "start")
+        part("limit").innerHTML = "";
       show(pick(step));
       showSettings();
       if (said) {
@@ -987,9 +1234,40 @@ export async function labelAgent(ui, params = {}) {
       // A setting that is edited is not saved yet, whatever the last save said.
       if (!["label", "step", "limit"].includes(name) && part("settings-status"))
         part("settings-status").textContent = "";
+      // A one-time case count applies only to this step of this label.
+      if (name === "label" || name === "step") part("limit").innerHTML = "";
       if (name === "label") pending = load();
       else if (name === "step" || name === "limit") pending = preview();
-      else if (name === "treat_as_new" && status)
+      else if (name === "vision_model_id" && shown) {
+        part("sharing").innerHTML = sharingView(shown, event.target.value);
+      } else if (name === "sends" && controls.confirm_sends) {
+        part("confirm-sharing").hidden = !event.target.checked;
+        controls.confirm_sends.checked = false;
+      }
+      if (["label", "step", "limit"].includes(name)) return;
+      // Auto-accept needs full coverage. Restore the preferred sample when it is off.
+      if (name === "auto_accept") {
+        const slices = controls.check_slices;
+        if (event.target.checked) preferredSlices = slices.value;
+        slices.disabled = event.target.checked;
+        slices.value = slices.disabled ? "every" : preferredSlices;
+      }
+      if (chosenStep() === "start") {
+        if (name === "recipe")
+          part("modality").hidden = event.target.value !== "nnunet-v2";
+        if (name === "vision_model_id" || name === "treat_as_new")
+          form.querySelector(".label-route").textContent = firstSource(
+            status,
+            controls.treat_as_new?.checked,
+            controls.vision_model_id?.value,
+          );
+        if (name === "continues") {
+          const hint = form.querySelector("#label-going-state");
+          hint.textContent = startMode(event.target.checked);
+          form.querySelector(".label-going-switch").title = hint.textContent;
+        }
+        pending = preview();
+      } else if (name === "treat_as_new" && status)
         // The route is a setting of the label: the switch saves it at once.
         safely(() =>
           save({
@@ -1018,6 +1296,11 @@ export async function labelAgent(ui, params = {}) {
       if (!summary.isConnected || !status) return;
       const name = event.target.name;
       if (name === "save_settings") quiet();
+      if (name === "open_run") {
+        document.querySelector("#dialog").close();
+        safely(() => ui.action("agents-open", `label-${chosenLabel()}`));
+        return;
+      }
       if (name === "open_work" || name === "open_reviews")
         // The page behind the dialog opens where these masks wait.
         document.querySelector("#dialog").close();
