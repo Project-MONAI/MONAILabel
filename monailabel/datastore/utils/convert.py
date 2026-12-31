@@ -142,6 +142,29 @@ def _extract_label_info(label, label_info):
     return unique_labels, info_by_label_id, model_name
 
 
+def _reserved_segment_colors(unique_labels, info_by_label_id):
+    """Return the set of ``(r, g, b)`` colors already fixed for this export.
+
+    A color is fixed by explicit metadata, a known anatomy name, or a custom
+    ``segmentAttribute``. Reserving them before assigning fallback colors keeps
+    an unknown segment from duplicating a color already given to another
+    segment (CodeRabbit review on #1909 / issue #1751).
+    """
+    reserved_colors = set()
+    for label_id in unique_labels:
+        info = info_by_label_id.get(int(label_id), {})
+        segment_attr = info.get("segmentAttribute")
+        if segment_attr:
+            rgb = segment_attr.get("recommendedDisplayRGBValue")
+            if rgb:
+                reserved_colors.add(tuple(int(c) for c in rgb[:_RGB_CHANNELS]))
+            continue
+        fixed = fixed_segment_color(info.get("name", f"Segment_{label_id}"), info)
+        if fixed is not None:
+            reserved_colors.add(tuple(fixed))
+    return reserved_colors
+
+
 def _highdicom_nifti_to_dicom_seg(
     series_dir, label, label_info, file_ext="*", omit_empty_frames=False, custom_tags=None
 ) -> str:
@@ -175,6 +198,8 @@ def _highdicom_nifti_to_dicom_seg(
     if unique_labels is None:
         return ""
 
+    reserved_colors = _reserved_segment_colors(unique_labels, info_by_label_id)
+
     # Build highdicom segment descriptions
     segment_descriptions = []
     for i, label_id in enumerate(unique_labels):
@@ -207,13 +232,13 @@ def _highdicom_nifti_to_dicom_seg(
             type_code = Code("78961009", "SCT", name)
 
         # Same color source the ITK/dcmqi path uses (_itk_nifti_to_dicom_seg
-        # above): an explicit per-segment color from label_info, falling back
-        # to GENERIC_ANATOMY_COLORS by name. Without this, highdicom leaves
-        # RecommendedDisplayCIELabValue unset and every segment renders in
-        # whatever default/arbitrary palette the viewer picks -- the same
-        # user-visible symptom as #1751, just via this code path instead.
-        rgb = list(info.get("color", GENERIC_ANATOMY_COLORS.get(name, (255, 0, 0))))[0:3]
-        rgb = [int(x) for x in rgb]
+        # below): an explicit per-segment color from label_info, then the
+        # GENERIC_ANATOMY_COLORS entry for the name, then a distinct fallback
+        # color. Without this, highdicom leaves RecommendedDisplayCIELabValue
+        # unset and every segment renders in whatever default/arbitrary palette
+        # the viewer picks -- the same user-visible symptom as #1751.
+        rgb = get_segment_color(name, info, i, reserved=reserved_colors)
+        reserved_colors.add(tuple(rgb))
 
         # Create highdicom segment description
         # Use sequential segment numbers (1, 2, 3...) to match remapped pixel array
@@ -427,22 +452,7 @@ def _itk_nifti_to_dicom_seg(series_dir, label, label_info) -> str:
     if unique_labels is None:
         return ""
 
-    # Reserve every color fixed by explicit metadata, a known anatomy name, or a
-    # custom segmentAttribute before assigning fallback colors, so an unknown
-    # segment never duplicates a color already given to another segment
-    # (CodeRabbit review on #1909 / issue #1751).
-    reserved_colors = set()
-    for label_id in unique_labels:
-        info = info_by_label_id.get(int(label_id), {})
-        segment_attr = info.get("segmentAttribute")
-        if segment_attr:
-            rgb = segment_attr.get("recommendedDisplayRGBValue")
-            if rgb:
-                reserved_colors.add(tuple(int(c) for c in rgb[:_RGB_CHANNELS]))
-            continue
-        fixed = fixed_segment_color(info.get("name", f"Segment_{label_id}"), info)
-        if fixed is not None:
-            reserved_colors.add(tuple(fixed))
+    reserved_colors = _reserved_segment_colors(unique_labels, info_by_label_id)
 
     # Build ITK segment descriptions
     segment_descriptions = []
