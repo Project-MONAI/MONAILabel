@@ -15,9 +15,9 @@ import inspect
 import logging
 import os
 import sys
-from distutils.util import strtobool
 from typing import List
 
+from monailabel.config import strtobool
 from monailabel.interfaces.exception import MONAILabelError, MONAILabelException
 
 logger = logging.getLogger(__name__)

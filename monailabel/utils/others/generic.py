@@ -10,7 +10,6 @@
 # limitations under the License.
 
 import csv
-import distutils.util
 import hashlib
 import json
 import logging
@@ -31,7 +30,7 @@ from monai.apps import download_url
 from monai.bundle import download, get_bundle_versions
 from monai.bundle.scripts import get_all_bundles_list
 
-from monailabel.config import settings
+from monailabel.config import settings, strtobool  # noqa: F401 (apps import strtobool from this module)
 from monailabel.utils.others.modelzoo_list import MAINTAINED_BUNDLES
 
 logger = logging.getLogger(__name__)
@@ -276,10 +275,6 @@ def create_dataset_from_path(folder, image_dir="images", label_dir="labels", img
     return [
         {"image": i, "label": l} for i, l in zip(images, labels) if get_basename_no_ext(i) == get_basename_no_ext(l)
     ]
-
-
-def strtobool(s):
-    return False if s is None else s if isinstance(s, bool) else bool(distutils.util.strtobool(s))
 
 
 def is_openslide_supported(name):

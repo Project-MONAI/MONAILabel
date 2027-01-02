@@ -12,7 +12,7 @@
 import unittest
 from unittest import mock
 
-from monailabel.utils.others.generic import gpu_memory_map
+from monailabel.utils.others.generic import gpu_memory_map, strtobool
 
 GIB = 1024 * 1024 * 1024
 
@@ -22,6 +22,21 @@ def _which(available):
         return f"/usr/bin/{cmd}" if cmd == available else None
 
     return f
+
+
+class TestStrtobool(unittest.TestCase):
+    def test_true_values(self):
+        for value in ("y", "yes", "t", "true", "on", "1", "TRUE", True):
+            self.assertIs(strtobool(value), True, value)
+
+    def test_false_values(self):
+        for value in ("n", "no", "f", "false", "off", "0", "False", False, None):
+            self.assertIs(strtobool(value), False, value)
+
+    def test_invalid_value_raises(self):
+        for value in ("", "maybe", "2"):
+            with self.assertRaises(ValueError):
+                strtobool(value)
 
 
 class TestGpuMemoryMap(unittest.TestCase):

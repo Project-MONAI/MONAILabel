@@ -9,12 +9,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-from distutils.util import strtobool
 from importlib.metadata import distributions
 from typing import Any, Dict, List, Optional
 
 from pydantic import AnyHttpUrl
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_TRUE_STRINGS = ("y", "yes", "t", "true", "on", "1")
+_FALSE_STRINGS = ("n", "no", "f", "false", "off", "0")
+
+
+def strtobool(s):
+    # Defined here because this module imports nothing from monailabel, so every caller can use it without a cycle.
+    if s is None:
+        return False
+    if isinstance(s, bool):
+        return s
+    lower = s.lower()
+    if lower in _TRUE_STRINGS:
+        return True
+    if lower in _FALSE_STRINGS:
+        return False
+    raise ValueError(f"invalid truth value {lower!r}")
 
 
 def is_package_installed(name):
@@ -130,9 +146,7 @@ class Settings(BaseSettings):
         else "https://huggingface.co/facebook/sam2-hiera-large/resolve/main/sam2_hiera_l.yaml"
     )
 
-    MONAI_LABEL_USE_ITK_FOR_DICOM_SEG: bool = bool(
-        strtobool(os.environ.get("MONAI_LABEL_USE_ITK_FOR_DICOM_SEG", "True"))
-    )
+    MONAI_LABEL_USE_ITK_FOR_DICOM_SEG: bool = strtobool(os.environ.get("MONAI_LABEL_USE_ITK_FOR_DICOM_SEG", "True"))
 
     model_config = SettingsConfigDict(
         env_file=".env",
